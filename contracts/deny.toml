@@ -17,6 +17,7 @@ unmaintained = "workspace"
 ignore = [
   # Transitive via soroban-env-host; no patched 0.5.x. See .cargo/audit.toml.
   { id = "RUSTSEC-2026-0387", reason = "crypto-bigint 0.5.5 via soroban-env-host; fix requires upstream elliptic-curve 0.14" },
+  { id = "RUSTSEC-2026-0620", reason = "curve25519-dalek 4.1.3 via soroban-env-host; AVX-512 backend is nightly-only in 4.x and we build with stable. See .cargo/audit.toml" },
 ]
 
 [licenses]
