@@ -7,6 +7,11 @@ updates:
   - package-ecosystem: cargo
     directory: /contracts
     schedule: { interval: weekly }
+    ignore:
+      # A major soroban-sdk changes the built WASM, so it needs a planned
+      # upgrade with a testnet redeploy, not an automatic bump.
+      - dependency-name: soroban-sdk
+        update-types: ["version-update:semver-major"]
   - package-ecosystem: github-actions
     directory: /
     schedule: { interval: weekly }
