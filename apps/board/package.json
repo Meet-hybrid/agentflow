@@ -8,10 +8,12 @@
     "build": "next build",
     "start": "next start",
     "typecheck": "tsc --noEmit -p tsconfig.json",
-    "test": "node --experimental-strip-types --test src/app/admin/admin.test.ts",
+    "test": "node --experimental-strip-types --test src/app/admin/admin.test.ts src/app/tasks/logic.test.ts",
     "hash-password": "node scripts/hash-admin-password.mjs"
   },
   "dependencies": {
+    "@stellar/freighter-api": "6.0.1",
+    "@stellar/stellar-sdk": "17.4.0",
     "next": "16.5.1",
     "react": "19.3.1",
     "react-dom": "19.3.1"

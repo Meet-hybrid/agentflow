@@ -6,8 +6,9 @@ import "./globals.css";
 export const dynamic = "force-dynamic";
 
 export const metadata: Metadata = {
-  title: "AgentFlow issues",
-  description: "Open AgentFlow issues, Stellar Wave labels, assignments and the Wave budget.",
+  title: "AgentFlow",
+  description:
+    "Escrow for paid agent work on Stellar: clients fund tasks, agents do them, and a Soroban contract pays only for accepted work.",
 };
 
 export default function RootLayout({ children }: { children: React.ReactNode }) {
@@ -16,10 +17,11 @@ export default function RootLayout({ children }: { children: React.ReactNode }) 
       <body>
         <header className="site-header">
           <div className="site-container site-header-inner">
-            <Link href="/issues" className="site-wordmark">
+            <Link href="/" className="site-wordmark">
               AgentFlow
             </Link>
             <nav className="site-nav" aria-label="Main">
+              <Link href="/tasks">Run a task</Link>
               <Link href="/issues">Issues</Link>
               <Link href="/admin">Admin</Link>
               <a href={REPO_URL}>GitHub</a>
@@ -29,7 +31,7 @@ export default function RootLayout({ children }: { children: React.ReactNode }) 
         {children}
         <footer className="site-footer">
           <div className="site-container site-footer-inner">
-            <p>Read from GitHub. Assignments made here are GitHub assignments.</p>
+            <p>Testnet only. The escrow contract has not been independently audited.</p>
             <nav aria-label="Project">
               <a href={`${REPO_URL}/blob/main/CONTRIBUTING.md`}>Contributing</a>
               <a href={`${REPO_URL}/blob/main/SECURITY.md`}>Security</a>

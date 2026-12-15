@@ -75,6 +75,12 @@ importers:
 
   apps/board:
     dependencies:
+      '@stellar/freighter-api':
+        specifier: 6.0.1
+        version: 6.0.1
+      '@stellar/stellar-sdk':
+        specifier: 17.4.0
+        version: 17.4.0
       next:
         specifier: 16.5.1
         version: 16.5.1(@opentelemetry/api@1.10.0)(@types/node@26.6.12)(react-dom@19.3.1(react@19.3.1))(react@19.3.1)

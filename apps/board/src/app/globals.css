@@ -1330,3 +1330,72 @@ h3 {
   font-size: 12px;
   overflow-wrap: anywhere;
 }
+
+/* Task page */
+.input {
+  box-sizing: border-box;
+}
+.input {
+  box-sizing: border-box;
+}
+.row {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 10px;
+}
+.row .input {
+  width: auto;
+  flex: 1;
+}
+.spread {
+  justify-content: space-between;
+}
+.two-col {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: 20px;
+}
+.two-col .card {
+  margin-bottom: 0;
+}
+.two-col + .card,
+.two-col + section {
+  margin-top: 20px;
+}
+.card .field {
+  margin-bottom: 12px;
+}
+.textarea {
+  height: 90px;
+  padding: 8px 10px;
+  resize: vertical;
+}
+.actions {
+  border-top: 1px solid var(--border);
+  padding-top: 16px;
+}
+.task-list {
+  margin-top: 16px;
+}
+.task-list ul {
+  list-style: none;
+  margin: 0;
+  padding: 0;
+}
+.task-list li {
+  display: flex;
+  gap: 10px;
+  padding: 6px 0;
+  border-bottom: 1px solid var(--border);
+}
+.run-links {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 12px;
+}
+@media (max-width: 760px) {
+  .two-col {
+    grid-template-columns: 1fr;
+  }
+}
