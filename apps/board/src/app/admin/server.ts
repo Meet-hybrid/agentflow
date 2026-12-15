@@ -27,9 +27,9 @@ export type AdminConfig = { passwordHash: string; sessionSecret: string; token: 
 
 // All three must be set in the server's environment, or the admin area stays closed.
 export function adminConfig(): AdminConfig | null {
-  const passwordHash = process.env.ADMIN_PASSWORD_HASH ?? "";
-  const sessionSecret = process.env.ADMIN_SESSION_SECRET ?? "";
-  const token = process.env.GITHUB_ADMIN_TOKEN ?? "";
+  const passwordHash = (process.env.ADMIN_PASSWORD_HASH ?? "").trim();
+  const sessionSecret = (process.env.ADMIN_SESSION_SECRET ?? "").trim();
+  const token = (process.env.GITHUB_ADMIN_TOKEN ?? "").trim();
   if (!passwordHash.startsWith("scrypt:") || sessionSecret.length < 32 || !token) return null;
   return { passwordHash, sessionSecret, token };
 }
@@ -74,6 +74,13 @@ export async function github<T>(
 ): Promise<T> {
   const config = adminConfig();
   if (!config) throw new GitHubError(503, "The admin area is not set up on this server");
+  // A line break or invisible character copied into the token makes fetch throw before
+  // anything reaches GitHub; say which setting is wrong instead.
+  if (!/^[\x21-\x7e]+$/.test(config.token))
+    throw new GitHubError(
+      500,
+      "GITHUB_ADMIN_TOKEN contains a line break or an invisible character. Paste it again in Vercel and redeploy",
+    );
   const response = await fetch(`${GITHUB}${path}`, {
     method: init.method ?? "GET",
     headers: {
@@ -101,6 +108,7 @@ export function errorResponse(error: unknown): Response {
       { error: `GitHub: ${error.message}` },
       { status: error.status >= 500 ? 502 : error.status },
     );
+  console.error("admin request failed", error);
   return Response.json({ error: "Something went wrong" }, { status: 500 });
 }
 
