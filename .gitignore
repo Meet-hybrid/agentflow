@@ -5,6 +5,7 @@ build/
 coverage/
 *.tsbuildinfo
 .vite/
+.next/
 
 # Rust
 target/
