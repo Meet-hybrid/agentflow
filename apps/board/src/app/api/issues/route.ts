@@ -22,7 +22,7 @@ type Issue = {
 type RawIssue = Issue & { pull_request?: unknown };
 
 function headers(): HeadersInit {
-  const token = process.env.GITHUB_TOKEN;
+  const token = process.env.GITHUB_TOKEN?.trim();
   return {
     Accept: "application/vnd.github+json",
     ...(token ? { Authorization: `Bearer ${token}` } : {}),
