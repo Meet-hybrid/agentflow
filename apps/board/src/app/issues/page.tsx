@@ -426,7 +426,8 @@ export default function IssuesPage() {
       </section>
       <p className="issue-footnote">
         This board reads public GitHub issues, assignees, and labels. The Stellar Wave label does
-        not confirm Drips approval or issue availability. Data is cached for up to five minutes.{" "}
+        not confirm Drips approval or issue availability. Data is cached, so a change on GitHub can
+        take up to half an hour to show here.{" "}
         <a href={`${REPO_URL}/issues`} target="_blank" rel="noreferrer">
           Open all issues on GitHub
         </a>
