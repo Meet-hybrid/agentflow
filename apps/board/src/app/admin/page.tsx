@@ -4,7 +4,7 @@ import LoginForm from "./login-form";
 import { adminConfig, isSignedIn } from "./server";
 
 export const metadata: Metadata = {
-  title: "Admin · AgentFlow issues",
+  title: "Admin · AgentFlow",
   robots: { index: false, follow: false },
 };
 

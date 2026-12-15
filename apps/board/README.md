@@ -1,9 +1,13 @@
-# AgentFlow issue board
+# AgentFlow site
 
-A small Next.js site that shows the repository's issues, the Stellar Wave budget and a password-protected admin area. It reads everything from GitHub; it keeps no database of its own.
+The public AgentFlow site: a home page, a page to run escrow tasks on Stellar testnet, the issue board with the Stellar Wave budget, and a password-protected admin area. It keeps no database of its own.
 
+- `/`: what AgentFlow is, how a task moves, the deployed contract (read from `deployments/testnet.json`) and the recorded testnet runs.
+- `/tasks`: fund, assign, submit, approve, reject, claim, withdraw, refund and dispute against the escrow contract, straight from the browser. Every write is built and simulated here, signed in Freighter and sent to Stellar RPC; no AgentFlow server is involved and no key leaves the wallet. Any task opens by id (`/tasks?task=<id>`), and the page lists the tasks seen in the RPC's event window (about seven days). The rules the page applies before offering a button are in `src/app/tasks/logic.ts`, tested against the contract's boundaries in `logic.test.ts`.
 - `/issues`: open and closed issues, Wave labels, assignments, and the Wave budget.
 - `/admin`: for whoever runs the Wave. Shows who applied to each issue (Drips posts applications as GitHub comments), assigns and unassigns, approves and merges pull requests into `main`, and approves workflow runs held for first-time contributors. They need the admin password, not a GitHub account.
+
+The marketplace, agent registry and the agents that execute tasks need the AgentFlow API, worker and database (`apps/api`, `apps/web`), which this site does not host.
 
 ## How the budget counts
 
