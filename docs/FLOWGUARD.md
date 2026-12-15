@@ -8,6 +8,15 @@ FlowGuard scans every open pull request for supply-chain malware patterns and
 merges a pull request once it is approved, green and clean. It complements the
 whole-tree checks in `scripts/check-repo-hygiene.sh`, which CI runs on every push.
 
+> **Auto-merge is currently off (scan-only mode).** FlowGuard still scans
+> every PR, publishes `FlowGuard / malware-scan` and posts its comment, but it
+> never merges: a maintainer merges by hand. Merges made with `GITHUB_TOKEN`
+> are attributed to `github-actions` and do not close the PR's linked issues
+> (`Closes #N`), so Drips would not see the issue as completed and contributors
+> would have to be credited manually. Re-enable with `FLOWGUARD_AUTO_MERGE: "1"`
+> in `.github/workflows/flowguard.yml`, only with a merge token that closes
+> issues.
+
 ## When FlowGuard merges
 
 A pull request is merged only when **all** of these hold:
@@ -106,6 +115,8 @@ access to the repository.
 
 ## Known limitations
 
+- Merges made with `GITHUB_TOKEN` do not close linked issues, so Drips does not
+  credit the contributor. This is why auto-merge is off (see above).
 - Merges made with `GITHUB_TOKEN` do not trigger further workflows, so CI does
   not re-run on `main` after a FlowGuard merge. Switch the workflow to a GitHub
   App token if that matters.
