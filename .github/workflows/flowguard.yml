@@ -71,6 +71,10 @@ jobs:
           FLOWGUARD_REPO: ${{ github.repository }}
           FLOWGUARD_PR: ${{ inputs.pr }}
           FLOWGUARD_DRY_RUN: ${{ inputs.dry_run && '1' || '0' }}
+          # Scan-only: merges made with GITHUB_TOKEN do not close linked issues,
+          # so contributors lose Drips credit. Maintainers merge by hand.
+          # Set to "1" to re-enable (only with a token that closes issues).
+          FLOWGUARD_AUTO_MERGE: "0"
           FLOWGUARD_BRANCHES: "main"
           FLOWGUARD_MERGE_METHOD: squash
           FLOWGUARD_REQUIRED_CHECKS: "Repo hygiene,Contract,TypeScript,Security Audit"

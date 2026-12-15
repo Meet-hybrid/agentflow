@@ -145,7 +145,7 @@ function report(nodes: Node[], now: number): WaveReport[] {
 }
 
 export async function GET() {
-  const token = process.env.GITHUB_TOKEN;
+  const token = process.env.GITHUB_TOKEN?.trim();
   if (!token) {
     return Response.json(
       {
