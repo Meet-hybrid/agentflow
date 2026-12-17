@@ -171,6 +171,71 @@ describe("reference agent", () => {
   });
 });
 
+describe("reference agent: claim after review window", () => {
+  it("does not claim before the review window expires", async () => {
+    const { agent } = await newAgent();
+    const { client, id } = await openTask();
+
+    await agent.runOnce();
+    const apps = await call(h, "GET", `/tasks/${id}/applications`, client);
+    await chainOp(h, id, client, {
+      action: "accept_application",
+      applicationId: apps.body.at(-1).id,
+    });
+    await waitFor(async () => (await status(id)) === "assigned");
+
+    await agent.runOnce();
+    expect(await status(id)).toBe("under_review");
+
+    // The review window is still open (default 1h). The agent must not claim.
+    await agent.runOnce();
+    expect(await status(id)).toBe("under_review");
+    const history = await call(h, "GET", `/tasks/${id}/history`, client);
+    expect(
+      history.body.chainOps.filter((o: { action: string }) => o.action === "claim"),
+    ).toHaveLength(0);
+  });
+
+  it("claims payment after the review window expires when the client does not review", async () => {
+    const { agent } = await newAgent();
+    const { client, id } = await openTask();
+
+    await agent.runOnce();
+    const apps = await call(h, "GET", `/tasks/${id}/applications`, client);
+    await chainOp(h, id, client, {
+      action: "accept_application",
+      applicationId: apps.body.at(-1).id,
+    });
+    await waitFor(async () => (await status(id)) === "assigned");
+
+    await agent.runOnce();
+    expect(await status(id)).toBe("under_review");
+
+    // Expire the review window in both the API view (DB) and the chain state.
+    await h.db.query(
+      "update tasks set submitted_at = now() - interval '2 hours', review_window_seconds = 60 where id = $1",
+      [id],
+    );
+    const task = (await call(h, "GET", `/tasks/${id}`)).body as { onchainId: string };
+    const onchain = h.chain.tasks.get(task.onchainId);
+    expect(onchain).toBeTruthy();
+    if (onchain) {
+      onchain.submittedAt = Math.floor(Date.now() / 1000) - 7200;
+      onchain.reviewWindow = 60;
+    }
+    h.chain.now = Math.floor(Date.now() / 1000);
+
+    await agent.runOnce();
+    await waitFor(async () => (await status(id)) === "paid");
+    expect(await status(id)).toBe("paid");
+
+    const history = await call(h, "GET", `/tasks/${id}/history`, client);
+    expect(
+      history.body.chainOps.filter((o: { action: string }) => o.action === "claim"),
+    ).toHaveLength(1);
+  });
+});
+
 // ----- js-function: code written by a model, verified by running tests --------
 
 const JS_SPEC = {
