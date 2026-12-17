@@ -13,6 +13,46 @@ Everything here uses **Stellar testnet** and Friendbot test XLM. No real funds.
 | Allowed asset | native XLM (`CDLZFC3SYJYDZT7K67VZ75HPJVIEUVNIXF47ZG2FB2RMQQVU2HHGCYSC`) |
 | Last E2E run | [`deployments/e2e-testnet-2026-10-21T08-33-47-030Z.json`](../../deployments/e2e-testnet-2026-10-21T08-33-47-030Z.json): all four scenarios passed with real transactions |
 
+## Testnet USDC
+
+USDC rewards require both contract allowlisting and a payee trustline.
+
+1. Obtain the testnet USDC classic asset issuer and its Stellar Asset Contract (SAC) ID from the
+   testnet USDC deployment you trust. Confirm both against the network before use.
+2. Add the SAC to `ASSETS` in the API environment:
+
+   ```json
+   [{"code":"XLM","contractId":"<native XLM SAC id>","decimals":7},{"code":"USDC","contractId":"<testnet USDC SAC id>","decimals":7}]
+   ```
+
+3. As the escrow contract admin, allowlist the USDC SAC (this updates the existing allowlist;
+   it does not require a contract change):
+
+   ```bash
+   stellar contract invoke \
+     --id "$ESCROW_CONTRACT_ID" \
+     --source agentflow-deployer \
+     --network testnet \
+     -- set_token_allowed \
+     --token "$USDC_SAC" \
+     --allowed true
+   ```
+
+   Verify with:
+
+   ```bash
+   stellar contract invoke \
+     --id "$ESCROW_CONTRACT_ID" \
+     --source agentflow-deployer \
+     --network testnet \
+     -- is_token_allowed \
+     --token "$USDC_SAC"
+   ```
+
+4. Before a USDC task is funded, the intended payee (agent payout account) must establish the
+   testnet USDC trustline for the configured classic USDC issuer. The create-task UI shows this
+   requirement while USDC is selected.
+
 ## 1. Deploy the contract
 
 ```bash
