@@ -130,6 +130,41 @@ describe("auth", () => {
 });
 
 describe("task creation", () => {
+  it("pages tasks stably when rows are inserted and pages history sub-lists with cursors", async () => {
+    const client = await signIn(h);
+    const created = [];
+    for (let i = 0; i < 3; i++) {
+      const res = await call(h, "POST", "/tasks", client, taskBody({ title: `Cursor task ${i}` }));
+      expect(res.status).toBe(201);
+      created.push(res.body);
+    }
+
+    const first = await call(h, "GET", "/tasks?mine=client&limit=2", client);
+    expect(first.status).toBe(200);
+    expect(first.body.items).toHaveLength(2);
+    expect(first.body.nextCursor).toBeTruthy();
+
+    const inserted = await call(h, "POST", "/tasks", client, {
+      ...taskBody({ title: "Inserted during pagination" }),
+    });
+    const second = await call(
+      h,
+      "GET",
+      `/tasks?mine=client&limit=2&cursor=${encodeURIComponent(first.body.nextCursor)}`,
+      client,
+    );
+    expect(second.status).toBe(200);
+    const firstIds = first.body.items.map((t: { id: string }) => t.id);
+    const secondIds = second.body.items.map((t: { id: string }) => t.id);
+    expect(secondIds.every((id: string) => !firstIds.includes(id))).toBe(true);
+    expect(secondIds).not.toContain(inserted.body.id);
+
+    const history = await call(h, "GET", `/tasks/${created[0].id}/history?limit=1`, client);
+    expect(history.status).toBe(200);
+    expect(Array.isArray(history.body.events)).toBe(true);
+    expect(history.body.events).toHaveLength(1);
+  });
+
   it("validates input and keeps drafts private", async () => {
     const client = await signIn(h);
     const bad = await call(
