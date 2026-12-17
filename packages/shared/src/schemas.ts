@@ -131,6 +131,7 @@ export const CHAIN_ACTIONS = [
   "refund",
   "dispute",
   "resolve",
+  "extend_deadline",
 ] as const;
 
 export const prepareChainOpRequest = z.discriminatedUnion("action", [
@@ -148,6 +149,7 @@ export const prepareChainOpRequest = z.discriminatedUnion("action", [
     payeeBps: z.number().int().min(0).max(10_000),
     reason: z.string().trim().min(1).max(2000),
   }),
+  z.object({ action: z.literal("extend_deadline"), newDeadline: z.string().datetime() }),
 ]);
 export type PrepareChainOpRequest = z.infer<typeof prepareChainOpRequest>;
 
