@@ -282,6 +282,13 @@ export function CreateTask() {
             />
           </label>
         </div>
+        {asset === "USDC" && (
+          <p className="notice">
+            USDC funding requires the payee account to have a testnet USDC trustline before funding.
+            A Stellar Account that is receiving USDC must trust the USDC issuer; confirm the issuer
+            and Stellar Asset Contract in the testnet deployment configuration before adding funds.
+          </p>
+        )}
         {error && <ErrorBox message={error} />}
         <button type="submit" disabled={busy || !preview.ok}>
           {busy ? "Creating…" : "Create draft"}

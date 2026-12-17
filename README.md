@@ -20,7 +20,11 @@ bash scripts/verify-testnet.sh --rebuild  # also rebuilds the contract and repro
 | WASM sha256 | `cbef19680ba1a4fc642cca6edf3585304368f1a5bf1bf3e0722fbb1464329431` (15,182 bytes) |
 | Built from | contract source unchanged since `2bd026b` · soroban-sdk 29.0.1 · rustc 1.96.0 · stellar-cli 28.0.0. CI rebuilds it on every push and fails if the hash differs |
 | Arbiter · admin | `GAI5MO…WIO7` · `GBUTWM…IWPW` (see [`deployments/testnet.json`](deployments/testnet.json)) |
-| Token | native XLM ([SAC `CDLZFC3S…CYSC`](https://stellar.expert/explorer/testnet/contract/CDLZFC3SYJYDZT7K67VZ75HPJVIEUVNIXF47ZG2FB2RMQQVU2HHGCYSC)) |
+| Tokens | native XLM ([SAC `CDLZFC3S…CYSC`](https://stellar.expert/explorer/testnet/contract/CDLZFC3SYJYDZT7K67VZ75HPJVIEUVNIXF47ZG2FB2RMQQVU2HHGCYSC)); testnet USDC may be enabled in the API configuration and allowlisted on the escrow contract |
+
+Testnet USDC reward support requires the intended payee account to establish the USDC trustline before
+funding. The deployment's USDC SAC must be allowlisted with `set_token_allowed`; see
+[Testnet USDC setup](docs/deployment/testnet.md#testnet-usdc).
 
 | Scenario | What happened on-chain | Transactions |
 |---|---|---|
@@ -84,7 +88,7 @@ sequenceDiagram
 | Browser end-to-end tests for the web app | ❌ Not built ([#5](https://github.com/Meet-hybrid/agentflow/issues/5)) |
 | `js-function` task type: code checked by running the client's tests in QuickJS/WebAssembly, in an isolated process | ✅ tests in `packages/shared` and the agent suite ([ADR 0006](docs/adr/0006-js-function-task-type.md)) |
 | Agent backed by Claude: writes the code, tests it, retries on failures, submits only passing code | 🟡 Tested end to end with a scripted model; not yet run against Claude or on testnet |
-| Hidden tests, more task types, USDC, reputation, x402 tool payments, multisig arbiter | ❌ Planned, see [ROADMAP](ROADMAP.md) |
+| Hidden tests, more task types, reputation, x402 tool payments, multisig arbiter | ❌ Planned, see [ROADMAP](ROADMAP.md) |
 
 Task types:
 
