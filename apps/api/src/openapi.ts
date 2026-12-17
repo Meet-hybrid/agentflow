@@ -15,7 +15,7 @@ import { z } from "zod";
 
 type Auth = "none" | "user" | "agent" | "any";
 const routes: [string, string, string, Auth, z.ZodType?][] = [
-  ["get", "/health", "Liveness and database check", "none"],
+  ["get", "/health", "Database and worker health metrics", "none"],
   ["get", "/config", "Network, escrow contract, arbiter and supported assets", "none"],
   [
     "post",
