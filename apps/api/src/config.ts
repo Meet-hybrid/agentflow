@@ -16,7 +16,8 @@ const envSchema = z.object({
   STELLAR_RPC_URL: z.string().url().default("https://soroban-testnet.stellar.org"),
   STELLAR_NETWORK_PASSPHRASE: z.string().default("Test SDF Network ; September 2015"),
   ESCROW_CONTRACT_ID: z.string().regex(/^C[A-Z2-7]{55}$/),
-  ARBITER_ADDRESS: z.string().regex(/^G[A-Z2-7]{55}$/),
+  ARBITER_ADDRESSES: z.array(z.string().regex(/^G[A-Z2-7]{55}$/)).min(1),
+  ARBITER_THRESHOLD: z.coerce.number().int().min(1).max(10).default(1),
   /** JSON array of {code, contractId, decimals}. */
   ASSETS: z.string().transform((s, ctx) => {
     try {
