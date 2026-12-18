@@ -144,7 +144,7 @@ export function roleOn(config: Config, task: TaskRow, who: Principal): Role | nu
   if (who.kind === "agent") return task.assigned_agent_id === who.id ? "agent" : null;
   // A client is never the arbiter of their own task, even if the addresses match.
   if (who.id === task.client_id) return "client";
-  if (who.address === config.ARBITER_ADDRESS) return "arbiter";
+  if (who.address === config.ARBITER_ADDRESSES[0]) return "arbiter";
   return null;
 }
 

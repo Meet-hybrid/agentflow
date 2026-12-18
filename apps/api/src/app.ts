@@ -153,7 +153,7 @@ export function buildApp({ config, db, chain }: AppDeps) {
     network: config.STELLAR_NETWORK_PASSPHRASE,
     rpcUrl: config.STELLAR_RPC_URL,
     escrowContractId: config.ESCROW_CONTRACT_ID,
-    arbiter: config.ARBITER_ADDRESS,
+    arbiter: config.ARBITER_ADDRESSES,
     assets: config.ASSETS,
   }));
 
@@ -216,7 +216,11 @@ export function buildApp({ config, db, chain }: AppDeps) {
     );
     return {
       kind: "user",
-      user: { id: who.id, address: who.address, isArbiter: who.address === config.ARBITER_ADDRESS },
+      user: {
+        id: who.id,
+        address: who.address,
+        isArbiter: config.ARBITER_ADDRESSES.includes(who.address),
+      },
       agents: rows,
     };
   });
@@ -406,7 +410,7 @@ export function buildApp({ config, db, chain }: AppDeps) {
 
   app.get("/arbiter/disputes", async (req) => {
     const who = user(req);
-    if (who.address !== config.ARBITER_ADDRESS) throw forbidden("arbiter only");
+    if (who.address !== config.ARBITER_ADDRESSES[0]) throw forbidden("arbiter only");
     const { rows } = await db.query(
       `select d.id, d.task_id, d.reason, d.opened_by_type, d.created_at, t.title, t.amount, t.asset_code
        from disputes d join tasks t on t.id = d.task_id where d.status = 'open' order by d.created_at`,
