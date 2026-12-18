@@ -2,9 +2,9 @@ extern crate std;
 
 use super::*;
 use soroban_sdk::{
-    testutils::{Address as _, AuthorizedFunction, Ledger, MockAuth, MockAuthInvoke},
+    testutils::{Address as _, AuthorizedFunction, Events as _, Ledger, MockAuth, MockAuthInvoke},
     token::{StellarAssetClient, TokenClient},
-    vec, IntoVal, Symbol, Val, Vec,
+    vec, Event as _, IntoVal, Symbol, Val, Vec,
 };
 
 const START: u64 = 1_000_000;
@@ -474,6 +474,151 @@ fn review_window_change_does_not_affect_funded_tasks() {
     s.set_time(START + REVIEW);
     s.escrow.claim(&id);
     assert_eq!(s.balance(&s.agent), AMOUNT);
+}
+
+// ----- Deadline extension ----------------------------------------------------
+
+#[test]
+fn extend_deadline_is_allowed_while_task_is_active() {
+    let s = setup();
+    let new_deadline = DEADLINE + 3_600;
+
+    let funded = s.fund(1);
+    s.escrow.extend_deadline(&funded, &new_deadline);
+    s.assert_signed_by(&s.client, "extend_deadline");
+    assert_eq!(s.escrow.get_task(&funded).deadline, new_deadline);
+
+    let assigned = s.assigned(2);
+    s.escrow.extend_deadline(&assigned, &new_deadline);
+    assert_eq!(s.escrow.get_task(&assigned).deadline, new_deadline);
+
+    let submitted = s.submitted(3);
+    s.escrow.extend_deadline(&submitted, &new_deadline);
+    assert_eq!(s.escrow.get_task(&submitted).deadline, new_deadline);
+}
+
+#[test]
+fn extend_deadline_emits_an_event() {
+    let s = setup();
+    let id = s.fund(1);
+    let new_deadline = DEADLINE + 3_600;
+    s.escrow.extend_deadline(&id, &new_deadline);
+
+    let events = s.env.events().all();
+    assert_eq!(
+        events.events(),
+        &[DeadlineExtended {
+            task_id: id,
+            new_deadline,
+        }
+        .to_xdr(&s.env, &s.escrow.address)]
+    );
+}
+
+#[test]
+fn extend_deadline_fails_for_non_client() {
+    let s = setup();
+    let id = s.assigned(1);
+    let new_deadline = DEADLINE + 3_600;
+    for signer in [&s.agent, &s.stranger, &s.admin] {
+        s.only_signer(
+            signer,
+            "extend_deadline",
+            (id.clone(), new_deadline).into_val(&s.env),
+        );
+        assert!(s.escrow.try_extend_deadline(&id, &new_deadline).is_err());
+    }
+    s.env.mock_all_auths();
+    assert_eq!(s.escrow.get_task(&id).deadline, DEADLINE);
+}
+
+#[test]
+fn extend_deadline_rejects_shorter_or_equal_deadline() {
+    let s = setup();
+    let id = s.fund(1);
+    for new_deadline in [DEADLINE - 1, DEADLINE] {
+        assert_eq!(
+            s.escrow.try_extend_deadline(&id, &new_deadline),
+            Err(Ok(Error::InvalidDeadline)),
+            "deadline {new_deadline}"
+        );
+    }
+    assert_eq!(s.escrow.get_task(&id).deadline, DEADLINE);
+}
+
+#[test]
+fn extend_deadline_must_be_within_the_max_horizon() {
+    let s = setup();
+    let id = s.fund(1);
+    assert_eq!(
+        s.escrow
+            .try_extend_deadline(&id, &(START + MAX_DEADLINE_SECS + 1)),
+        Err(Ok(Error::InvalidDeadline))
+    );
+    // The maximum horizon itself is allowed.
+    let farthest = START + MAX_DEADLINE_SECS;
+    s.escrow.extend_deadline(&id, &farthest);
+    assert_eq!(s.escrow.get_task(&id).deadline, farthest);
+}
+
+#[test]
+fn extend_deadline_requires_a_future_deadline() {
+    let s = setup();
+    let id = s.assigned(1);
+    s.set_time(DEADLINE + 10);
+    // Later than the old deadline, but already in the past.
+    assert_eq!(
+        s.escrow.try_extend_deadline(&id, &(DEADLINE + 5)),
+        Err(Ok(Error::InvalidDeadline))
+    );
+    let future = DEADLINE + 3_600;
+    s.escrow.extend_deadline(&id, &future);
+    assert_eq!(s.escrow.get_task(&id).deadline, future);
+}
+
+#[test]
+fn extend_deadline_is_rejected_in_terminal_and_disputed_states() {
+    let s = setup();
+    let new_deadline = DEADLINE + 3_600;
+
+    let released = s.submitted(1);
+    s.escrow.approve(&released);
+    assert_eq!(
+        s.escrow.try_extend_deadline(&released, &new_deadline),
+        Err(Ok(Error::InvalidState))
+    );
+
+    let refunded = s.fund(2);
+    s.escrow.refund(&refunded);
+    assert_eq!(
+        s.escrow.try_extend_deadline(&refunded, &new_deadline),
+        Err(Ok(Error::InvalidState))
+    );
+
+    let disputed = s.assigned(3);
+    s.escrow.dispute(&disputed, &s.client);
+    assert_eq!(
+        s.escrow.try_extend_deadline(&disputed, &new_deadline),
+        Err(Ok(Error::InvalidState))
+    );
+
+    let resolved = s.assigned(4);
+    s.escrow.dispute(&resolved, &s.client);
+    s.escrow.resolve(&resolved, &5_000);
+    assert_eq!(
+        s.escrow.try_extend_deadline(&resolved, &new_deadline),
+        Err(Ok(Error::InvalidState))
+    );
+}
+
+#[test]
+fn extend_deadline_reports_an_unknown_task() {
+    let s = setup();
+    assert_eq!(
+        s.escrow
+            .try_extend_deadline(&tid(&s.env, 9), &(START + 10_000)),
+        Err(Ok(Error::TaskNotFound))
+    );
 }
 
 // ----- Refunds ---------------------------------------------------------------

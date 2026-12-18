@@ -1,6 +1,6 @@
 # Escrow contract
 
-Source: [`contracts/escrow/src/lib.rs`](../../contracts/escrow/src/lib.rs) · Tests: [`test.rs`](../../contracts/escrow/src/test.rs) (41 tests) and [`props.rs`](../../contracts/escrow/src/props.rs) (4 randomised properties) · SDK: `soroban-sdk 29.0.1`
+Source: [`contracts/escrow/src/lib.rs`](../../contracts/escrow/src/lib.rs) · Tests: [`test.rs`](../../contracts/escrow/src/test.rs) (49 tests) and [`props.rs`](../../contracts/escrow/src/props.rs) (4 randomised properties) · SDK: `soroban-sdk 29.0.1`
 
 The contract holds one client bounty per task id and releases it only through the paths below. It never judges whether work is correct: approval is an authorized signature, not a proof of quality. Work verification happens off-chain (see [architecture](../architecture/overview.md)).
 
@@ -15,6 +15,9 @@ stateDiagram-v2
   Funded --> Assigned: assign(payee) (client, before deadline)
   Assigned --> Funded: abandon (payee)
   Assigned --> Submitted: submit(evidence) (payee, ≤ deadline)
+  Funded --> Funded: extend_deadline(new_deadline) (client)
+  Assigned --> Assigned: extend_deadline(new_deadline) (client)
+  Submitted --> Submitted: extend_deadline(new_deadline) (client)
   Submitted --> Assigned: reject (client, within review window)
   Submitted --> Funded: abandon (payee)
   Submitted --> Released: approve (client)
@@ -35,6 +38,7 @@ stateDiagram-v2
 | `fund(task_id, client, token, amount, deadline)` | client | Transfers `amount` into escrow; `task_id` can be funded once ever |
 | `assign(task_id, payee)` | client | Names the account to be paid |
 | `submit(task_id, evidence)` | payee | Records the 32-byte submission digest; starts the review window |
+| `extend_deadline(task_id, new_deadline)` | client | Moves the deadline later while Funded, Assigned or Submitted; must be after the current deadline and within 90 days of now |
 | `reject(task_id)` | client | Back to Assigned; counts rejections |
 | `approve(task_id)` | client | Pays the full amount to the payee |
 | `claim(task_id)` | payee | Pays the payee once the review window has passed with no decision |
@@ -45,7 +49,7 @@ stateDiagram-v2
 | `set_arbiter`, `set_review_window`, `set_token_allowed` | admin | Affect **future** tasks only |
 | `get_task`, `get_config`, `is_token_allowed`, `bump` | anyone | Views; `bump` extends a task's storage TTL |
 
-Limits: deadline within 90 days of funding; review window between 60 seconds and 30 days.
+Limits: deadline within 90 days of funding; extensions must stay within 90 days of now; review window between 60 seconds and 30 days.
 
 ## Authorization model
 
@@ -60,7 +64,8 @@ Limits: deadline within 90 days of funding; review window between 60 seconds and
 - **No unauthorized movement:** tests sign with every wrong party for each money-moving function and assert failure with balances unchanged.
 - **Exact splits:** `resolve` sends the remainder to the client, so no stroop is lost to rounding (tested with an odd amount and 33.33%).
 - **Re-entrancy:** Soroban forbids re-entering a contract during its own execution; the contract also updates state before transferring.
-- **Frozen disputes:** while Disputed, approve, claim, refund and abandon all fail.
+- **Frozen disputes:** while Disputed, approve, claim, refund, abandon and extend_deadline all fail.
+- **Deadline extension control:** only the client can extend a deadline, only to a later time, only within the 90-day horizon, and never once the task is terminal or disputed.
 
 ## Errors
 
@@ -68,7 +73,7 @@ Limits: deadline within 90 days of funding; review window between 60 seconds and
 
 ## Events
 
-All events have the event name as the first topic and the task id as the second: `funded`, `assigned`, `submitted`, `rejected`, `abandoned`, `released` (with `by_timeout`), `refunded`, `disputed`, `resolved` (with both amounts). The API's worker indexes them.
+All events have the event name as the first topic and the task id as the second: `funded`, `assigned`, `submitted`, `deadline_extended` (with the new deadline), `rejected`, `abandoned`, `released` (with `by_timeout`), `refunded`, `disputed`, `resolved` (with both amounts). The API's worker indexes them.
 
 ## Trust assumptions and known limitations
 
