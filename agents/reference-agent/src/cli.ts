@@ -23,6 +23,12 @@
  *   AGENT_MAX_FEE_STROOPS      highest fee the agent will sign (default 50000000 = 5 XLM)
  *   AGENT_CODE_MODEL           Claude model that writes js-function code (default claude-opus-5-5)
  *   ANTHROPIC_API_KEY          credentials for that model (or a profile from `ant auth login`)
+ *   AGENT_CONTAINER_SANDBOX    comma-separated task types to run in the optional rootless
+ *                              container sandbox (default: none; the process sandbox is used)
+ *   AGENT_CONTAINER_RUNTIME    container runtime command (default podman)
+ *   AGENT_CONTAINER_IMAGE      container image (default node:22-alpine)
+ *   AGENT_CONTAINER_CPUS       CPU limit in cores (default 1)
+ *   AGENT_CONTAINER_MEMORY_MB  memory limit in MiB (default 256)
  *
  * The agent only takes the task types it is registered for: add the
  * js-function capability to the agent to let it take code tasks.
@@ -30,7 +36,7 @@
 import { cliSigner, keypairSigner, resolveSecret, type Signer } from "@agentflow/stellar";
 import { ReferenceAgent } from "./agent.ts";
 import { ClaudeCodeWriter } from "./executors/claude-writer.ts";
-import { createExecutors } from "./executors/index.ts";
+import { type CreateExecutorsOptions, createExecutors } from "./executors/index.ts";
 import { loadTaskRulesFile, type TaskRules } from "./task-rules.ts";
 
 function payoutSigner(): Signer {
@@ -64,6 +70,16 @@ if (process.env.AGENT_CONFIG_FILE) {
   }
 }
 
+const containerTaskTypes = (process.env.AGENT_CONTAINER_SANDBOX ?? "")
+  .split(",")
+  .map((s) => s.trim())
+  .filter(Boolean);
+const sandbox: CreateExecutorsOptions["sandbox"] = containerTaskTypes.length
+  ? Object.fromEntries(
+      containerTaskTypes.map((taskType) => [taskType, { mode: "container" as const }]),
+    )
+  : undefined;
+
 const agent = new ReferenceAgent({
   apiUrl: process.env.AGENTFLOW_API_URL ?? "http://127.0.0.1:8787",
   apiKey: key,
@@ -75,6 +91,7 @@ const agent = new ReferenceAgent({
   maxFeeStroops: BigInt(process.env.AGENT_MAX_FEE_STROOPS ?? "50000000"),
   executors: createExecutors({
     writer: new ClaudeCodeWriter({ model: process.env.AGENT_CODE_MODEL || undefined }),
+    sandbox,
   }),
 });
 await agent.init();

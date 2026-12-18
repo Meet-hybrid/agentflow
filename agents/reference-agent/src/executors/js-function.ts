@@ -7,13 +7,19 @@
  * The model is behind the `CodeWriter` interface, so the loop is tested
  * without network access and other providers can be plugged in.
  */
-import { hashJson, type JsFunctionSpec, jsFunctionSpecSchema } from "@agentflow/shared";
+import { fileURLToPath } from "node:url";
+import {
+  hashJson,
+  type JsFunctionSpec,
+  type JsTestReport,
+  jsFunctionSpecSchema,
+} from "@agentflow/shared";
 import {
   type IsolatedOptions,
   runJsFunctionTestsIsolated,
 } from "@agentflow/shared/js-function-runner";
-import { SandboxError } from "../sandbox.ts";
-import type { ExecutionResult, TaskExecutor } from "./index.ts";
+import { runSandboxed, SandboxError } from "../sandbox.ts";
+import type { ExecutionResult, ExecutorSandboxOptions, TaskExecutor } from "./index.ts";
 
 /** One conversation with a model about one task. */
 export interface CodeSession {
@@ -36,15 +42,48 @@ export interface JsFunctionExecutorOptions {
   maxRounds?: number;
   /** Local test runner; replaceable in tests. */
   runTests?: typeof runJsFunctionTestsIsolated;
+  /** Optional isolation kind for the local test runner. */
+  sandbox?: ExecutorSandboxOptions;
 }
 
 /** Tasks shorter than this leave the model too little time to work. */
 export const MIN_JS_DURATION_SECONDS = 120;
 const LOCAL_TEST_TIMEOUT_MS = 30_000;
+const TESTS_ENTRY = fileURLToPath(new URL("./js-function-tests-entry.ts", import.meta.url));
+
+function containerTestRunner(sandbox: ExecutorSandboxOptions) {
+  return async (
+    spec: JsFunctionSpec,
+    code: string,
+    testOpts: IsolatedOptions,
+  ): Promise<JsTestReport> => {
+    const started = Date.now();
+    try {
+      return (await runSandboxed(
+        TESTS_ENTRY,
+        { spec, code, limits: testOpts.limits },
+        { timeoutMs: testOpts.timeoutMs, ...sandbox },
+      )) as JsTestReport;
+    } catch (e) {
+      const error = e instanceof SandboxError ? e.message : String(e);
+      return {
+        method: "test-suite",
+        matches: false,
+        passed: 0,
+        total: spec.tests.length,
+        failures: [{ test: 0, error }],
+        durationMs: Date.now() - started,
+      };
+    }
+  };
+}
 
 export function jsFunctionExecutor(opts: JsFunctionExecutorOptions): TaskExecutor {
   const maxRounds = opts.maxRounds ?? 3;
-  const runTests = opts.runTests ?? runJsFunctionTestsIsolated;
+  const sandbox = opts.sandbox ?? {};
+  const runTests =
+    opts.runTests ??
+    (sandbox.mode === "container" ? containerTestRunner(sandbox) : runJsFunctionTestsIsolated);
   const id = `agentflow-reference/js-function@1+${opts.writer.model}`;
 
   return {
