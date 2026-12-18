@@ -2,7 +2,7 @@ import { type CsvAggregateSpec, hashJson, runCsvAggregate } from "@agentflow/sha
 import { Keypair, Networks, StrKey, TransactionBuilder } from "@stellar/stellar-sdk";
 import type { FastifyInstance } from "fastify";
 import { buildApp } from "../src/app.ts";
-import { loadConfig } from "../src/config.ts";
+import { loadConfig, type Config } from "../src/config.ts";
 import { migrate } from "../src/db/migrate.ts";
 import { createPool, type Db } from "../src/db/pool.ts";
 import { FakeChain } from "./fake-chain.ts";
@@ -24,18 +24,19 @@ export async function setup(): Promise<Harness> {
   const db = createPool(DB_URL);
   await db.query("drop schema public cascade; create schema public;");
   await migrate(db);
-  const arbiter = Keypair.random();
-  const contractId = StrKey.encodeContract(Buffer.alloc(32, 9));
-  const config = loadConfig({
+  const config: Config = loadConfig({
     DATABASE_URL: DB_URL,
-    ESCROW_CONTRACT_ID: contractId,
-    ARBITER_ADDRESS: arbiter.publicKey(),
+    ESCROW_CONTRACT_ID: StrKey.encodeContract(Buffer.alloc(32, 9)),
+    ARBITER_ADDRESSES: ["GAI5MOCF2NQWICQXGEQ4V6UXW72FNFW7XRDZ43ZWUO2OVWH4CXIEWIO7"],
+    ARBITER_THRESHOLD: "1",
     ASSETS: JSON.stringify([
       { code: "XLM", contractId: StrKey.encodeContract(Buffer.alloc(32, 1)), decimals: 7 },
     ]),
     SEP10_SERVER_SECRET: Keypair.random().secret(),
     LOG_LEVEL: "silent",
   });
+  const arbiter = Keypair.fromPublicKey(config.ARBITER_ADDRESSES[0]!);
+  const contractId = StrKey.encodeContract(Buffer.alloc(32, 9));
   const chain = new FakeChain(contractId, PASS);
   const app = buildApp({ config, db, chain });
   await app.ready();
