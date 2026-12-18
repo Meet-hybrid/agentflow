@@ -146,7 +146,33 @@ export function buildApp({ config, db, chain }: AppDeps) {
 
   app.get("/health", async () => {
     await db.query("select 1");
-    return { ok: true };
+    const [indexer, worker, oldOps] = await Promise.all([
+      db.query<{ ledger: number | null }>(
+        "select ledger from indexer_state where key = 'escrow'",
+      ),
+      db.query<{ cursor: string | null }>(
+        "select cursor from indexer_state where key = 'worker'",
+      ),
+      db.query<{ count: string }>(
+        `select count(*)::text as count from chain_ops
+         where status = 'submitted' and submitted_at < now() - interval '10 minutes'`,
+      ),
+    ]);
+    const lastSuccess = worker.rows[0]?.cursor ? new Date(worker.rows[0].cursor) : null;
+    const validSuccess =
+      lastSuccess !== null && !Number.isNaN(lastSuccess.getTime()) ? lastSuccess : null;
+    const workerStale =
+      validSuccess === null || validSuccess.getTime() < Date.now() - 60_000;
+    return {
+      ok: !workerStale,
+      workerLastSuccessAt: validSuccess?.toISOString() ?? null,
+      lastSuccessfulIteration: validSuccess?.toISOString() ?? null,
+      indexerLedger: indexer.rows[0]?.ledger ?? null,
+      indexerCursorLedger: indexer.rows[0]?.ledger ?? null,
+      staleSubmittedOps: Number(oldOps.rows[0]?.count ?? 0),
+      submittedOpsOlderThan10Minutes: Number(oldOps.rows[0]?.count ?? 0),
+      workerStale,
+    };
   });
 
   app.get("/config", async () => ({
