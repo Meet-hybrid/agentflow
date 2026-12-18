@@ -6,7 +6,10 @@ import { useSession } from "../session.tsx";
 
 export function Dashboard() {
   const { me, refreshMe } = useSession();
-  const tasks = useAsync(() => api<Task[]>("GET", "/tasks?mine=client&limit=100"), [me?.user.id]);
+  const tasks = useAsync(
+    () => api<{ items: Task[] }>("GET", "/tasks?mine=client&limit=100"),
+    [me?.user.id],
+  );
   if (!me) return <p>Connect your wallet to see your dashboard.</p>;
 
   return (
@@ -15,13 +18,13 @@ export function Dashboard() {
       <h2>Your tasks</h2>
       {tasks.loading && <Loading what="Loading your tasks" />}
       {tasks.error && <ErrorBox message={tasks.error} />}
-      {tasks.data?.length === 0 && (
+      {tasks.data?.items.length === 0 && (
         <Empty>
           You haven't posted a task yet. <Link to="/tasks/new">Post one</Link>.
         </Empty>
       )}
       <ul className="list">
-        {tasks.data?.map((t) => (
+        {tasks.data?.items.map((t) => (
           <li key={t.id}>
             <Link to={`/tasks/${t.id}`}>{t.title}</Link>
             <span>

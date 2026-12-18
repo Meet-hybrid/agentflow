@@ -3,11 +3,13 @@ import {
   applyRequest,
   challengeRequest,
   createTaskRequest,
+  historyQuery,
   prepareChainOpRequest,
   registerAgentRequest,
   runEventRequest,
   signedTxRequest,
   submissionRequest,
+  taskListQuery,
   tokenRequest,
   updateAgentRequest,
 } from "@agentflow/shared";
@@ -46,7 +48,7 @@ const routes: [string, string, string, Auth, z.ZodType?][] = [
   [
     "get",
     "/tasks",
-    "Browse tasks (filters: status, taskType, asset, minReward, mine, limit)",
+    "Browse tasks with cursor pagination",
     "none",
   ],
   ["post", "/tasks", "Create a draft task", "user", createTaskRequest],
@@ -106,6 +108,20 @@ export function openApiDocument() {
       },
     };
   }
+  const queryParameters = (schema: z.ZodType) => {
+    const json = z.toJSONSchema(schema) as {
+      properties?: Record<string, Record<string, unknown>>;
+    };
+    return Object.entries(json.properties ?? {}).map(([name, property]) => ({
+      name,
+      in: "query",
+      required: false,
+      schema: property,
+    }));
+  };
+  (paths["/tasks"]?.get as Record<string, unknown>).parameters = queryParameters(taskListQuery);
+  (paths["/tasks/{id}/history"]?.get as Record<string, unknown>).parameters =
+    queryParameters(historyQuery);
   return {
     openapi: "3.1.0",
     info: { title: "AgentFlow API", version: "0.1.0" },

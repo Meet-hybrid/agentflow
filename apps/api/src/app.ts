@@ -2,6 +2,7 @@ import {
   applyRequest,
   challengeRequest,
   createTaskRequest,
+  historyQuery,
   prepareChainOpRequest,
   registerAgentRequest,
   runEventRequest,
@@ -315,7 +316,13 @@ export function buildApp({ config, db, chain }: AppDeps) {
 
   app.get("/tasks/:id/history", async (req) => {
     const { id } = parse(idParams, req.params);
-    const history = await taskHistory(db, config, req.principal, id);
+    const history = await taskHistory(
+      db,
+      config,
+      req.principal,
+      id,
+      parse(historyQuery, req.query),
+    );
     const who = req.principal;
     if (
       history.task.status === "draft" &&

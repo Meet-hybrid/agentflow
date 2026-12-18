@@ -86,6 +86,18 @@ export const taskListQuery = z.object({
   minReward: decimalAmount.optional(),
   mine: z.enum(["client", "agent"]).optional(),
   limit: z.coerce.number().int().min(1).max(100).default(50),
+  cursor: z.string().max(2000).optional(),
+});
+
+export const historyQuery = z.object({
+  limit: z.coerce.number().int().min(1).max(100).default(50),
+  cursor: z.string().max(2000).optional(),
+  eventsCursor: z.string().max(2000).optional(),
+  chainOpsCursor: z.string().max(2000).optional(),
+  submissionsCursor: z.string().max(2000).optional(),
+  reviewsCursor: z.string().max(2000).optional(),
+  disputesCursor: z.string().max(2000).optional(),
+  agentRunsCursor: z.string().max(2000).optional(),
 });
 
 export const applyRequest = z.object({ message: z.string().trim().max(1000).default("") });
@@ -131,6 +143,7 @@ export const CHAIN_ACTIONS = [
   "refund",
   "dispute",
   "resolve",
+  "extend_deadline",
 ] as const;
 
 export const prepareChainOpRequest = z.discriminatedUnion("action", [
@@ -148,6 +161,7 @@ export const prepareChainOpRequest = z.discriminatedUnion("action", [
     payeeBps: z.number().int().min(0).max(10_000),
     reason: z.string().trim().min(1).max(2000),
   }),
+  z.object({ action: z.literal("extend_deadline"), newDeadline: z.string().datetime() }),
 ]);
 export type PrepareChainOpRequest = z.infer<typeof prepareChainOpRequest>;
 

@@ -14,6 +14,7 @@ import {
   type TaskStatus,
   type TaskType,
   type taskListQuery,
+  type historyQuery,
 } from "@agentflow/shared";
 import { runJsFunctionTestsIsolated } from "@agentflow/shared/js-function-runner";
 import { fromBaseUnits, toBaseUnits } from "@agentflow/stellar";
@@ -22,6 +23,21 @@ import type { AgentPrincipal, Principal, UserPrincipal } from "../auth.ts";
 import type { Config } from "../config.ts";
 import { type Db, isUniqueViolation, type Tx, withTx } from "../db/pool.ts";
 import { badRequest, conflict, forbidden, notFound } from "../errors.ts";
+
+function encodeCursor(value: Record<string, unknown>) {
+  return Buffer.from(JSON.stringify(value)).toString("base64url");
+}
+
+function decodeCursor(cursor: string): Record<string, unknown> {
+  try {
+    const value = JSON.parse(Buffer.from(cursor, "base64url").toString("utf8"));
+    if (!value || typeof value !== "object" || Array.isArray(value)) throw new Error();
+    if (typeof value.id !== "string") throw new Error();
+    return value;
+  } catch {
+    throw badRequest("invalid cursor");
+  }
+}
 
 export interface TaskRow {
   id: string;
@@ -241,11 +257,28 @@ export async function listTasks(
     const asset = assetFor(config, q.asset ?? config.ASSETS[0]?.code ?? "XLM");
     where.push(`t.amount >= ${arg(toBaseUnits(q.minReward, asset.decimals).toString())}`);
   }
+  if (q.cursor) {
+    const cursor = decodeCursor(q.cursor);
+    if (typeof cursor.createdAt !== "string" || typeof cursor.id !== "string")
+      throw badRequest("invalid cursor");
+    where.push(
+      `(t.created_at, t.id) < (${arg(new Date(cursor.createdAt))}::timestamptz, ${arg(cursor.id)}::uuid)`,
+    );
+  }
   const { rows } = await db.query<TaskRow>(
-    `${TASK_SELECT} where ${where.join(" and ")} order by t.created_at desc limit ${arg(q.limit)}`,
+    `${TASK_SELECT} where ${where.join(" and ")} order by t.created_at desc, t.id desc limit ${arg(q.limit + 1)}`,
     args,
   );
-  return rows.map((r) => taskView(config, r, { includeSpec: false }));
+  const hasMore = rows.length > q.limit;
+  const page = rows.slice(0, q.limit);
+  const last = page.at(-1);
+  return {
+    items: page.map((r) => taskView(config, r, { includeSpec: false })),
+    nextCursor:
+      hasMore && last
+        ? encodeCursor({ createdAt: last.created_at.toISOString(), id: last.id })
+        : null,
+  };
 }
 
 export async function cancelDraft(db: Db, user: UserPrincipal, taskId: string) {
@@ -521,48 +554,158 @@ async function verify(task: TaskRow, output: unknown, outputSha256: string) {
 
 // ----- History ----------------------------------------------------------------
 
-export async function taskHistory(db: Db, config: Config, who: Principal | null, taskId: string) {
+export async function taskHistory(
+  db: Db,
+  config: Config,
+  who: Principal | null,
+  taskId: string,
+  q: z.infer<typeof historyQuery>,
+) {
   const task = await getTask(db, taskId);
   const role = who ? roleOn(config, task, who) : null;
-  const [events, ops, submissions, reviews, disputes, runs] = await Promise.all([
-    db.query(
-      "select id, actor_type, actor_id, action, from_status, to_status, detail, created_at from task_events where task_id = $1 order by id",
-      [taskId],
-    ),
-    db.query(
-      `select id, action, contract_fn, signer, status, tx_hash, error, ledger, created_at, submitted_at, finished_at
-       from chain_ops where task_id = $1 and status <> 'superseded' order by created_at`,
-      [taskId],
-    ),
-    db.query(
-      `select id, agent_id, attempt, status, output, evidence, output_sha256, digest, verification, created_at
-       from submissions where task_id = $1 order by attempt`,
-      [taskId],
-    ),
-    db.query(
-      "select id, submission_id, decision, reason, created_at from reviews where task_id = $1 order by created_at",
-      [taskId],
-    ),
-    db.query(
-      `select id, opened_by_type, reason, status, payee_bps, resolution_reason, created_at, resolved_at
-       from disputes where task_id = $1 order by created_at`,
-      [taskId],
-    ),
-    db.query(
-      "select id, agent_id, status, message, detail, created_at from agent_runs where task_id = $1 order by id",
-      [taskId],
-    ),
-  ]);
+  const cursor = (named: string | undefined) => named ?? q.cursor;
+
+  const eventsCursor = cursor(q.eventsCursor)
+    ? decodeCursor(cursor(q.eventsCursor) as string)
+    : null;
+  const eventsWhere = eventsCursor
+    ? "and id > $2::uuid"
+    : "";
+  const eventsArgs: unknown[] = [taskId];
+  if (eventsCursor) eventsArgs.push(eventsCursor.id);
+
+  const opsCursor = cursor(q.chainOpsCursor) ? decodeCursor(cursor(q.chainOpsCursor) as string) : null;
+  const opsWhere = opsCursor
+    ? "and (created_at > $2::timestamptz or (created_at = $2::timestamptz and id > $3::uuid))"
+    : "";
+  const opsArgs: unknown[] = [taskId];
+  if (opsCursor)
+    opsArgs.push(
+      typeof opsCursor.createdAt === "string" ? new Date(opsCursor.createdAt) : new Date(0),
+      opsCursor.id,
+    );
+
+  const submissionsCursor = cursor(q.submissionsCursor)
+    ? decodeCursor(cursor(q.submissionsCursor) as string)
+    : null;
+  const submissionsWhere = submissionsCursor
+    ? "and (attempt > $2 or (attempt = $2 and id > $3::uuid))"
+    : "";
+  const submissionsArgs: unknown[] = [taskId];
+  if (submissionsCursor)
+    submissionsArgs.push(
+      typeof submissionsCursor.attempt === "number" ? submissionsCursor.attempt : 0,
+      submissionsCursor.id,
+    );
+
+  const reviewsCursor = cursor(q.reviewsCursor) ? decodeCursor(cursor(q.reviewsCursor) as string) : null;
+  const reviewsWhere = reviewsCursor
+    ? "and (created_at > $2::timestamptz or (created_at = $2::timestamptz and id > $3::uuid))"
+    : "";
+  const reviewsArgs: unknown[] = [taskId];
+  if (reviewsCursor)
+    reviewsArgs.push(
+      typeof reviewsCursor.createdAt === "string" ? new Date(reviewsCursor.createdAt) : new Date(0),
+      reviewsCursor.id,
+    );
+
+  const disputesCursor = cursor(q.disputesCursor)
+    ? decodeCursor(cursor(q.disputesCursor) as string)
+    : null;
+  const disputesWhere = disputesCursor
+    ? "and (created_at > $2::timestamptz or (created_at = $2::timestamptz and id > $3::uuid))"
+    : "";
+  const disputesArgs: unknown[] = [taskId];
+  if (disputesCursor)
+    disputesArgs.push(
+      typeof disputesCursor.createdAt === "string"
+        ? new Date(disputesCursor.createdAt)
+        : new Date(0),
+      disputesCursor.id,
+    );
+
+  const runsCursor = cursor(q.agentRunsCursor) ? decodeCursor(cursor(q.agentRunsCursor) as string) : null;
+  const runsWhere = runsCursor ? "and id > $2::uuid" : "";
+  const runsArgs: unknown[] = [taskId];
+  if (runsCursor) runsArgs.push(runsCursor.id);
+
+  const events = await db.query(
+    `select id, actor_type, actor_id, action, from_status, to_status, detail, created_at
+     from task_events where task_id = $1 ${eventsWhere} order by id asc limit ${q.limit + 1}`,
+    eventsArgs,
+  );
+  const ops = await db.query(
+    `select id, action, contract_fn, signer, status, tx_hash, error, ledger, created_at, submitted_at, finished_at
+     from chain_ops where task_id = $1 and status <> 'superseded' ${opsWhere}
+     order by created_at asc, id asc limit ${q.limit + 1}`,
+    opsArgs,
+  );
+  const submissions = await db.query(
+    `select id, agent_id, attempt, status, output, evidence, output_sha256, digest, verification, created_at
+     from submissions where task_id = $1 ${submissionsWhere}
+     order by attempt asc, id asc limit ${q.limit + 1}`,
+    submissionsArgs,
+  );
+  const reviews = await db.query(
+    `select id, submission_id, decision, reason, created_at from reviews
+     where task_id = $1 ${reviewsWhere} order by created_at asc, id asc limit ${q.limit + 1}`,
+    reviewsArgs,
+  );
+  const disputes = await db.query(
+    `select id, opened_by_type, reason, status, payee_bps, resolution_reason, created_at, resolved_at
+     from disputes where task_id = $1 ${disputesWhere}
+     order by created_at asc, id asc limit ${q.limit + 1}`,
+    disputesArgs,
+  );
+  const runs = await db.query(
+    `select id, agent_id, status, message, detail, created_at from agent_runs
+     where task_id = $1 ${runsWhere} order by id asc limit ${q.limit + 1}`,
+    runsArgs,
+  );
+
+  const page = <T extends { id: string }>(rows: T[], cursorValue: (row: T) => unknown) => {
+    const hasMore = rows.length > q.limit;
+    const items = rows.slice(0, q.limit);
+    const last = items.at(-1);
+    return { items, nextCursor: hasMore && last ? encodeCursor(cursorValue(last) as Record<string, unknown>) : null };
+  };
+  const eventsPage = page(events.rows as { id: string }[], (r) => ({ id: r.id }));
+  const opsPage = page(ops.rows as { id: string; created_at: Date }[], (r) => ({
+    createdAt: r.created_at.toISOString(),
+    id: r.id,
+  }));
+  const submissionsPage = page(submissions.rows as { id: string; attempt: number }[], (r) => ({
+    attempt: r.attempt,
+    id: r.id,
+  }));
+  const reviewsPage = page(reviews.rows as { id: string; created_at: Date }[], (r) => ({
+    createdAt: r.created_at.toISOString(),
+    id: r.id,
+  }));
+  const disputesPage = page(disputes.rows as { id: string; created_at: Date }[], (r) => ({
+    createdAt: r.created_at.toISOString(),
+    id: r.id,
+  }));
+  const runsPage = page(runs.rows as { id: string }[], (r) => ({ id: r.id }));
   // Outputs are visible to the parties and the arbiter; others see hashes only.
   const canSeeOutput = role !== null;
   return {
     task: taskView(config, task, { includeSpec: true }),
     role,
-    events: events.rows,
-    chainOps: ops.rows,
-    submissions: submissions.rows.map((s) => (canSeeOutput ? s : { ...s, output: undefined })),
-    reviews: reviews.rows,
-    disputes: disputes.rows,
-    agentRuns: runs.rows,
+    events: eventsPage.items,
+    eventsNextCursor: eventsPage.nextCursor,
+    chainOps: opsPage.items,
+    chainOpsNextCursor: opsPage.nextCursor,
+    submissions: submissionsPage.items.map((s) =>
+      canSeeOutput ? s : { ...s, output: undefined },
+    ),
+    submissionsNextCursor: submissionsPage.nextCursor,
+    reviews: reviewsPage.items,
+    reviewsNextCursor: reviewsPage.nextCursor,
+    disputes: disputesPage.items,
+    disputesNextCursor: disputesPage.nextCursor,
+    agentRuns: runsPage.items,
+    agentRunsNextCursor: runsPage.nextCursor,
+    nextCursor: eventsPage.nextCursor,
   };
 }
