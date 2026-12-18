@@ -13,6 +13,11 @@
  *   AGENT_PAYOUT_SECRET_FILE   or a file holding the secret (chmod 600)
  *   AGENT_PAYOUT_SECRET        or the secret itself (local testnet only)
  *   AGENT_MIN_REWARD           minimum reward to apply for (default 1)
+ *   AGENT_CONFIG_FILE          JSON file with operator task rules: minimum
+ *                              reward per token, accepted task types, minimum
+ *                              time before the deadline, maximum input size
+ *                              (see agent.config.example.json; validated at
+ *                              start-up, a bad config stops the agent)
  *   AGENT_POLL_SECONDS         poll interval for `run` (default 15)
  *   AGENT_STATE_DIR            local state directory (default ./.agent-state)
  *   AGENT_MAX_FEE_STROOPS      highest fee the agent will sign (default 50000000 = 5 XLM)
@@ -26,6 +31,7 @@ import { cliSigner, keypairSigner, resolveSecret, type Signer } from "@agentflow
 import { ReferenceAgent } from "./agent.ts";
 import { ClaudeCodeWriter } from "./executors/claude-writer.ts";
 import { createExecutors } from "./executors/index.ts";
+import { loadTaskRulesFile, type TaskRules } from "./task-rules.ts";
 
 function payoutSigner(): Signer {
   const alias = process.env.AGENT_PAYOUT_STELLAR_KEY;
@@ -46,11 +52,24 @@ if (!key) {
   process.exit(2);
 }
 
+// Operator task rules are validated before anything else starts: a bad
+// config stops the agent here with a clear message.
+let taskRules: TaskRules | undefined;
+if (process.env.AGENT_CONFIG_FILE) {
+  try {
+    taskRules = await loadTaskRulesFile(process.env.AGENT_CONFIG_FILE);
+  } catch (e) {
+    console.error(e instanceof Error ? e.message : String(e));
+    process.exit(2);
+  }
+}
+
 const agent = new ReferenceAgent({
   apiUrl: process.env.AGENTFLOW_API_URL ?? "http://127.0.0.1:8787",
   apiKey: key,
   signer: payoutSigner(),
   minReward: process.env.AGENT_MIN_REWARD ?? "1",
+  taskRules,
   stateDir: process.env.AGENT_STATE_DIR ?? ".agent-state",
   maxExecutionAttempts: 3,
   maxFeeStroops: BigInt(process.env.AGENT_MAX_FEE_STROOPS ?? "50000000"),

@@ -20,6 +20,7 @@ import {
 import { ReferenceAgent } from "../src/agent.ts";
 import { createExecutors } from "../src/executors/index.ts";
 import type { CodeWriter } from "../src/executors/js-function.ts";
+import type { TaskRules } from "../src/task-rules.ts";
 
 let h: Harness;
 let url: string;
@@ -43,7 +44,11 @@ afterAll(async () => {
 
 async function newAgent(
   minReward = "1",
-  opts: { capabilities?: Record<string, unknown>[]; writer?: CodeWriter } = {},
+  opts: {
+    capabilities?: Record<string, unknown>[];
+    writer?: CodeWriter;
+    taskRules?: TaskRules;
+  } = {},
 ) {
   const operator = await signIn(h);
   const payout = Keypair.random();
@@ -57,6 +62,7 @@ async function newAgent(
     apiKey: reg.body.apiKey,
     signer: keypairSigner(payout.secret()),
     minReward,
+    taskRules: opts.taskRules,
     stateDir: await mkdtemp(join(tmpdir(), "agentflow-agent-")),
     maxExecutionAttempts: 2,
     maxFeeStroops: 50_000_000n,
@@ -127,6 +133,24 @@ describe("reference agent", () => {
     await agent.runOnce();
     expect((await call(h, "GET", `/tasks/${id}/applications`, client)).body).toHaveLength(0);
     expect(logs.some((l) => l.event === "declined" && l.taskId === id)).toBe(true);
+  });
+
+  it("skips tasks the operator rules rule out and logs why", async () => {
+    const { agent } = await newAgent("1", {
+      taskRules: {
+        minRewardPerToken: { XLM: "100" },
+        acceptedTaskTypes: ["js-function"],
+        maxInputSizeBytes: 10,
+      },
+    });
+    const { client, id } = await openTask();
+    await agent.runOnce();
+    expect((await call(h, "GET", `/tasks/${id}/applications`, client)).body).toHaveLength(0);
+    const declined = logs.find((l) => l.event === "declined" && l.taskId === id);
+    const reasons = ((declined?.reasons ?? []) as string[]).join("\n");
+    expect(reasons).toContain("not in acceptedTaskTypes");
+    expect(reasons).toContain("below minimum 100 XLM");
+    expect(reasons).toContain("exceeds maximum 10 bytes");
   });
 
   it("disputes a rejection of output that matches recomputation", async () => {

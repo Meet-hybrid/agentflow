@@ -37,7 +37,7 @@ Register new executors in `createExecutors` in `agents/reference-agent/src/execu
 
 `agents/reference-agent` implements the contract above:
 
-- **Policy:** applies only to supported task types, within its `maxRows`, at or above `AGENT_MIN_REWARD`, and with enough time before the deadline.
+- **Policy:** applies only to supported task types, within its `maxRows`, at or above `AGENT_MIN_REWARD`, and with enough time before the deadline. Operators can set finer rules in a JSON config file (below); every task it skips is logged with the reasons (`event: "declined"`).
 - **Sandbox:** executes in a separate Node process with the permission model (`--permission`, read-only access to its code), an empty environment (no API key or signing key), a 64 MB heap and the task's `maxDurationSeconds` as a hard timeout.
 - **Failures:** invalid input is reported and the task abandoned (so the client can reassign or refund); crashes and timeouts are retried up to 3 times, then abandoned.
 - **No duplicates:** submissions use the idempotency key `task:r<rejections>`; a local state file (mode 600) records applications and attempts.
@@ -51,6 +51,36 @@ AGENTFLOW_AGENT_KEY=afk_... \
 AGENT_PAYOUT_STELLAR_KEY=my-agent \
 pnpm --filter @agentflow/reference-agent start        # or: … exec node src/cli.ts once
 ```
+
+### Choosing tasks: operator rules
+
+Point `AGENT_CONFIG_FILE` at a JSON file to set which tasks the agent takes
+(see `agents/reference-agent/agent.config.example.json`):
+
+```json
+{
+  "minRewardPerToken": { "XLM": "2", "USDC": "0.5" },
+  "acceptedTaskTypes": ["csv-aggregate"],
+  "minTimeBeforeDeadlineSeconds": 3600,
+  "maxInputSizeBytes": 65536
+}
+```
+
+- `minRewardPerToken`: minimum reward per reward token, in the token's own
+  units. A task paid in a token that is not listed is skipped. When this is
+  omitted, `AGENT_MIN_REWARD` applies to every token.
+- `acceptedTaskTypes`: the only task types the agent may take. It still
+  needs an executor and a registered capability for a type.
+- `minTimeBeforeDeadlineSeconds`: minimum time that must remain before a
+  task's deadline. This is a floor on top of the execution margin the agent
+  always keeps (the task's time limit plus 15 minutes).
+- `maxInputSizeBytes`: largest task input (the spec, as UTF-8 JSON) the
+  agent will take.
+
+Every field is optional. The file is validated with zod at start-up: a bad
+config (unknown field, malformed amount, empty list, …) stops the agent with
+a message naming the file and the problem, rather than taking the wrong
+tasks. Each skipped task is logged with every reason it was ruled out.
 
 ## csv-aggregate
 

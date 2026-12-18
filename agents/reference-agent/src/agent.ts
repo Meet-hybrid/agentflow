@@ -12,10 +12,11 @@
  */
 import { mkdir, readFile, rename, writeFile } from "node:fs/promises";
 import { join } from "node:path";
-import { assertEscrowTx, inspectEscrowTx, type Signer, toBaseUnits } from "@agentflow/stellar";
+import { assertEscrowTx, inspectEscrowTx, type Signer } from "@agentflow/stellar";
 import { ApiClient, ApiRequestError } from "./api-client.ts";
 import { createExecutors, type TaskExecutor } from "./executors/index.ts";
 import { SandboxError } from "./sandbox.ts";
+import { evaluateTaskRules, parseTaskRules, type TaskRules } from "./task-rules.ts";
 
 export interface AgentConfig {
   apiUrl: string;
@@ -24,6 +25,12 @@ export interface AgentConfig {
   signer: Signer;
   /** Minimum reward to apply for, in the task's asset units (e.g. "1.5"). */
   minReward: string;
+  /**
+   * Operator rules for choosing tasks (see task-rules.ts). Validated with
+   * zod at start-up; a bad config stops the agent. Per-token minimums in
+   * the rules replace `minReward` for the tokens they list.
+   */
+  taskRules?: TaskRules;
   stateDir: string;
   maxExecutionAttempts: number;
   /** Highest network fee the agent will sign, in stroops. */
@@ -77,7 +84,8 @@ export class ReferenceAgent {
   readonly log: (entry: Record<string, unknown>) => void;
 
   constructor(cfg: AgentConfig) {
-    this.cfg = cfg;
+    // Fail fast on a bad operator config, before any task is considered.
+    this.cfg = cfg.taskRules ? { ...cfg, taskRules: parseTaskRules(cfg.taskRules) } : cfg;
     this.executors = cfg.executors ?? createExecutors();
     this.api = new ApiClient({ baseUrl: cfg.apiUrl, token: cfg.apiKey });
     this.log =
@@ -121,12 +129,31 @@ export class ReferenceAgent {
       if (TERMINAL.has(task.status)) continue;
       await this.guard(task.id, () => this.continueTask(task));
     }
-    // Look only for task types this agent can run and is registered for.
-    for (const taskType of Object.keys(this.executors)) {
-      if (!this.capabilities.some((c) => c.taskType === taskType)) continue;
-      const open = await this.api.get<Task[]>(
-        `/tasks?status=open&taskType=${encodeURIComponent(taskType)}&limit=50`,
-      );
+    // Look at every task type this agent could run or the operator accepts,
+    // so a task it does not take is logged with the reason (unsupported,
+    // not registered, or ruled out by the operator config) instead of
+    // being passed over silently.
+    const taskTypes = new Set([
+      ...Object.keys(this.executors),
+      ...(this.cfg.taskRules?.acceptedTaskTypes ?? []),
+    ]);
+    for (const taskType of taskTypes) {
+      let open: Task[];
+      try {
+        open = await this.api.get<Task[]>(
+          `/tasks?status=open&taskType=${encodeURIComponent(taskType)}&limit=50`,
+        );
+      } catch (e) {
+        // E.g. an accepted type the API does not know yet: log and move on
+        // rather than failing the whole pass.
+        this.log({
+          level: "warn",
+          event: "discovery_failed",
+          taskType,
+          error: e instanceof Error ? e.message : String(e),
+        });
+        continue;
+      }
       for (const task of open) {
         if (this.state.applied[task.id] || this.state.declined[task.id]) continue;
         await this.guard(task.id, () => this.consider(task));
@@ -154,15 +181,11 @@ export class ReferenceAgent {
     if (!executor || !this.capabilities.some((c) => c.taskType === task.taskType)) {
       reasons.push(`unsupported task type ${task.taskType}`);
     }
-    try {
-      if (toBaseUnits(task.reward.amount) < toBaseUnits(this.cfg.minReward)) {
-        reasons.push(`reward ${task.reward.amount} below minimum ${this.cfg.minReward}`);
-      }
-    } catch {
-      reasons.push("unreadable reward");
-    }
-    const margin = task.constraints.maxDurationSeconds * 1000 + 15 * 60_000;
-    if (new Date(task.deadline).getTime() - Date.now() < margin) reasons.push("deadline too close");
+    // Operator rules: per-token minimum reward, accepted task types,
+    // minimum time before the deadline, maximum input size. Without a
+    // config file this is the plain minimum reward plus the deadline
+    // execution margin, as before.
+    reasons.push(...evaluateTaskRules(task, this.cfg.taskRules ?? {}, this.cfg.minReward));
     if (executor) {
       const limit = this.capabilities.find((c) => c.taskType === task.taskType);
       reasons.push(
@@ -177,7 +200,13 @@ export class ReferenceAgent {
     if (reasons.length) {
       this.state.declined[task.id] = reasons;
       await this.saveState();
-      this.log({ level: "info", event: "declined", taskId: task.id, reasons });
+      this.log({
+        level: "info",
+        event: "declined",
+        taskId: task.id,
+        taskType: task.taskType,
+        reasons,
+      });
       return;
     }
     await this.api.post(`/tasks/${task.id}/applications`, {
