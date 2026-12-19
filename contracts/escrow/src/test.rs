@@ -2,15 +2,16 @@ extern crate std;
 
 use super::*;
 use soroban_sdk::{
-    testutils::{Address as _, AuthorizedFunction, Ledger, MockAuth, MockAuthInvoke},
+    testutils::{Address as _, AuthorizedFunction, Events, Ledger, MockAuth, MockAuthInvoke},
     token::{StellarAssetClient, TokenClient},
-    vec, IntoVal, Symbol, Val, Vec,
+    vec, IntoVal, Map, Symbol, Val, Vec,
 };
 
 const START: u64 = 1_000_000;
 const REVIEW: u64 = 3_600;
 const DEADLINE: u64 = START + 86_400;
 const AMOUNT: i128 = 5_000_000;
+const DAY: u64 = 86_400;
 
 struct Setup {
     env: Env,
@@ -96,6 +97,63 @@ impl Setup {
         let id = self.assigned(n);
         self.escrow.submit(&id, &evidence(&self.env));
         id
+    }
+
+    fn disputed(&self, n: u8) -> BytesN<32> {
+        let id = self.assigned(n);
+        self.escrow.dispute(&id, &self.client);
+        id
+    }
+
+    /// Asserts the last invocation published exactly one escrow event: the
+    /// `resolved` event for `id` with these fields.
+    fn assert_resolved_event(
+        &self,
+        id: &BytesN<32>,
+        payee_amount: i128,
+        client_amount: i128,
+        payee_bps: u32,
+        by_timeout: bool,
+    ) {
+        let data: Map<Symbol, Val> = Map::from_array(
+            &self.env,
+            [
+                (
+                    Symbol::new(&self.env, "payee_amount"),
+                    payee_amount.into_val(&self.env),
+                ),
+                (
+                    Symbol::new(&self.env, "client_amount"),
+                    client_amount.into_val(&self.env),
+                ),
+                (
+                    Symbol::new(&self.env, "payee_bps"),
+                    payee_bps.into_val(&self.env),
+                ),
+                (
+                    Symbol::new(&self.env, "by_timeout"),
+                    by_timeout.into_val(&self.env),
+                ),
+            ],
+        );
+        assert_eq!(
+            self.env
+                .events()
+                .all()
+                .filter_by_contract(&self.escrow.address),
+            vec![
+                &self.env,
+                (
+                    self.escrow.address.clone(),
+                    vec![
+                        &self.env,
+                        Symbol::new(&self.env, "resolved").into_val(&self.env),
+                        id.clone().into_val(&self.env),
+                    ],
+                    data.into_val(&self.env),
+                ),
+            ]
+        );
     }
 
     fn state(&self, id: &BytesN<32>) -> TaskState {
@@ -752,4 +810,270 @@ fn bump_extends_existing_tasks_only() {
         s.escrow.try_bump(&tid(&s.env, 9)),
         Err(Ok(Error::TaskNotFound))
     );
+}
+
+// ----- Dispute timeout -------------------------------------------------------
+
+#[test]
+fn dispute_timeout_defaults_to_30_days_and_is_snapshotted_at_funding() {
+    let s = setup();
+    assert_eq!(DEFAULT_DISPUTE_TIMEOUT_SECS, 30 * DAY);
+    assert_eq!(s.escrow.get_dispute_timeout(), DEFAULT_DISPUTE_TIMEOUT_SECS);
+
+    let before = s.fund(1);
+    assert_eq!(
+        s.escrow.get_task_dispute_timeout(&before),
+        DEFAULT_DISPUTE_TIMEOUT_SECS
+    );
+
+    s.escrow.set_dispute_timeout(&DAY);
+    s.assert_signed_by(&s.admin, "set_dispute_timeout");
+    assert_eq!(s.escrow.get_dispute_timeout(), DAY);
+    // The already-funded task keeps its snapshot; new tasks get the setting.
+    assert_eq!(
+        s.escrow.get_task_dispute_timeout(&before),
+        DEFAULT_DISPUTE_TIMEOUT_SECS
+    );
+    let after = s.fund(2);
+    assert_eq!(s.escrow.get_task_dispute_timeout(&after), DAY);
+}
+
+#[test]
+fn dispute_timeout_bounds_are_enforced_and_admin_only() {
+    let s = setup();
+    for bad in [
+        0,
+        MIN_DISPUTE_TIMEOUT_SECS - 1,
+        MAX_DISPUTE_TIMEOUT_SECS + 1,
+    ] {
+        assert_eq!(
+            s.escrow.try_set_dispute_timeout(&bad),
+            Err(Ok(Error::InvalidConfig)),
+            "timeout {bad}"
+        );
+    }
+    assert_eq!(MIN_DISPUTE_TIMEOUT_SECS, DAY);
+    assert_eq!(MAX_DISPUTE_TIMEOUT_SECS, 90 * DAY);
+    s.escrow.set_dispute_timeout(&MIN_DISPUTE_TIMEOUT_SECS);
+    s.escrow.set_dispute_timeout(&MAX_DISPUTE_TIMEOUT_SECS);
+
+    s.only_signer(&s.stranger, "set_dispute_timeout", (DAY,).into_val(&s.env));
+    assert!(s.escrow.try_set_dispute_timeout(&DAY).is_err());
+    s.env.mock_all_auths();
+    assert_eq!(s.escrow.get_dispute_timeout(), MAX_DISPUTE_TIMEOUT_SECS);
+}
+
+#[test]
+fn dispute_records_the_dispute_time() {
+    let s = setup();
+    let id = s.assigned(1);
+    assert_eq!(s.escrow.get_disputed_at(&id), None);
+    s.set_time(START + 123);
+    s.escrow.dispute(&id, &s.agent);
+    assert_eq!(s.escrow.get_disputed_at(&id), Some(START + 123));
+}
+
+#[test]
+fn anyone_settles_50_50_once_the_timeout_passes() {
+    let s = setup();
+    s.escrow.set_dispute_timeout(&DAY);
+    let id = s.disputed(1);
+    let client_before = s.balance(&s.client);
+
+    // One second before the timeout: too early, nothing moves.
+    s.set_time(START + DAY - 1);
+    assert_eq!(
+        s.escrow.try_settle_dispute_after_timeout(&id),
+        Err(Ok(Error::DisputeTimeoutNotPassed))
+    );
+    assert_eq!(s.state(&id), TaskState::Disputed);
+    assert_eq!(s.balance(&s.escrow.address), AMOUNT);
+    assert_eq!(s.balance(&s.agent), 0);
+
+    // Exactly at the timeout: allowed, and needs no signature at all, so
+    // any address (here, literally nobody signing) can trigger it.
+    s.set_time(START + DAY);
+    s.env.mock_auths(&[]);
+    s.escrow.settle_dispute_after_timeout(&id);
+    assert!(s.env.auths().is_empty());
+    // Events are per-invocation, so check before any other contract call.
+    s.assert_resolved_event(&id, AMOUNT / 2, AMOUNT / 2, 5_000, true);
+    s.env.mock_all_auths();
+
+    assert_eq!(s.state(&id), TaskState::Resolved);
+    assert_eq!(s.balance(&s.agent), AMOUNT / 2);
+    assert_eq!(s.balance(&s.client), client_before + AMOUNT / 2);
+    assert_eq!(s.balance(&s.escrow.address), 0);
+
+    // A second settlement and a normal resolve both fail and pay nothing.
+    s.set_time(START + DAY + 1);
+    assert_eq!(
+        s.escrow.try_settle_dispute_after_timeout(&id),
+        Err(Ok(Error::InvalidState))
+    );
+    assert_eq!(
+        s.escrow.try_resolve(&id, &10_000),
+        Err(Ok(Error::InvalidState))
+    );
+    assert_eq!(s.balance(&s.agent), AMOUNT / 2);
+    assert_eq!(s.balance(&s.client), client_before + AMOUNT / 2);
+}
+
+#[test]
+fn timeout_settlement_after_the_timeout_with_odd_and_tiny_amounts() {
+    let s = setup();
+    s.escrow.set_dispute_timeout(&DAY);
+
+    // Odd amount: the payee share rounds down, the client keeps the rest,
+    // exactly as in `resolve`.
+    let odd: i128 = 1_000_003;
+    let id = tid(&s.env, 1);
+    s.escrow
+        .fund(&id, &s.client, &s.token.address, &odd, &DEADLINE);
+    s.escrow.assign(&id, &s.agent);
+    s.escrow.dispute(&id, &s.agent);
+    let client_before = s.balance(&s.client);
+    s.set_time(START + DAY + 999);
+    s.escrow.settle_dispute_after_timeout(&id);
+    s.assert_resolved_event(&id, 500_001, 500_002, 5_000, true);
+    assert_eq!(s.balance(&s.agent), 500_001);
+    assert_eq!(s.balance(&s.client), client_before + 500_002);
+
+    // A single stroop: the payee share is zero, the client gets it all,
+    // and no zero transfer is attempted.
+    s.set_time(START);
+    let tiny = tid(&s.env, 2);
+    s.escrow
+        .fund(&tiny, &s.client, &s.token.address, &1, &DEADLINE);
+    s.escrow.assign(&tiny, &s.agent);
+    s.escrow.dispute(&tiny, &s.client);
+    let client_before = s.balance(&s.client);
+    s.set_time(START + DAY);
+    s.escrow.settle_dispute_after_timeout(&tiny);
+    s.assert_resolved_event(&tiny, 0, 1, 5_000, true);
+    assert_eq!(s.balance(&s.agent), 500_001);
+    assert_eq!(s.balance(&s.client), client_before + 1);
+    assert_eq!(s.balance(&s.escrow.address), 0);
+}
+
+#[test]
+fn arbiter_still_resolves_inside_the_timeout() {
+    let s = setup();
+    s.escrow.set_dispute_timeout(&DAY);
+    let id = s.disputed(1);
+    s.set_time(START + DAY - 1);
+    s.escrow.resolve(&id, &10_000);
+    s.assert_signed_by(&s.arbiter, "resolve");
+    s.assert_resolved_event(&id, AMOUNT, 0, 10_000, false);
+    assert_eq!(s.balance(&s.agent), AMOUNT);
+
+    // And the timeout path is then closed.
+    s.set_time(START + DAY);
+    assert_eq!(
+        s.escrow.try_settle_dispute_after_timeout(&id),
+        Err(Ok(Error::InvalidState))
+    );
+}
+
+#[test]
+fn timeout_settlement_requires_a_disputed_task() {
+    let s = setup();
+    assert_eq!(
+        s.escrow.try_settle_dispute_after_timeout(&tid(&s.env, 9)),
+        Err(Ok(Error::TaskNotFound))
+    );
+    let funded = s.fund(1);
+    let assigned = s.assigned(2);
+    let submitted = s.submitted(3);
+    // Even long after any timeout, non-disputed tasks cannot be settled.
+    s.set_time(START + MAX_DISPUTE_TIMEOUT_SECS + DAY);
+    for id in [&funded, &assigned, &submitted] {
+        assert_eq!(
+            s.escrow.try_settle_dispute_after_timeout(id),
+            Err(Ok(Error::InvalidState))
+        );
+    }
+    assert_eq!(s.balance(&s.escrow.address), AMOUNT * 3);
+}
+
+#[test]
+fn changing_the_dispute_timeout_does_not_affect_funded_tasks() {
+    let s = setup();
+    // Funded under the 30-day default; shortening the setting afterwards
+    // must not let anyone settle this task after a day.
+    let id = s.disputed(1);
+    s.escrow.set_dispute_timeout(&DAY);
+    s.set_time(START + DAY);
+    assert_eq!(
+        s.escrow.try_settle_dispute_after_timeout(&id),
+        Err(Ok(Error::DisputeTimeoutNotPassed))
+    );
+    s.set_time(START + DEFAULT_DISPUTE_TIMEOUT_SECS);
+    s.escrow.settle_dispute_after_timeout(&id);
+    assert_eq!(s.balance(&s.agent), AMOUNT / 2);
+
+    // The other way: funded under a 1-day setting, lengthening it
+    // afterwards must not delay settlement.
+    s.set_time(START);
+    let next = s.disputed(2);
+    s.escrow.set_dispute_timeout(&MAX_DISPUTE_TIMEOUT_SECS);
+    s.set_time(START + DAY);
+    s.escrow.settle_dispute_after_timeout(&next);
+    assert_eq!(s.state(&next), TaskState::Resolved);
+}
+
+#[test]
+fn tasks_without_a_snapshot_use_the_default_timeout() {
+    let s = setup();
+    s.escrow.set_dispute_timeout(&DAY);
+    let id = s.assigned(1);
+    // Simulate a task funded before snapshots existed by deleting its
+    // snapshot key: the task still loads, and the 30-day default applies
+    // even though the current setting is one day.
+    let env = s.env.clone();
+    let remove_id = id.clone();
+    env.as_contract(&s.escrow.address, || {
+        env.storage()
+            .persistent()
+            .remove(&DataKey::TaskDisputeTimeout(remove_id));
+    });
+    assert_eq!(s.state(&id), TaskState::Assigned);
+    assert_eq!(
+        s.escrow.get_task_dispute_timeout(&id),
+        DEFAULT_DISPUTE_TIMEOUT_SECS
+    );
+    s.escrow.dispute(&id, &s.client);
+    s.set_time(START + DAY);
+    assert_eq!(
+        s.escrow.try_settle_dispute_after_timeout(&id),
+        Err(Ok(Error::DisputeTimeoutNotPassed))
+    );
+    s.set_time(START + DEFAULT_DISPUTE_TIMEOUT_SECS);
+    s.escrow.settle_dispute_after_timeout(&id);
+    assert_eq!(s.balance(&s.agent), AMOUNT / 2);
+}
+
+#[test]
+fn dispute_without_a_recorded_time_stays_with_the_arbiter() {
+    let s = setup();
+    let id = s.disputed(1);
+    // Simulate a task already disputed before dispute times were recorded.
+    let env = s.env.clone();
+    let remove_id = id.clone();
+    env.as_contract(&s.escrow.address, || {
+        env.storage()
+            .persistent()
+            .remove(&DataKey::TaskDisputedAt(remove_id));
+    });
+    assert_eq!(s.state(&id), TaskState::Disputed);
+    assert_eq!(s.escrow.get_disputed_at(&id), None);
+    // No start time, so the timeout can never be shown to have passed.
+    s.set_time(START + MAX_DISPUTE_TIMEOUT_SECS + DAY);
+    assert_eq!(
+        s.escrow.try_settle_dispute_after_timeout(&id),
+        Err(Ok(Error::DisputeTimeoutNotPassed))
+    );
+    // The arbiter can still rule.
+    s.escrow.resolve(&id, &0);
+    assert_eq!(s.state(&id), TaskState::Resolved);
 }

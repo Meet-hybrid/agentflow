@@ -7,7 +7,7 @@ Scope: the escrow contract, API and worker, web app, reference agent and reposit
 | 1 | Someone other than the client releases or refunds funds | Every money-moving function `require_auth`s the named party; tested with wrong signers | contract |
 | 2 | Double payment (approve twice, approve then claim, release then refund) | Terminal states set before transfer; tests for every second payout path | contract |
 | 3 | Replaying a funding or reusing a task id | Task ids can be funded once ever | contract |
-| 4 | Admin changes the arbiter or review window for funds already escrowed | Both are snapshotted into the task at funding | contract |
+| 4 | Admin changes the arbiter, review window or dispute timeout for funds already escrowed | All three are snapshotted into the task at funding | contract |
 | 5 | Malicious token contract | Token allowlist set by admin; testnet allows only native XLM's SAC | contract |
 | 6 | Client ghosts the agent after submission | `claim` after the review window | contract |
 | 7 | Client rejects late, then refunds before the agent can respond | Reject only within the review window; refund after a rejection waits one review window | contract |
@@ -24,11 +24,12 @@ Scope: the escrow contract, API and worker, web app, reference agent and reposit
 | 18 | API abuse | Global and auth-specific rate limits, 1 MiB body limit, CORS restricted to the web origin, security headers | API |
 | 19 | Secrets leaking | No secrets in the repo (`.gitignore`, hygiene check); fund-holding keys (deployer, arbiter, agent payout) stay in the OS keyring and are used through `stellar tx sign`; the SEP-10 key is a chmod-600 file outside the repo; logs redact auth headers | repo, ops |
 | 20 | Supply-chain attack through a contributor PR (as in the October 2026 campaign that hit a sister project) | `.npmrc` `ignore-scripts`, pnpm `onlyBuiltDependencies: []`, CI hygiene check rejecting editor auto-run configs, binaries and lifecycle scripts, CODEOWNERS on all files | repo |
+| 21 | Arbiter never rules, locking disputed funds forever; or a party disputes in bad faith and stalls for the fallback split | Anyone may settle 50/50 once the task's dispute timeout (admin-set, 1–90 days, default 30, snapshotted at funding) has passed since the dispute; the split is fixed, so the caller cannot redirect funds. The blunt 50/50 can still reward a party who would have lost arbitration, and a short timeout may squeeze a slow arbiter | contract |
 
 ## Residual risks
 
 - The contract is **not audited**.
-- The arbiter is a single key; it can decide disputed funds and could stall them.
+- The arbiter is a single key; it can decide disputed funds arbitrarily, and can stall them only until the dispute timeout, after which anyone can force the default 50/50 split — which may reward a bad-faith dispute by the party who would have lost.
 - Node 22's permission model does not restrict network access from the sandbox; the shipped executor never opens connections, but this is not enforced.
 - Wallet users must still read what they sign; Freighter shows the contract call.
 - SEP-10 accepts only an account's master key (no multisig accounts).
