@@ -105,6 +105,57 @@ Runs the happy path, unauthorized release attempts, reconciliation of a refund s
 - If the API was down while a signed transaction landed, the reconciler reads the contract and updates the task. `POST /tasks/:id/sync` forces this immediately.
 - A prepared transaction can also be signed and sent with the Stellar CLI; reconciliation picks it up.
 
+## Reconcile command
+
+The worker continuously re-syncs non-terminal tasks, so the database normally
+stays current.  Use the `reconcile` command to audit or repair the database
+after an outage, a manual contract call, or any situation where you suspect the
+database and the chain have drifted.
+
+**What it does**
+
+It reads every escrow event from a start ledger to the current tip, identifies
+every task that appears in that window, compares each task's status and amounts
+with the database, and either reports differences or repairs them.
+
+**When to run it**
+
+- After a worker outage long enough that the event cursor may have expired in
+  the RPC node's retention window.
+- After directly calling the escrow contract with the Stellar CLI, bypassing
+  the API.
+- As a scheduled audit (e.g. weekly) to verify long-term consistency.
+- After restoring the database from a backup.
+
+**Commands**
+
+```bash
+# Dry run: report differences without changing anything.
+pnpm --filter @agentflow/api reconcile
+
+# Scan from a specific ledger (omit to default to 1000 ledgers before tip).
+pnpm --filter @agentflow/api reconcile --start-ledger 5000000
+
+# Repair: apply all differences found.
+pnpm --filter @agentflow/api reconcile --fix
+
+# Repair from a specific ledger.
+pnpm --filter @agentflow/api reconcile --start-ledger 5000000 --fix
+```
+
+The command exits with code 0 when no differences are found, code 1 when
+differences exist but `--fix` was not passed, and code 2 on a fatal error.
+
+**Safety**
+
+- The command is **read-safe by default**: without `--fix` it makes no
+  database writes.
+- With `--fix` it calls the same `syncTask` path the worker uses, so writes
+  are always consistent and idempotent.
+- It is safe to run while the worker is running; each write is a
+  transaction-locked update that will not race with the worker's own syncs.
+- Running it twice in a row is safe: the second pass will find nothing to do.
+
 ## Production notes
 
 Not production-ready: no audit, single-key arbiter, testnet only. Before mainnet: an independent audit, a multisig arbiter, a secrets manager for the SEP-10 key, TLS termination and a reverse proxy (set `trustProxy` accordingly), monitoring of the worker and RPC, and backups.

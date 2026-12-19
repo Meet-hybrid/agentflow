@@ -1,3 +1,6 @@
+import { mkdtemp, rm } from "node:fs/promises";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
 import { type CsvAggregateSpec, hashJson, runCsvAggregate } from "@agentflow/shared";
 import { Keypair, Networks, StrKey, TransactionBuilder } from "@stellar/stellar-sdk";
 import type { FastifyInstance } from "fastify";
@@ -17,13 +20,22 @@ export interface Harness {
   db: Db;
   chain: FakeChain;
   arbiter: Keypair;
+  /** Temporary artifact store for this harness; removed by close(). */
+  artifactDir: string;
   close(): Promise<void>;
 }
 
-export async function setup(): Promise<Harness> {
+export interface SetupOptions {
+  artifactMaxBytes?: number;
+  artifactMaxPerTask?: number;
+  artifactContentTypes?: string;
+}
+
+export async function setup(options: SetupOptions = {}): Promise<Harness> {
   const db = createPool(DB_URL);
   await db.query("drop schema public cascade; create schema public;");
   await migrate(db);
+  const artifactDir = await mkdtemp(join(tmpdir(), "agentflow-artifacts-"));
   const arbiter = Keypair.random();
   const contractId = StrKey.encodeContract(Buffer.alloc(32, 9));
   const config = loadConfig({
@@ -35,6 +47,14 @@ export async function setup(): Promise<Harness> {
     ]),
     SEP10_SERVER_SECRET: Keypair.random().secret(),
     LOG_LEVEL: "silent",
+    ARTIFACT_DIR: artifactDir,
+    ...(options.artifactMaxBytes ? { ARTIFACT_MAX_BYTES: String(options.artifactMaxBytes) } : {}),
+    ...(options.artifactMaxPerTask
+      ? { ARTIFACT_MAX_PER_TASK: String(options.artifactMaxPerTask) }
+      : {}),
+    ...(options.artifactContentTypes
+      ? { ARTIFACT_ALLOWED_CONTENT_TYPES: options.artifactContentTypes }
+      : {}),
   });
   const chain = new FakeChain(contractId, PASS);
   const app = buildApp({ config, db, chain });
@@ -44,9 +64,11 @@ export async function setup(): Promise<Harness> {
     db,
     chain,
     arbiter,
+    artifactDir,
     async close() {
       await app.close();
       await db.end();
+      await rm(artifactDir, { recursive: true, force: true });
     },
   };
 }

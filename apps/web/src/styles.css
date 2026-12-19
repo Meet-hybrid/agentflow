@@ -445,3 +445,13 @@ td {
     animation: none;
   }
 }
+
+.artifact-upload {
+  display: grid;
+  gap: 0.6rem;
+  margin-top: 1rem;
+  justify-items: start;
+}
+.artifact-upload progress {
+  width: min(320px, 70vw);
+}

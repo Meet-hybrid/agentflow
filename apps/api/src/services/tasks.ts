@@ -7,6 +7,7 @@ import {
   hashJson,
   type JsFunctionSpec,
   type JsonSchemaValidateSpec,
+  jsHiddenTestsSchema,
   OUTPUT_SCHEMAS,
   type Role,
   runCsvAggregate,
@@ -35,6 +36,8 @@ export interface TaskRow {
   acceptance_criteria: string;
   task_type: string;
   spec: unknown;
+  /** Client-only js-function tests; never exposed except to the client. */
+  hidden_tests: unknown;
   spec_sha256: string;
   asset_code: string;
   asset_contract: string;
@@ -64,8 +67,19 @@ export function assetFor(config: Config, code: string) {
   return asset;
 }
 
-export function taskView(config: Config, row: TaskRow, opts: { includeSpec: boolean }) {
+/**
+ * The task as `viewer` may see it. Hidden tests are included only with the
+ * spec and only for the task's own client — agents, other users and
+ * unauthenticated callers never receive them, on any route.
+ */
+export function taskView(
+  config: Config,
+  row: TaskRow,
+  opts: { includeSpec: boolean; viewer?: Principal | null },
+) {
   const asset = config.ASSETS.find((a) => a.code === row.asset_code);
+  const isClient = opts.viewer?.kind === "user" && opts.viewer.id === row.client_id;
+  const hiddenTests = jsHiddenTestsSchema.safeParse(row.hidden_tests);
   return {
     id: row.id,
     onchainId: row.onchain_id,
@@ -74,6 +88,9 @@ export function taskView(config: Config, row: TaskRow, opts: { includeSpec: bool
     acceptanceCriteria: row.acceptance_criteria,
     taskType: row.task_type,
     ...(opts.includeSpec ? { spec: row.spec } : {}),
+    ...(opts.includeSpec && isClient && hiddenTests.success && hiddenTests.data.length
+      ? { hiddenTests: hiddenTests.data }
+      : {}),
     specSha256: row.spec_sha256,
     status: row.status,
     reward: {
@@ -184,8 +201,9 @@ export async function createTask(
   return withTx(db, async (tx) => {
     const { rows } = await tx.query<{ id: string }>(
       `insert into tasks (onchain_id, client_id, title, description, acceptance_criteria, task_type,
-         spec, spec_sha256, asset_code, asset_contract, amount, deadline, max_duration_seconds, status)
-       values ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,'draft') returning id`,
+         spec, hidden_tests, spec_sha256, asset_code, asset_contract, amount, deadline,
+         max_duration_seconds, status)
+       values ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,'draft') returning id`,
       [
         onchainId,
         user.id,
@@ -194,6 +212,9 @@ export async function createTask(
         req.acceptanceCriteria,
         req.spec.type,
         req.spec,
+        // Stringified: node-pg would otherwise send a JS array as a
+        // Postgres array literal, not JSON. Null when there are none.
+        req.hiddenTests?.length ? JSON.stringify(req.hiddenTests) : null,
         specSha256,
         asset.code,
         asset.contractId,
@@ -237,12 +258,15 @@ export async function listTasks(
       `(t.status <> 'draft' ${who?.kind === "user" ? `or t.client_id = ${arg(who.id)}` : ""})`,
     );
   }
-  if (q.status) where.push(`t.status = ${arg(q.status)}`);
+  if (q.status?.length) where.push(`t.status = any(${arg(q.status)})`);
   if (q.taskType) where.push(`t.task_type = ${arg(q.taskType)}`);
   if (q.asset) where.push(`t.asset_code = ${arg(q.asset)}`);
-  if (q.minReward) {
+  if (q.minReward || q.maxReward) {
     const asset = assetFor(config, q.asset ?? config.ASSETS[0]?.code ?? "XLM");
-    where.push(`t.amount >= ${arg(toBaseUnits(q.minReward, asset.decimals).toString())}`);
+    if (q.minReward)
+      where.push(`t.amount >= ${arg(toBaseUnits(q.minReward, asset.decimals).toString())}`);
+    if (q.maxReward)
+      where.push(`t.amount <= ${arg(toBaseUnits(q.maxReward, asset.decimals).toString())}`);
   }
   const { rows } = await db.query<TaskRow>(
     `${TASK_SELECT} where ${where.join(" and ")} order by t.created_at desc limit ${arg(q.limit)}`,
@@ -423,6 +447,11 @@ export async function createSubmission(
       parsedOutput.error.issues.map((i) => ({ path: i.path.join("."), message: i.message })),
     );
   }
+  // Artifacts to attach must be this agent's own unattached uploads for this
+  // task; re-checked under lock in the transaction below.
+  const artifactSha256 = await submissionArtifactHashes(db, taskId, agent.id, req.artifactIds);
+  checkEvidenceArtifactHashes(req, artifactSha256);
+
   const output = parsedOutput.data;
   const outputSha256 = await hashJson(output);
   if (outputSha256 !== req.evidence.outputSha256) {
@@ -440,6 +469,8 @@ export async function createSubmission(
     if (req.evidence.specSha256 !== task.spec_sha256) {
       throw badRequest("evidence.specSha256 does not match the task specification");
     }
+    const hashes = await submissionArtifactHashes(tx, taskId, agent.id, req.artifactIds, true);
+    checkEvidenceArtifactHashes(req, hashes);
 
     const { rows: prev } = await tx.query<{ attempt: number }>(
       "select coalesce(max(attempt), 0) as attempt from submissions where task_id = $1",
@@ -467,20 +498,72 @@ export async function createSubmission(
         attempt,
         req.idempotencyKey,
         output,
-        req.evidence,
+        // The stored evidence always names the attached artifacts' hashes,
+        // computed from the artifact rows rather than trusted from the agent.
+        { ...req.evidence, artifactSha256: hashes },
         outputSha256,
         digest,
         verification,
       ],
     );
+    const submission = rows[0] as { id: string };
+    if (req.artifactIds.length) {
+      await tx.query("update artifacts set submission_id = $1 where id = any($2::uuid[])", [
+        submission.id,
+        req.artifactIds,
+      ]);
+    }
     await recordEvent(tx, {
       taskId,
       actor: { type: "agent", id: agent.id },
       action: "submission_received",
-      detail: { attempt, matches: verification.matches },
+      detail: { attempt, matches: verification.matches, artifactSha256: hashes },
     });
     return rows[0];
   });
+}
+
+/**
+ * Hashes of the artifacts a submission attaches, in request order. Every id
+ * must name an artifact this agent uploaded for this task that is not already
+ * attached to a submission; anything else is refused, so a submission can
+ * never claim the client's files or another task's.
+ */
+async function submissionArtifactHashes(
+  q: Db | Tx,
+  taskId: string,
+  agentId: string,
+  artifactIds: string[],
+  lock = false,
+): Promise<string[]> {
+  if (!artifactIds.length) return [];
+  const { rows } = await q.query<{ id: string; sha256: string }>(
+    `select id, sha256 from artifacts
+     where id = any($1::uuid[]) and task_id = $2 and uploader_agent_id = $3
+       and submission_id is null ${lock ? "for update" : ""}`,
+    [artifactIds, taskId, agentId],
+  );
+  const byId = new Map(rows.map((r) => [r.id, r.sha256]));
+  const hashes = artifactIds.map((id) => byId.get(id));
+  if (hashes.some((h) => h === undefined)) {
+    throw badRequest(
+      "artifactIds must name artifacts this agent uploaded for this task that are not attached to a submission",
+    );
+  }
+  return hashes as string[];
+}
+
+function checkEvidenceArtifactHashes(
+  req: z.infer<typeof submissionRequest>,
+  artifactSha256: string[],
+) {
+  const claimed = req.evidence.artifactSha256;
+  if (
+    claimed !== undefined &&
+    (claimed.length !== artifactSha256.length || claimed.some((h, i) => h !== artifactSha256[i]))
+  ) {
+    throw badRequest("evidence.artifactSha256 does not match the attached artifacts");
+  }
 }
 
 /** Hard limit for running a js-function submission's tests. */
@@ -493,12 +576,32 @@ const VERIFY_TIMEOUT_MS = 30_000;
  */
 async function verify(task: TaskRow, output: unknown, outputSha256: string) {
   if (task.task_type === "js-function") {
-    const report = await runJsFunctionTestsIsolated(
-      task.spec as JsFunctionSpec,
-      (output as { code: string }).code,
-      { timeoutMs: VERIFY_TIMEOUT_MS },
-    );
-    return { ...report, outputSha256 };
+    const spec = task.spec as JsFunctionSpec;
+    const code = (output as { code: string }).code;
+    const report = await runJsFunctionTestsIsolated(spec, code, {
+      timeoutMs: VERIFY_TIMEOUT_MS,
+    });
+    if (task.hidden_tests == null) return { ...report, outputSha256 };
+    const hidden = jsHiddenTestsSchema.safeParse(task.hidden_tests);
+    if (!hidden.success) {
+      // Stored hidden tests that no longer parse must fail closed, not be
+      // silently skipped.
+      return { ...report, matches: false, hiddenTestsPassed: false, outputSha256 };
+    }
+    if (!hidden.data.length) return { ...report, outputSha256 };
+    // Run the hidden set as its own suite and keep only the verdict: the
+    // stored report is shown to the agent, so it must not carry hidden
+    // inputs, expected values, counts or per-test failures.
+    const hiddenReport = await runJsFunctionTestsIsolated({ ...spec, tests: hidden.data }, code, {
+      timeoutMs: VERIFY_TIMEOUT_MS,
+    });
+    return {
+      ...report,
+      matches: report.matches && hiddenReport.matches,
+      hiddenTestsPassed: hiddenReport.matches,
+      durationMs: report.durationMs + hiddenReport.durationMs,
+      outputSha256,
+    };
   }
   const started = Date.now();
   try {
@@ -561,14 +664,35 @@ export async function taskHistory(db: Db, config: Config, who: Principal | null,
   ]);
   // Outputs are visible to the parties and the arbiter; others see hashes only.
   const canSeeOutput = role !== null;
+  // Hidden tests are the client's alone. The stored verification report
+  // already carries only a pass/fail for the hidden set, but scrub any
+  // hidden-test payload out of event/run/submission detail as well, so no
+  // history route can leak them to agents, other users or anonymous callers.
+  const isClient = role === "client";
+  const scrub = <T>(rows: T[]): T[] => (isClient ? rows : rows.map(redactHiddenTests));
   return {
-    task: taskView(config, task, { includeSpec: true }),
+    task: taskView(config, task, { includeSpec: true, viewer: who }),
     role,
-    events: events.rows,
+    events: scrub(events.rows),
     chainOps: ops.rows,
-    submissions: submissions.rows.map((s) => (canSeeOutput ? s : { ...s, output: undefined })),
-    reviews: reviews.rows,
-    disputes: disputes.rows,
-    agentRuns: runs.rows,
+    submissions: scrub(
+      submissions.rows.map((s) => (canSeeOutput ? s : { ...s, output: undefined })),
+    ),
+    reviews: scrub(reviews.rows),
+    disputes: scrub(disputes.rows),
+    agentRuns: scrub(runs.rows),
   };
+}
+
+/** Deep-copies a value with every `hiddenTests`/`hidden_tests` key removed. */
+export function redactHiddenTests<T>(value: T): T {
+  if (Array.isArray(value)) return value.map(redactHiddenTests) as T;
+  if (value && typeof value === "object" && !(value instanceof Date)) {
+    return Object.fromEntries(
+      Object.entries(value)
+        .filter(([key]) => key !== "hiddenTests" && key !== "hidden_tests")
+        .map(([key, v]) => [key, redactHiddenTests(v)]),
+    ) as T;
+  }
+  return value;
 }

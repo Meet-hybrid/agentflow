@@ -1,7 +1,11 @@
 /** Request/response schemas shared by the API, web app and agents. */
 import { z } from "zod";
 import { csvAggregateOutputSchema, csvAggregateSpecSchema } from "./csv-aggregate.ts";
-import { jsFunctionOutputSchema, jsFunctionSpecSchema } from "./js-function.ts";
+import {
+  jsFunctionOutputSchema,
+  jsFunctionSpecSchema,
+  jsHiddenTestsSchema,
+} from "./js-function.ts";
 import {
   jsonSchemaValidateOutputSchema,
   jsonSchemaValidateSpecSchema,
@@ -73,34 +77,144 @@ export const updateAgentRequest = registerAgentRequest
 
 // ----- Tasks ------------------------------------------------------------------
 
-export const createTaskRequest = z.object({
+const createTaskFields = z.object({
   title: z.string().trim().min(3).max(120),
   description: z.string().trim().min(1).max(4000),
   acceptanceCriteria: z.string().trim().min(1).max(4000),
   spec: taskSpecSchema,
+  /**
+   * js-function only: extra tests the platform runs at verification time
+   * but agents never see. Only the task's client can read them back; the
+   * verification report shows agents only whether the set passed.
+   */
+  hiddenTests: jsHiddenTestsSchema
+    .optional()
+    .describe(
+      "js-function only. Hidden tests run by the platform at verification time. " +
+        "Agents, other users and unauthenticated callers never see them; only the " +
+        "task's client can read them, and the verification report reveals only " +
+        "whether the hidden set passed as a whole.",
+    ),
   reward: z.object({ asset: z.string().min(1).max(12), amount: decimalAmount }),
   deadline: z.iso.datetime({ offset: true }),
   constraints: z
     .object({ maxDurationSeconds: z.number().int().min(1).max(600).default(60) })
     .default({ maxDurationSeconds: 60 }),
 });
+
+export const createTaskRequest = createTaskFields.refine(
+  (req) => !req.hiddenTests?.length || req.spec.type === "js-function",
+  {
+    message: "hiddenTests are only supported for js-function tasks",
+    path: ["hiddenTests"],
+  },
+);
 export type CreateTaskRequest = z.infer<typeof createTaskRequest>;
 
-export const taskListQuery = z.object({
-  status: z.enum(TASK_STATUSES).optional(),
-  taskType: z.enum(TASK_TYPES).optional(),
-  asset: z.string().max(12).optional(),
-  minReward: decimalAmount.optional(),
-  mine: z.enum(["client", "agent"]).optional(),
+/**
+ * A reusable task template (#92): the task-creation fields, validated by the
+ * same schemas, with the deadline stored as a length from creation time.
+ */
+export const taskTemplateRequest = createTaskFields
+  .pick({ title: true, description: true, acceptanceCriteria: true, spec: true, reward: true })
+  .extend({
+    deadlineLengthSeconds: z
+      .number()
+      .int()
+      .min(600)
+      .max(89 * 86_400),
+  });
+export type TaskTemplateRequest = z.infer<typeof taskTemplateRequest>;
+
+export const updateTaskTemplateRequest = taskTemplateRequest.partial();
+
+const scaledDecimal = (s: string) => {
+  const [whole, frac = ""] = s.split(".");
+  return BigInt(whole as string) * 10_000_000n + BigInt(frac.padEnd(7, "0"));
+};
+
+/** One status, a comma-separated list, or repeated `status` parameters. */
+const statusFilter = z
+  .union([z.string(), z.array(z.string())])
+  .transform((v) => (Array.isArray(v) ? v : v.split(",")).map((x) => x.trim()).filter(Boolean))
+  .pipe(z.array(z.enum(TASK_STATUSES)).min(1).max(TASK_STATUSES.length));
+
+export const taskListQuery = z
+  .object({
+    status: statusFilter.optional(),
+    taskType: z.enum(TASK_TYPES).optional(),
+    asset: z.string().max(12).optional(),
+    minReward: decimalAmount.optional(),
+    maxReward: decimalAmount.optional(),
+    mine: z.enum(["client", "agent"]).optional(),
+    limit: z.coerce.number().int().min(1).max(100).default(50),
+  })
+  .refine(
+    (q) => !q.minReward || !q.maxReward || scaledDecimal(q.minReward) <= scaledDecimal(q.maxReward),
+    {
+      message: "minReward must not exceed maxReward",
+      path: ["minReward"],
+    },
+  );
+
+export const arbiterDecisionsQuery = z.object({
+  task: uuid.optional(),
+  arbiter: stellarAddress.optional(),
   limit: z.coerce.number().int().min(1).max(100).default(50),
 });
 
 export const applyRequest = z.object({ message: z.string().trim().max(1000).default("") });
 
+// ----- Artifacts --------------------------------------------------------------
+
+/**
+ * Content types accepted for artifact uploads unless the API operator
+ * overrides them with `ARTIFACT_ALLOWED_CONTENT_TYPES`. Deliberately excludes
+ * types a browser would execute or render as active content (HTML, SVG,
+ * scripts); downloads are attachments regardless.
+ */
+export const DEFAULT_ARTIFACT_CONTENT_TYPES = [
+  "text/plain",
+  "text/csv",
+  "text/markdown",
+  "application/json",
+  "application/pdf",
+  "image/png",
+  "image/jpeg",
+  "image/gif",
+  "image/webp",
+] as const;
+
+/** Artifact metadata returned by the upload and list endpoints. */
+export const artifactSchema = z.object({
+  id: uuid,
+  taskId: uuid,
+  /** Submission the artifact is attached to, or null for a task attachment. */
+  submissionId: uuid.nullable(),
+  uploaderRole: z.enum(["client", "agent"]),
+  uploaderId: uuid,
+  filename: z.string(),
+  sha256: hex32,
+  sizeBytes: z.number().int().positive(),
+  contentType: z.string(),
+  createdAt: z.iso.datetime(),
+});
+export type Artifact = z.infer<typeof artifactSchema>;
+
 export const submissionRequest = z.object({
   idempotencyKey: z.string().min(8).max(100),
   // Checked against the task's own output schema once the task is loaded.
   output: z.record(z.string(), z.unknown()),
+  /**
+   * Artifacts the assigned agent previously uploaded for this task, to attach
+   * to this submission. The API verifies ownership and records their hashes
+   * in the stored evidence as `artifactSha256` (in this order).
+   */
+  artifactIds: z
+    .array(uuid)
+    .max(100)
+    .refine((ids) => new Set(ids).size === ids.length, "artifactIds must not repeat")
+    .default([]),
   evidence: z.object({
     executor: z.string().max(100),
     specSha256: hex32,
@@ -108,6 +222,8 @@ export const submissionRequest = z.object({
     startedAt: z.iso.datetime(),
     finishedAt: z.iso.datetime(),
     durationMs: z.number().int().nonnegative(),
+    /** Hashes of `artifactIds`; checked against the stored artifacts if sent. */
+    artifactSha256: z.array(hex32).max(100).optional(),
   }),
 });
 

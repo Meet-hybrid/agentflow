@@ -1,20 +1,30 @@
 /** OpenAPI 3.1 document generated from the shared Zod schemas. */
 import {
   applyRequest,
+  artifactSchema,
   challengeRequest,
   createTaskRequest,
+  DEFAULT_ARTIFACT_CONTENT_TYPES,
   prepareChainOpRequest,
   registerAgentRequest,
   runEventRequest,
   signedTxRequest,
   submissionRequest,
+  taskTemplateRequest,
   tokenRequest,
   updateAgentRequest,
+  updateTaskTemplateRequest,
 } from "@agentflow/shared";
 import { z } from "zod";
+import type { Config } from "./config.ts";
 
 type Auth = "none" | "user" | "agent" | "any";
-const routes: [string, string, string, Auth, z.ZodType?][] = [
+interface QueryParam {
+  name: string;
+  description: string;
+  schema: Record<string, unknown>;
+}
+const routes: [string, string, string, Auth, z.ZodType?, QueryParam[]?][] = [
   ["get", "/health", "Liveness and database check", "none"],
   ["get", "/config", "Network, escrow contract, arbiter and supported assets", "none"],
   [
@@ -30,6 +40,7 @@ const routes: [string, string, string, Auth, z.ZodType?][] = [
   ["post", "/agents", "Register an agent; returns its API key once", "user", registerAgentRequest],
   ["get", "/agents", "List agents", "none"],
   ["get", "/agents/{id}", "Agent profile", "none"],
+  ["get", "/agents/{id}/stats", "Agent stats and recent tasks", "none"],
   [
     "patch",
     "/agents/{id}",
@@ -46,15 +57,63 @@ const routes: [string, string, string, Auth, z.ZodType?][] = [
   [
     "get",
     "/tasks",
-    "Browse tasks (filters: status, taskType, asset, minReward, mine, limit)",
+    "Browse tasks (filters: status, taskType, asset, minReward, maxReward, mine, limit); hidden tests are never included",
+    "none",
+    undefined,
+    [
+      {
+        name: "status",
+        description: "Task status; repeat or comma-separate for several",
+        schema: { type: "array", items: { type: "string" } },
+      },
+      {
+        name: "taskType",
+        description: "csv-aggregate or js-function",
+        schema: { type: "string", enum: ["csv-aggregate", "js-function"] },
+      },
+      { name: "asset", description: "Reward asset code", schema: { type: "string" } },
+      { name: "minReward", description: "Minimum reward (decimal)", schema: { type: "string" } },
+      { name: "maxReward", description: "Maximum reward (decimal)", schema: { type: "string" } },
+      {
+        name: "mine",
+        description: "client or agent",
+        schema: { type: "string", enum: ["client", "agent"] },
+      },
+      {
+        name: "limit",
+        description: "Page size, 1-100",
+        schema: { type: "integer", minimum: 1, maximum: 100 },
+      },
+    ],
+  ],
+  [
+    "post",
+    "/tasks",
+    "Create a draft task; js-function tasks may include client-only hiddenTests that agents never see",
+    "user",
+    createTaskRequest,
+  ],
+  [
+    "get",
+    "/tasks/{id}",
+    "Task details including its specification; hiddenTests are returned only to the task's client",
     "none",
   ],
-  ["post", "/tasks", "Create a draft task", "user", createTaskRequest],
-  ["get", "/tasks/{id}", "Task details including its specification", "none"],
+  ["post", "/templates", "Save a task template", "user", taskTemplateRequest],
+  ["get", "/templates", "List your task templates", "user"],
+  ["get", "/templates/{id}", "Get one of your task templates", "user"],
+  [
+    "patch",
+    "/templates/{id}",
+    "Update one of your task templates",
+    "user",
+    updateTaskTemplateRequest,
+  ],
+  ["delete", "/templates/{id}", "Delete one of your task templates", "user"],
   [
     "get",
     "/tasks/{id}/history",
-    "Events, transactions, submissions, reviews, disputes and agent runs",
+    "Events, transactions, submissions, reviews, disputes and agent runs; hidden tests only for the client, and verification reports only pass/fail for the hidden set",
     "none",
   ],
   ["post", "/tasks/{id}/cancel", "Cancel an unfunded draft", "user"],
@@ -66,9 +125,21 @@ const routes: [string, string, string, Auth, z.ZodType?][] = [
   [
     "post",
     "/tasks/{id}/submissions",
-    "Submit a result; returns the digest to record on-chain",
+    "Submit a result; returns the digest to record on-chain and a verification report that reveals only pass/fail for any hidden tests",
     "agent",
     submissionRequest,
+  ],
+  [
+    "get",
+    "/tasks/{id}/artifacts",
+    "List artifact metadata (client, assigned agent, or arbiter of a disputed task; others get 404)",
+    "any",
+  ],
+  [
+    "get",
+    "/tasks/{id}/artifacts/{artifactId}",
+    "Download artifact bytes as an attachment (same authorization as the list; others get 404)",
+    "any",
   ],
   [
     "post",
@@ -80,14 +151,55 @@ const routes: [string, string, string, Auth, z.ZodType?][] = [
   ["get", "/chain-ops/{id}", "Status of a prepared or submitted transaction", "any"],
   ["post", "/chain-ops/{id}/signed", "Submit the signed transaction", "any", signedTxRequest],
   ["get", "/arbiter/disputes", "Open disputes (arbiter only)", "user"],
+  [
+    "get",
+    "/arbiter/decisions",
+    "Arbiter decision audit trail, newest first",
+    "none",
+    undefined,
+    [
+      {
+        name: "task",
+        description: "Filter by task id",
+        schema: { type: "string", format: "uuid" },
+      },
+      { name: "arbiter", description: "Filter by arbiter address", schema: { type: "string" } },
+      {
+        name: "limit",
+        description: "Page size, 1-100",
+        schema: { type: "integer", minimum: 1, maximum: 100 },
+      },
+    ],
+  ],
 ];
 
-export function openApiDocument() {
+export function openApiDocument(
+  config?: Pick<
+    Config,
+    "ARTIFACT_MAX_BYTES" | "ARTIFACT_MAX_PER_TASK" | "ARTIFACT_ALLOWED_CONTENT_TYPES"
+  >,
+) {
+  const maxBytes = config?.ARTIFACT_MAX_BYTES ?? 10 * 1024 * 1024;
+  const maxPerTask = config?.ARTIFACT_MAX_PER_TASK ?? 20;
+  const contentTypes = config?.ARTIFACT_ALLOWED_CONTENT_TYPES ?? [
+    ...DEFAULT_ARTIFACT_CONTENT_TYPES,
+  ];
   const paths: Record<string, Record<string, unknown>> = {};
-  for (const [method, path, summary, auth, body] of routes) {
+  for (const [method, path, summary, auth, body, query] of routes) {
     paths[path] ??= {};
     (paths[path] as Record<string, unknown>)[method] = {
       summary,
+      ...(query
+        ? {
+            parameters: query.map((q) => ({
+              name: q.name,
+              in: "query",
+              required: false,
+              description: q.description,
+              schema: q.schema,
+            })),
+          }
+        : {}),
       ...(auth === "none" ? {} : { security: [{ bearer: [] }], description: `Auth: ${auth}` }),
       ...(body
         ? {
@@ -106,6 +218,56 @@ export function openApiDocument() {
       },
     };
   }
+  paths["/tasks/{id}/artifacts"] = {
+    ...paths["/tasks/{id}/artifacts"],
+    post: {
+      summary: "Upload a content-addressed artifact (task client or assigned agent)",
+      description:
+        `Auth: any (task client or assigned agent). Send the raw file bytes with the file's ` +
+        `Content-Type; optional headers x-artifact-filename (percent-encoded) and ` +
+        `x-artifact-sha256 (checked against the API's own SHA-256). Limits: at most ` +
+        `${maxBytes} bytes per artifact, ${maxPerTask} artifacts per task, content types: ` +
+        `${contentTypes.join(", ")}. Equal bytes are stored once, named by their SHA-256. ` +
+        `The assigned agent attaches artifacts to a submission by naming their ids as ` +
+        `artifactIds in POST /tasks/{id}/submissions. Rejected uploads (403 role, 400 hash ` +
+        `mismatch, 409 count limit, 413 too large, 415 content type) store nothing.`,
+      security: [{ bearer: [] }],
+      parameters: [
+        {
+          name: "x-artifact-filename",
+          in: "header",
+          required: false,
+          schema: { type: "string" },
+          description: "Percent-encoded original filename",
+        },
+        {
+          name: "x-artifact-sha256",
+          in: "header",
+          required: false,
+          schema: { type: "string", pattern: "^[0-9a-f]{64}$" },
+          description: "Expected SHA-256 of the body; a mismatch is rejected",
+        },
+      ],
+      requestBody: {
+        required: true,
+        content: Object.fromEntries(
+          contentTypes.map((type) => [type, { schema: { type: "string", format: "binary" } }]),
+        ),
+      },
+      responses: {
+        "201": {
+          description: "Artifact metadata",
+          content: {
+            "application/json": { schema: { $ref: "#/components/schemas/Artifact" } },
+          },
+        },
+        default: {
+          description: "Error",
+          content: { "application/json": { schema: { $ref: "#/components/schemas/Error" } } },
+        },
+      },
+    },
+  };
   return {
     openapi: "3.1.0",
     info: { title: "AgentFlow API", version: "0.1.0" },
@@ -119,6 +281,7 @@ export function openApiDocument() {
         },
       },
       schemas: {
+        Artifact: z.toJSONSchema(artifactSchema),
         Error: {
           type: "object",
           properties: {

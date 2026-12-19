@@ -19,17 +19,21 @@
 //!
 //!   Assigned | Submitted ──dispute (client or payee)──▶ Disputed
 //!   Disputed ──resolve(payee_bps) (task's arbiter)────▶ Resolved
+//!   Disputed ──settle_dispute_after_timeout (anyone, after the
+//!              dispute timeout, fixed 50/50 split)────▶ Resolved
 //!
 //!   * and, after a rejection, only once the payee has had one full review
 //!     window to dispute it.
 //! ```
 //!
 //! Authorization: every state change requires the signature of the party
-//! named above (`require_auth`). The arbiter and review window are copied
-//! into each task when it is funded, so the admin cannot change the rules
-//! for money already in escrow. The admin can only change the arbiter,
-//! review window and token allowlist for future tasks; it can never move
-//! escrowed funds.
+//! named above (`require_auth`), except the dispute-timeout settlement:
+//! once the timeout has passed its outcome is fixed, so anyone may trigger
+//! it and the caller cannot redirect the funds. The arbiter, review window
+//! and dispute timeout are copied into each task when it is funded, so the
+//! admin cannot change the rules for money already in escrow. The admin can
+//! only change the arbiter, review window, dispute timeout and token
+//! allowlist for future tasks; it can never move escrowed funds.
 //!
 //! Safety: each task id can be funded once (no replay), every payout moves
 //! the task to a terminal state before transferring (no double payment), and
@@ -47,6 +51,13 @@ pub const MAX_DEADLINE_SECS: u64 = 90 * 24 * 60 * 60;
 /// Review window bounds (seconds).
 pub const MIN_REVIEW_WINDOW_SECS: u64 = 60;
 pub const MAX_REVIEW_WINDOW_SECS: u64 = 30 * 24 * 60 * 60;
+/// Dispute timeout bounds and default (seconds): how long the arbiter has
+/// to rule before anyone may settle a dispute with the default split.
+pub const MIN_DISPUTE_TIMEOUT_SECS: u64 = 24 * 60 * 60;
+pub const MAX_DISPUTE_TIMEOUT_SECS: u64 = 90 * 24 * 60 * 60;
+pub const DEFAULT_DISPUTE_TIMEOUT_SECS: u64 = 30 * 24 * 60 * 60;
+/// Payee share, in basis points, of a dispute-timeout settlement (50/50).
+pub const TIMEOUT_PAYEE_BPS: u32 = 5_000;
 
 // Ledgers close roughly every 5 seconds.
 const DAY_IN_LEDGERS: u32 = 17_280;
@@ -71,6 +82,7 @@ pub enum Error {
     InvalidPayee = 12,
     InvalidConfig = 13,
     ReviewWindowClosed = 14,
+    DisputeTimeoutNotPassed = 15,
 }
 
 #[contracttype]
@@ -123,6 +135,20 @@ enum DataKey {
     Config,
     Token(Address),
     Task(BytesN<32>),
+    /// Admin-set dispute timeout for future tasks (instance storage).
+    /// Absent until the admin sets it; the default applies meanwhile.
+    /// Its own key, rather than a `Config` field, so configuration stored
+    /// before this setting existed keeps loading.
+    DisputeTimeout,
+    /// A task's dispute-timeout snapshot, taken when it was funded
+    /// (persistent storage). Its own key, rather than a `Task` field, so
+    /// tasks stored before this setting existed keep loading; a missing
+    /// snapshot means the default timeout.
+    TaskDisputeTimeout(BytesN<32>),
+    /// When a task entered `Disputed` (persistent storage), under its own
+    /// key for the same reason. Absent for tasks that have never been
+    /// disputed, and for tasks already disputed before this was recorded.
+    TaskDisputedAt(BytesN<32>),
 }
 
 // ---------------------------------------------------------------------------
@@ -200,6 +226,9 @@ pub struct Resolved {
     pub payee_amount: i128,
     pub client_amount: i128,
     pub payee_bps: u32,
+    /// True when the dispute timeout, not the arbiter, settled the task;
+    /// `payee_bps` is then always the default 50/50 split.
+    pub by_timeout: bool,
 }
 
 #[contract]
@@ -246,6 +275,18 @@ impl TaskEscrow {
         check_review_window(review_window)?;
         config.review_window = review_window;
         env.storage().instance().set(&DataKey::Config, &config);
+        Ok(())
+    }
+
+    /// Sets how long (in seconds, 1 to 90 days) the arbiter has to rule on
+    /// a dispute before anyone may settle it 50/50. Applies to tasks funded
+    /// after this call; each funded task keeps its own snapshot.
+    pub fn set_dispute_timeout(env: Env, dispute_timeout: u64) -> Result<(), Error> {
+        config(&env).admin.require_auth();
+        check_dispute_timeout(dispute_timeout)?;
+        env.storage()
+            .instance()
+            .set(&DataKey::DisputeTimeout, &dispute_timeout);
         Ok(())
     }
 
@@ -301,6 +342,13 @@ impl TaskEscrow {
             state: TaskState::Funded,
         };
         save(&env, &task_id, &task);
+        // Snapshot the dispute timeout alongside the arbiter and review
+        // window, under its own key (see `DataKey::TaskDisputeTimeout`).
+        save_persistent(
+            &env,
+            &DataKey::TaskDisputeTimeout(task_id.clone()),
+            &dispute_timeout(&env),
+        );
         token::Client::new(&env, &token).transfer(&client, env.current_contract_address(), &amount);
         Funded {
             task_id,
@@ -464,41 +512,48 @@ impl TaskEscrow {
         }
         task.state = TaskState::Disputed;
         save(&env, &task_id, &task);
+        // Start the dispute-timeout clock.
+        save_persistent(
+            &env,
+            &DataKey::TaskDisputedAt(task_id.clone()),
+            &env.ledger().timestamp(),
+        );
         Disputed { task_id, by }.publish(&env);
         Ok(())
     }
 
     /// The task's arbiter splits the escrow: `payee_bps` of it to the payee,
-    /// the exact remainder to the client.
+    /// the exact remainder to the client. Available from the moment of
+    /// dispute until the task is settled, including after the dispute
+    /// timeout if nobody has settled it yet.
     pub fn resolve(env: Env, task_id: BytesN<32>, payee_bps: u32) -> Result<(), Error> {
-        let mut task = load(&env, &task_id)?;
+        let task = load(&env, &task_id)?;
         task.arbiter.require_auth();
         expect_state(&task, TaskState::Disputed)?;
         if payee_bps > BPS_DENOMINATOR {
             return Err(Error::InvalidBps);
         }
-        let payee = payee(&task)?;
-        let payee_amount = task.amount * payee_bps as i128 / BPS_DENOMINATOR as i128;
-        let client_amount = task.amount - payee_amount;
+        settle_dispute(&env, task_id, task, payee_bps, false)
+    }
 
-        task.state = TaskState::Resolved;
-        save(&env, &task_id, &task);
-        let token = token::Client::new(&env, &task.token);
-        let this = env.current_contract_address();
-        if payee_amount > 0 {
-            token.transfer(&this, &payee, &payee_amount);
+    /// Anyone settles a dispute the arbiter has not ruled on within the
+    /// task's dispute timeout, splitting the escrow 50/50 with the same
+    /// rounding as `resolve`. No signature is required: the split is fixed
+    /// by the contract, so the caller cannot gain or redirect funds, only
+    /// pay the transaction fee. Allowed from exactly
+    /// `disputed_at + dispute_timeout` onwards.
+    pub fn settle_dispute_after_timeout(env: Env, task_id: BytesN<32>) -> Result<(), Error> {
+        let task = load(&env, &task_id)?;
+        expect_state(&task, TaskState::Disputed)?;
+        // A task disputed before dispute times were recorded has no start
+        // time, so the timeout cannot be shown to have passed; it stays
+        // with the arbiter rather than settling immediately.
+        let disputed_at = disputed_at(&env, &task_id).ok_or(Error::DisputeTimeoutNotPassed)?;
+        let timeout = task_dispute_timeout(&env, &task_id);
+        if env.ledger().timestamp() < disputed_at.saturating_add(timeout) {
+            return Err(Error::DisputeTimeoutNotPassed);
         }
-        if client_amount > 0 {
-            token.transfer(&this, &task.client, &client_amount);
-        }
-        Resolved {
-            task_id,
-            payee_amount,
-            client_amount,
-            payee_bps,
-        }
-        .publish(&env);
-        Ok(())
+        settle_dispute(&env, task_id, task, TIMEOUT_PAYEE_BPS, true)
     }
 
     // ----- Views ---------------------------------------------------------------
@@ -515,15 +570,45 @@ impl TaskEscrow {
         env.storage().instance().has(&DataKey::Token(token))
     }
 
+    /// The dispute timeout new tasks will snapshot: the admin's setting, or
+    /// the 30-day default when it has never been set.
+    pub fn get_dispute_timeout(env: Env) -> u64 {
+        dispute_timeout(&env)
+    }
+
+    /// The dispute timeout fixed for this task when it was funded (the
+    /// default for tasks funded before snapshots existed).
+    pub fn get_task_dispute_timeout(env: Env, task_id: BytesN<32>) -> Result<u64, Error> {
+        load(&env, &task_id)?;
+        Ok(task_dispute_timeout(&env, &task_id))
+    }
+
+    /// When this task entered `Disputed`, or `None` if it never has (or was
+    /// already disputed before dispute times were recorded).
+    pub fn get_disputed_at(env: Env, task_id: BytesN<32>) -> Result<Option<u64>, Error> {
+        load(&env, &task_id)?;
+        Ok(disputed_at(&env, &task_id))
+    }
+
     /// Anyone may extend a task's storage lifetime.
     pub fn bump(env: Env, task_id: BytesN<32>) -> Result<(), Error> {
-        let key = DataKey::Task(task_id);
+        let key = DataKey::Task(task_id.clone());
         if !env.storage().persistent().has(&key) {
             return Err(Error::TaskNotFound);
         }
         env.storage()
             .persistent()
             .extend_ttl(&key, TTL_THRESHOLD, TTL_EXTEND_TO);
+        for key in [
+            DataKey::TaskDisputeTimeout(task_id.clone()),
+            DataKey::TaskDisputedAt(task_id),
+        ] {
+            if env.storage().persistent().has(&key) {
+                env.storage()
+                    .persistent()
+                    .extend_ttl(&key, TTL_THRESHOLD, TTL_EXTEND_TO);
+            }
+        }
         Ok(())
     }
 }
@@ -543,6 +628,36 @@ fn check_review_window(review_window: u64) -> Result<(), Error> {
     Ok(())
 }
 
+fn check_dispute_timeout(dispute_timeout: u64) -> Result<(), Error> {
+    if !(MIN_DISPUTE_TIMEOUT_SECS..=MAX_DISPUTE_TIMEOUT_SECS).contains(&dispute_timeout) {
+        return Err(Error::InvalidConfig);
+    }
+    Ok(())
+}
+
+/// The configured dispute timeout, or the default when never set.
+fn dispute_timeout(env: &Env) -> u64 {
+    env.storage()
+        .instance()
+        .get(&DataKey::DisputeTimeout)
+        .unwrap_or(DEFAULT_DISPUTE_TIMEOUT_SECS)
+}
+
+/// A task's snapshotted dispute timeout, or the default for tasks funded
+/// before snapshots existed.
+fn task_dispute_timeout(env: &Env, task_id: &BytesN<32>) -> u64 {
+    env.storage()
+        .persistent()
+        .get(&DataKey::TaskDisputeTimeout(task_id.clone()))
+        .unwrap_or(DEFAULT_DISPUTE_TIMEOUT_SECS)
+}
+
+fn disputed_at(env: &Env, task_id: &BytesN<32>) -> Option<u64> {
+    env.storage()
+        .persistent()
+        .get(&DataKey::TaskDisputedAt(task_id.clone()))
+}
+
 fn load(env: &Env, task_id: &BytesN<32>) -> Result<Task, Error> {
     env.storage()
         .persistent()
@@ -551,11 +666,18 @@ fn load(env: &Env, task_id: &BytesN<32>) -> Result<Task, Error> {
 }
 
 fn save(env: &Env, task_id: &BytesN<32>, task: &Task) {
-    let key = DataKey::Task(task_id.clone());
-    env.storage().persistent().set(&key, task);
+    save_persistent(env, &DataKey::Task(task_id.clone()), task);
+}
+
+fn save_persistent<T: soroban_sdk::IntoVal<Env, soroban_sdk::Val>>(
+    env: &Env,
+    key: &DataKey,
+    value: &T,
+) {
+    env.storage().persistent().set(key, value);
     env.storage()
         .persistent()
-        .extend_ttl(&key, TTL_THRESHOLD, TTL_EXTEND_TO);
+        .extend_ttl(key, TTL_THRESHOLD, TTL_EXTEND_TO);
 }
 
 fn expect_state(task: &Task, state: TaskState) -> Result<(), Error> {
@@ -584,6 +706,44 @@ fn release(env: &Env, task_id: BytesN<32>, mut task: Task, by_timeout: bool) -> 
         task_id,
         payee,
         amount: task.amount,
+        by_timeout,
+    }
+    .publish(env);
+    Ok(())
+}
+
+/// Splits a disputed escrow: `payee_bps` of it to the payee (rounded down),
+/// the exact remainder to the client, so no stroop is lost to rounding.
+/// The task is marked Resolved before any transfer, so a second settlement
+/// or a normal resolve fails with InvalidState. Shared by the arbiter's
+/// `resolve` and the permissionless dispute-timeout settlement, which
+/// differ only in who may call them and the split they pass.
+fn settle_dispute(
+    env: &Env,
+    task_id: BytesN<32>,
+    mut task: Task,
+    payee_bps: u32,
+    by_timeout: bool,
+) -> Result<(), Error> {
+    let payee = payee(&task)?;
+    let payee_amount = task.amount * payee_bps as i128 / BPS_DENOMINATOR as i128;
+    let client_amount = task.amount - payee_amount;
+
+    task.state = TaskState::Resolved;
+    save(env, &task_id, &task);
+    let token = token::Client::new(env, &task.token);
+    let this = env.current_contract_address();
+    if payee_amount > 0 {
+        token.transfer(&this, &payee, &payee_amount);
+    }
+    if client_amount > 0 {
+        token.transfer(&this, &task.client, &client_amount);
+    }
+    Resolved {
+        task_id,
+        payee_amount,
+        client_amount,
+        payee_bps,
         by_timeout,
     }
     .publish(env);

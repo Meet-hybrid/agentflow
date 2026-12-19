@@ -48,6 +48,16 @@ describe("parseCsv", () => {
   it("enforces row and column limits", () => {
     expect(() => parseCsv(`h\n${"1\n".repeat(10_001)}`)).toThrow(/rows/);
     expect(() => parseCsv(Array(52).fill("c").join(","))).toThrow(/columns/);
+    expect(() => parseCsv(Array(51).fill("c").join(","))).toThrow(/columns/);
+    expect(parseCsv(Array(50).fill("c").join(","))[0]).toHaveLength(50);
+  });
+
+  it("preserves a quoted empty field as data (not a blank line)", () => {
+    expect(parseCsv('a\n""')).toEqual([["a"], [""]]);
+    expect(parseCsv('a,b\n"","x"')).toEqual([
+      ["a", "b"],
+      ["", "x"],
+    ]);
   });
 });
 
