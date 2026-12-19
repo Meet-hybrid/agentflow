@@ -44,8 +44,14 @@ stateDiagram-v2
 | `resolve(task_id, payee_bps)` | task's arbiter | Splits funds: `amount × bps / 10000` to payee, exact remainder to client |
 | `set_arbiter`, `set_review_window`, `set_token_allowed` | admin | Affect **future** tasks only |
 | `get_task`, `get_config`, `is_token_allowed`, `bump` | anyone | Views; `bump` extends a task's storage TTL |
+| `get_tasks(task_ids)` | anyone | Returns one optional task per ID in input order, without extending TTL |
 
 Limits: deadline within 90 days of funding; review window between 60 seconds and 30 days.
+
+`get_tasks` accepts at most `MAX_TASKS_PER_LOOKUP` (25) IDs. Larger batches return
+`BatchTooLarge` (15). Missing IDs return `None` in their corresponding positions.
+The API also supports `POST /tasks/sync` with an `{"ids": [...]}` body containing
+up to 25 task UUIDs. Results preserve input order and report individual failures.
 
 ## Authorization model
 

@@ -8,7 +8,7 @@
 import type { EscrowClient } from "@agentflow/stellar";
 import type { FastifyBaseLogger } from "fastify";
 import type { Db } from "./db/pool.ts";
-import { type ChainGateway, type ChainOpRow, pollOp, syncTask } from "./services/chain.ts";
+import { type ChainGateway, type ChainOpRow, pollOp, syncTasks } from "./services/chain.ts";
 
 export interface WorkerDeps {
   db: Db;
@@ -41,11 +41,15 @@ export async function reconcileTasks({ db, chain, log }: WorkerDeps, staleSecond
      order by last_synced_at nulls first limit 25`,
     [staleSeconds],
   );
-  for (const { id } of rows) {
-    await syncTask(db, chain, id).catch((e: unknown) =>
-      log.warn({ taskId: id, err: String(e) }, "sync failed"),
-    );
-  }
+  const results = await syncTasks(
+    db,
+    chain,
+    rows.map((row) => row.id),
+  );
+  results.forEach((result, index) => {
+    if (result.status === "rejected")
+      log.warn({ taskId: rows[index]?.id, err: String(result.reason) }, "sync failed");
+  });
   return rows.length;
 }
 
@@ -82,12 +86,16 @@ export async function indexEvents({ db, chain, events, log }: WorkerDeps) {
      on conflict (key) do update set cursor = excluded.cursor, ledger = excluded.ledger, updated_at = now()`,
     [page.cursor, page.latestLedger],
   );
-  for (const onchainId of touched) {
+  if (touched.size) {
     const { rows: tasks } = await db.query<{ id: string }>(
-      "select id from tasks where onchain_id = $1",
-      [onchainId],
+      "select id from tasks where onchain_id = any($1)",
+      [[...touched]],
     );
-    for (const t of tasks) await syncTask(db, chain, t.id).catch(() => {});
+    await syncTasks(
+      db,
+      chain,
+      tasks.map((task) => task.id),
+    );
   }
   return page.events.length;
 }

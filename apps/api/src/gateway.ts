@@ -14,6 +14,7 @@ export function stellarGateway(config: Config): ChainGateway & { client: EscrowC
     client,
     prepare: (source, call) => client.prepare(source, call),
     readTask: (id) => client.readTask(id),
+    readTasks: (ids) => client.getTasks(ids),
     outcome: (hash) => client.outcome(hash),
     async send(signedXdr) {
       const tx = TransactionBuilder.fromXDR(

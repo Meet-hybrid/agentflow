@@ -20,7 +20,7 @@ import {
   scValToNative,
   type Transaction,
   TransactionBuilder,
-  type xdr,
+  xdr,
 } from "@stellar/stellar-sdk";
 
 /** Read-only simulations need a source account but never touch it. */
@@ -50,7 +50,11 @@ export const ESCROW_ERRORS: Record<number, string> = {
   12: "InvalidPayee",
   13: "InvalidConfig",
   14: "ReviewWindowClosed",
+  15: "BatchTooLarge",
 };
+
+/** Maximum number of IDs accepted by the contract's get_tasks view. */
+export const MAX_TASKS_PER_LOOKUP = 25;
 
 export class EscrowError extends Error {
   override name = "EscrowError";
@@ -161,6 +165,18 @@ export class EscrowClient {
     return raw === null ? null : decodeTask(raw);
   }
 
+  /** Read tasks in input order, with null for each missing task. */
+  async getTasks(taskIds: readonly string[]): Promise<(OnchainTask | null)[]> {
+    if (taskIds.length > MAX_TASKS_PER_LOOKUP) {
+      throw new EscrowError(
+        `at most ${MAX_TASKS_PER_LOOKUP} task IDs are allowed`,
+        "BatchTooLarge",
+      );
+    }
+    const raw = await this.view("get_tasks", [xdr.ScVal.scvVec(taskIds.map(bytes32))]);
+    return decodeTasks(raw, taskIds.length);
+  }
+
   async view(fn: string, args: xdr.ScVal[]): Promise<xdr.ScVal | null> {
     const tx = new TransactionBuilder(new Account(NULL_ACCOUNT, "0"), {
       fee: BASE_FEE,
@@ -245,6 +261,18 @@ export function decodeTask(raw: xdr.ScVal): OnchainTask {
     reviewWindow: Number(t.review_window),
     amount: BigInt(t.amount as bigint),
   };
+}
+
+/** Decode the vector of optional tasks returned by get_tasks. */
+export function decodeTasks(raw: xdr.ScVal | null, expectedLength: number): (OnchainTask | null)[] {
+  if (raw?.type !== "scvVec") {
+    throw new EscrowError("expected a task vector", null);
+  }
+  const entries = raw.vec;
+  if (!entries || entries.length !== expectedLength) {
+    throw new EscrowError("unexpected task vector length", null);
+  }
+  return entries.map((entry) => (scValToNative(entry) === null ? null : decodeTask(entry)));
 }
 
 /**

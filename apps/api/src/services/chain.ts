@@ -26,6 +26,7 @@ import {
 import {
   type EscrowCall,
   EscrowError,
+  MAX_TASKS_PER_LOOKUP,
   type PreparedTx,
   type TxOutcome,
   verifySigned,
@@ -40,6 +41,7 @@ import { getTask, lockTask, recordEvent, roleOn, type TaskRow } from "./tasks.ts
 export interface ChainGateway {
   prepare(source: string, call: EscrowCall): Promise<PreparedTx>;
   readTask(onchainId: string): Promise<OnchainTask | null>;
+  readTasks(onchainIds: readonly string[]): Promise<(OnchainTask | null)[]>;
   send(signedXdr: string): Promise<{ status: string; error?: string }>;
   outcome(hash: string): Promise<TxOutcome>;
 }
@@ -551,6 +553,41 @@ export async function syncTask(db: Db, chain: ChainGateway, taskId: string) {
   } catch (e) {
     throw unavailable(`could not read escrow state: ${(e as Error).message}`);
   }
+  return applyTaskSync(db, taskId, onchain);
+}
+
+/** Reconcile multiple tasks using bounded chain reads, preserving per-task failures. */
+export async function syncTasks(db: Db, chain: ChainGateway, taskIds: readonly string[]) {
+  const results: PromiseSettledResult<TaskRow>[] = [];
+  for (let start = 0; start < taskIds.length; start += MAX_TASKS_PER_LOOKUP) {
+    const batch = taskIds.slice(start, start + MAX_TASKS_PER_LOOKUP);
+    const tasks = await Promise.allSettled(batch.map((id) => getTask(db, id)));
+    const found = tasks.flatMap((task) => (task.status === "fulfilled" ? [task.value] : []));
+    let states: (OnchainTask | null)[];
+    try {
+      states = found.length ? await chain.readTasks(found.map((task) => task.onchain_id)) : [];
+      if (states.length !== found.length) throw new Error("unexpected task count");
+    } catch (e) {
+      const reason = unavailable(`could not read escrow states: ${(e as Error).message}`);
+      results.push(
+        ...tasks.map((task) =>
+          task.status === "rejected" ? task : { status: "rejected" as const, reason },
+        ),
+      );
+      continue;
+    }
+    let index = 0;
+    const updates = tasks.map((task) => {
+      if (task.status === "rejected") return Promise.reject(task.reason);
+      const state = states[index++] as OnchainTask | null;
+      return applyTaskSync(db, task.value.id, state);
+    });
+    results.push(...(await Promise.allSettled(updates)));
+  }
+  return results;
+}
+
+async function applyTaskSync(db: Db, taskId: string, onchain: OnchainTask | null) {
   return withTx(db, async (tx) => {
     const task = await lockTask(tx, taskId);
     const approving = await tx.query(

@@ -37,7 +37,8 @@
 #![no_std]
 
 use soroban_sdk::{
-    contract, contracterror, contractevent, contractimpl, contracttype, token, Address, BytesN, Env,
+    contract, contracterror, contractevent, contractimpl, contracttype, token, Address, BytesN,
+    Env, Vec,
 };
 
 /// Basis points in 100%.
@@ -47,6 +48,8 @@ pub const MAX_DEADLINE_SECS: u64 = 90 * 24 * 60 * 60;
 /// Review window bounds (seconds).
 pub const MIN_REVIEW_WINDOW_SECS: u64 = 60;
 pub const MAX_REVIEW_WINDOW_SECS: u64 = 30 * 24 * 60 * 60;
+/// Maximum number of task IDs accepted by a single batch view.
+pub const MAX_TASKS_PER_LOOKUP: u32 = 25;
 
 // Ledgers close roughly every 5 seconds.
 const DAY_IN_LEDGERS: u32 = 17_280;
@@ -71,6 +74,7 @@ pub enum Error {
     InvalidPayee = 12,
     InvalidConfig = 13,
     ReviewWindowClosed = 14,
+    BatchTooLarge = 15,
 }
 
 #[contracttype]
@@ -505,6 +509,18 @@ impl TaskEscrow {
 
     pub fn get_task(env: Env, task_id: BytesN<32>) -> Result<Task, Error> {
         load(&env, &task_id)
+    }
+
+    /// Read tasks in input order. Missing IDs produce `None` without extending TTL.
+    pub fn get_tasks(env: Env, task_ids: Vec<BytesN<32>>) -> Result<Vec<Option<Task>>, Error> {
+        if task_ids.len() > MAX_TASKS_PER_LOOKUP {
+            return Err(Error::BatchTooLarge);
+        }
+        let mut tasks = Vec::new(&env);
+        for id in task_ids.iter() {
+            tasks.push_back(env.storage().persistent().get(&DataKey::Task(id)));
+        }
+        Ok(tasks)
     }
 
     pub fn get_config(env: Env) -> Config {
