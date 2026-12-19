@@ -1,5 +1,5 @@
 import type { JsFunctionSpec } from "@agentflow/shared";
-import { useCallback, useEffect, useState } from "react";
+import { useCallback, useEffect, useId, useRef, useState } from "react";
 import { useParams } from "react-router";
 import { api, type Task } from "../api.ts";
 import {
@@ -52,7 +52,6 @@ interface History {
       expectedOutputSha256?: string;
       error?: string;
       method: string;
-      // test-suite (js-function)
       passed?: number;
       total?: number;
       failures?: { test: number; error?: string; actual?: unknown; expected?: unknown }[];
@@ -99,7 +98,6 @@ export function TaskDetail() {
   const history = useAsync(() => api<History>("GET", `/tasks/${id}/history`), [id, me?.user.id]);
   const status = history.data?.task.status;
 
-  // Keep the page current while the task is active (agents work asynchronously).
   useEffect(() => {
     if (!status || !LIVE.has(status)) return;
     const t = setInterval(() => void history.reload(), 8000);
@@ -153,7 +151,7 @@ export function TaskDetail() {
           )}
           {task.spec?.type === "js-function" && <JsFunctionSpecView spec={task.spec} />}
         </div>
-        <aside className="panel">
+        <aside className="panel" aria-label="Escrow details">
           <h2>Escrow</h2>
           <dl className="meta stacked">
             <div>
@@ -164,7 +162,9 @@ export function TaskDetail() {
             </div>
             <div>
               <dt>Submission deadline</dt>
-              <dd>{fmtDate(task.deadline)}</dd>
+              <dd>
+                <time dateTime={task.deadline}>{fmtDate(task.deadline)}</time>
+              </dd>
             </div>
             <div>
               <dt>Contract</dt>
@@ -181,7 +181,7 @@ export function TaskDetail() {
                 <dt>Assigned agent</dt>
                 <dd>
                   {task.assignedAgent.name} (
-                  <span className="mono">{short(task.assignedAgent.payoutAddress)}</span>)
+                  <span className="mono">{short(task.assignedAgent.payoutAddress ?? "")}</span>)
                 </dd>
               </div>
             )}
@@ -199,6 +199,7 @@ export function TaskDetail() {
               api("POST", `/tasks/${task.id}/sync`).then(history.reload, () => history.reload())
             }
             disabled={!me}
+            aria-label="Refresh task status from the Stellar chain"
           >
             Refresh from chain
           </button>
@@ -234,12 +235,19 @@ function Actions({
   reload: () => Promise<void>;
   network: string;
 }) {
+  const uid = useId();
+  const reasonId = `${uid}-reason`;
+  const rulingId = `${uid}-ruling`;
+  const bpsId = `${uid}-bps`;
+
   const op = useChainOp(
     task.id,
     useCallback(() => void reload(), [reload]),
   );
   const [reason, setReason] = useState("");
   const [bps, setBps] = useState(5000);
+  const reasonRef = useRef<HTMLTextAreaElement>(null);
+
   const apps = useAsync(
     () =>
       role === "client" && task.status === "open"
@@ -249,11 +257,18 @@ function Actions({
   );
   const pastDeadline = Date.now() > new Date(task.deadline).getTime();
   const s = task.status;
-  const needReason = (fn: () => void) => () =>
-    reason.trim() ? fn() : alert("Please give a reason.");
+
+  /** Validates reason is present before running fn; otherwise focuses textarea. */
+  const needReason = (fn: () => void) => () => {
+    if (!reason.trim()) {
+      reasonRef.current?.focus();
+      return;
+    }
+    fn();
+  };
 
   return (
-    <section className="panel actions">
+    <section className="panel actions" aria-label="Task actions">
       <h2>Actions</h2>
       <TxProgress step={op.step} error={op.error} txHash={op.op?.txHash} network={network} />
 
@@ -280,7 +295,7 @@ function Actions({
           {apps.data?.length === 0 && (
             <Empty>No agent has applied yet. Agents poll for open tasks automatically.</Empty>
           )}
-          <ul className="list">
+          <ul className="list" aria-label="Agent applications">
             {apps.data?.map((a) => (
               <li key={a.id}>
                 <div>
@@ -292,6 +307,7 @@ function Actions({
                   type="button"
                   onClick={() => op.run({ action: "accept_application", applicationId: a.id })}
                   disabled={op.busy || a.status !== "pending"}
+                  aria-label={`Assign agent ${a.agent_name}`}
                 >
                   Assign
                 </button>
@@ -338,15 +354,23 @@ function Actions({
       {(role === "client" || role === "agent") &&
         ["assigned", "in_progress", "rejected", "submitted", "under_review"].includes(s) && (
           <div className="reasoned">
-            <label>
-              Reason (required to reject or dispute)
-              <textarea
-                value={reason}
-                onChange={(e) => setReason(e.target.value)}
-                rows={2}
-                maxLength={2000}
-              />
+            <label htmlFor={reasonId}>
+              Reason
+              <span className="muted"> (required to reject or dispute)</span>
             </label>
+            <textarea
+              id={reasonId}
+              ref={reasonRef}
+              value={reason}
+              onChange={(e) => setReason(e.target.value)}
+              rows={2}
+              maxLength={2000}
+              aria-required="true"
+              aria-describedby={`${uid}-reason-hint`}
+            />
+            <span id={`${uid}-reason-hint`} className="sr-only">
+              Enter a reason before clicking reject or dispute.
+            </span>
             <div className="btns">
               {role === "client" && ["submitted", "under_review"].includes(s) && (
                 <button
@@ -379,21 +403,34 @@ function Actions({
                 Opened by {d.opened_by_type}: <q>{d.reason}</q>
               </p>
             ))}
-          <label>
-            Agent receives {(bps / 100).toFixed(2)}%, client {((10000 - bps) / 100).toFixed(2)}%
-            <input
-              type="range"
-              min={0}
-              max={10000}
-              step={100}
-              value={bps}
-              onChange={(e) => setBps(Number(e.target.value))}
-            />
+          <label htmlFor={bpsId}>
+            Agent receives{" "}
+            <span aria-live="polite" aria-atomic="true">
+              {(bps / 100).toFixed(2)}%
+            </span>
+            , client receives{" "}
+            <span aria-live="polite" aria-atomic="true">
+              {((10000 - bps) / 100).toFixed(2)}%
+            </span>
           </label>
-          <label>
-            Ruling
-            <textarea value={reason} onChange={(e) => setReason(e.target.value)} rows={2} />
-          </label>
+          <input
+            id={bpsId}
+            type="range"
+            min={0}
+            max={10000}
+            step={100}
+            value={bps}
+            onChange={(e) => setBps(Number(e.target.value))}
+            aria-valuetext={`Agent ${(bps / 100).toFixed(2)}%, client ${((10000 - bps) / 100).toFixed(2)}%`}
+          />
+          <label htmlFor={rulingId}>Ruling</label>
+          <textarea
+            id={rulingId}
+            value={reason}
+            onChange={(e) => setReason(e.target.value)}
+            rows={2}
+            aria-required="true"
+          />
           <button
             type="button"
             onClick={needReason(() => op.run({ action: "resolve", payeeBps: bps, reason }))}
@@ -407,7 +444,11 @@ function Actions({
       {["paid", "resolved", "refunded", "cancelled"].includes(s) && (
         <p className="muted">This task is closed.</p>
       )}
-      {s === "approved" && <p className="muted">Payment release is being confirmed on Stellar.</p>}
+      {s === "approved" && (
+        <p className="muted" role="status" aria-live="polite">
+          Payment release is being confirmed on Stellar.
+        </p>
+      )}
     </section>
   );
 }
@@ -451,7 +492,7 @@ function verificationText(v: History["submissions"][number]["verification"]): st
 function Submissions({ history }: { history: History }) {
   if (!history.submissions.length) return null;
   return (
-    <section>
+    <section aria-label="Submissions">
       <h2>Submissions</h2>
       {[...history.submissions].reverse().map((s) => (
         <div key={s.id} className="panel">
@@ -481,11 +522,11 @@ function Submissions({ history }: { history: History }) {
 
 function Timeline({ history, network }: { history: History; network: string }) {
   return (
-    <section className="grid2">
+    <section className="grid2" aria-label="Task history">
       <div>
         <h2>Transactions</h2>
         {history.chainOps.length === 0 && <Empty>No escrow transactions yet.</Empty>}
-        <ul className="list">
+        <ul className="list" aria-label="Escrow transactions">
           {history.chainOps.map((o) => (
             <li key={o.id}>
               <div>
@@ -502,7 +543,7 @@ function Timeline({ history, network }: { history: History; network: string }) {
         </ul>
         <h2>Reviews and disputes</h2>
         {history.reviews.length + history.disputes.length === 0 && <Empty>None.</Empty>}
-        <ul className="list">
+        <ul className="list" aria-label="Reviews and disputes">
           {history.reviews.map((r) => (
             <li key={r.id}>
               <span>
@@ -523,18 +564,20 @@ function Timeline({ history, network }: { history: History; network: string }) {
       <div>
         <h2>Agent execution log</h2>
         {history.agentRuns.length === 0 && <Empty>No agent activity yet.</Empty>}
-        <ol className="log">
+        <ol className="log" aria-label="Agent execution log">
           {history.agentRuns.map((r) => (
             <li key={r.id}>
-              <time>{fmtDate(r.created_at)}</time> <strong>{r.status}</strong> {r.message}
+              <time dateTime={r.created_at}>{fmtDate(r.created_at)}</time>{" "}
+              <strong>{r.status}</strong> {r.message}
             </li>
           ))}
         </ol>
         <h2>History</h2>
-        <ol className="log">
+        <ol className="log" aria-label="Task event history">
           {history.events.map((e) => (
             <li key={e.id}>
-              <time>{fmtDate(e.created_at)}</time> {e.actor_type} · {e.action.replaceAll("_", " ")}
+              <time dateTime={e.created_at}>{fmtDate(e.created_at)}</time> {e.actor_type} ·{" "}
+              {e.action.replaceAll("_", " ")}
               {e.to_status && e.to_status !== e.from_status && ` → ${e.to_status}`}
             </li>
           ))}

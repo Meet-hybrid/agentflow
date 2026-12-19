@@ -9,6 +9,14 @@
  *
  * Every escrow transaction the API prepares is decoded and checked before the
  * agent signs it with its payout key (see assertEscrowTx).
+ *
+ * Concurrency
+ * -----------
+ * `cfg.concurrency` (default 1) controls how many tasks run at the same time.
+ * A lightweight Semaphore limits the number of concurrent slots. Each task is
+ * wrapped in `guard()` so one failure never prevents others from completing.
+ * On shutdown the agent stops accepting new work and waits for all in-flight
+ * tasks to settle, up to `cfg.shutdownTimeoutMs` (default 30 s).
  */
 import { mkdir, readFile, rename, writeFile } from "node:fs/promises";
 import { join } from "node:path";
@@ -38,6 +46,16 @@ export interface AgentConfig {
   /** Task executors by task type (default: csv-aggregate only). */
   executors?: Record<string, TaskExecutor>;
   log?: (entry: Record<string, unknown>) => void;
+  /**
+   * Maximum number of tasks that may run concurrently. Must be a positive
+   * integer. Defaults to 1 (sequential, the previous behaviour).
+   */
+  concurrency?: number;
+  /**
+   * How long (ms) runForever waits for in-flight tasks to settle after the
+   * AbortSignal fires before giving up. Defaults to 30 000 ms.
+   */
+  shutdownTimeoutMs?: number;
 }
 
 interface Task {
@@ -73,6 +91,66 @@ interface State {
 
 const TERMINAL = new Set(["paid", "resolved", "refunded", "cancelled"]);
 
+function positiveInteger(value: number, name: string): number {
+  if (!Number.isInteger(value) || value < 1) {
+    throw new RangeError(`${name} must be a positive integer, got ${value}`);
+  }
+  return value;
+}
+
+function delay(ms: number): Promise<void> {
+  return new Promise((resolve) => setTimeout(resolve, ms));
+}
+
+// ---------------------------------------------------------------------------
+// Semaphore
+// ---------------------------------------------------------------------------
+
+/**
+ * A simple counting semaphore. Callers `acquire()` a slot and must `release()`
+ * it in a `finally` block. When all slots are taken, `acquire()` waits until
+ * one is freed.
+ */
+export class Semaphore {
+  private slots: number;
+  private readonly queue: (() => void)[] = [];
+
+  constructor(concurrency: number) {
+    if (!Number.isInteger(concurrency) || concurrency < 1) {
+      throw new RangeError(`concurrency must be a positive integer, got ${concurrency}`);
+    }
+    this.slots = concurrency;
+  }
+
+  get available(): number {
+    return this.slots;
+  }
+
+  acquire(): Promise<void> {
+    if (this.slots > 0) {
+      this.slots--;
+      return Promise.resolve();
+    }
+    return new Promise<void>((resolve) => {
+      this.queue.push(resolve);
+    });
+  }
+
+  release(): void {
+    const next = this.queue.shift();
+    if (next) {
+      // Hand the slot directly to the next waiter — slots stays at 0.
+      next();
+    } else {
+      this.slots++;
+    }
+  }
+}
+
+// ---------------------------------------------------------------------------
+// ReferenceAgent
+// ---------------------------------------------------------------------------
+
 export class ReferenceAgent {
   private readonly api: ApiClient;
   private readonly cfg: AgentConfig;
@@ -83,6 +161,19 @@ export class ReferenceAgent {
   private readonly executors: Record<string, TaskExecutor>;
   readonly log: (entry: Record<string, unknown>) => void;
 
+  /** Semaphore that limits how many tasks run at once. */
+  private readonly semaphore: Semaphore;
+  /** Concurrency limit used by the semaphore (exposed for tests). */
+  readonly concurrency: number;
+
+  /**
+   * Promises for every task that has been dispatched but not yet settled.
+   * Used by shutdown to wait for in-flight work.
+   */
+  private readonly inFlight = new Set<Promise<void>>();
+  /** Set to false as soon as shutdown starts; queued work is not accepted. */
+  private acceptingWork = true;
+
   constructor(cfg: AgentConfig) {
     // Fail fast on a bad operator config, before any task is considered.
     this.cfg = cfg.taskRules ? { ...cfg, taskRules: parseTaskRules(cfg.taskRules) } : cfg;
@@ -91,6 +182,11 @@ export class ReferenceAgent {
     this.log =
       cfg.log ??
       ((e) => process.stdout.write(`${JSON.stringify({ ts: new Date().toISOString(), ...e })}\n`));
+    this.concurrency = positiveInteger(cfg.concurrency ?? 1, "concurrency");
+    this.semaphore = new Semaphore(this.concurrency);
+    if (cfg.shutdownTimeoutMs !== undefined) {
+      positiveInteger(cfg.shutdownTimeoutMs, "shutdownTimeoutMs");
+    }
   }
 
   /** Loads identity and network configuration; fails fast on mismatches. */
@@ -123,21 +219,51 @@ export class ReferenceAgent {
     });
   }
 
+  /**
+   * Dispatches a task thunk through the semaphore so at most `concurrency`
+   * tasks run at once. Returns the promise immediately (fire-and-forget for
+   * the caller); the promise is tracked in `inFlight` for shutdown.
+   */
+  private dispatch(taskId: string, fn: () => Promise<void>): void {
+    if (!this.acceptingWork) return;
+    const p: Promise<void> = this.semaphore.acquire().then(async () => {
+      try {
+        await this.guard(taskId, fn);
+      } finally {
+        this.semaphore.release();
+        this.inFlight.delete(p);
+      }
+    });
+    this.inFlight.add(p);
+  }
+
+  /**
+   * Runs one discovery and work pass. With concurrency > 1, tasks are started
+   * concurrently up to the limit; this method awaits all of them before
+   * returning so the caller gets a clean pass boundary.
+   *
+   * Each task keeps its own sandbox, time limit and idempotency key. One task
+   * failing never prevents others from completing.
+   */
   async runOnce() {
+    if (!this.acceptingWork) return;
     const mine = await this.api.get<Task[]>("/tasks?mine=agent&limit=100");
     for (const task of mine) {
+      if (!this.acceptingWork) break;
       if (TERMINAL.has(task.status)) continue;
-      await this.guard(task.id, () => this.continueTask(task));
+      this.dispatch(task.id, () => this.continueTask(task));
     }
-    // Look at every task type this agent could run or the operator accepts,
-    // so a task it does not take is logged with the reason (unsupported,
-    // not registered, or ruled out by the operator config) instead of
-    // being passed over silently.
+
     const taskTypes = new Set([
       ...Object.keys(this.executors),
       ...(this.cfg.taskRules?.acceptedTaskTypes ?? []),
     ]);
+    // Look at every task type this agent could run or the operator accepts,
+    // so a task it does not take is logged with the reason (unsupported,
+    // not registered, or ruled out by the operator config) instead of
+    // being passed over silently.
     for (const taskType of taskTypes) {
+      if (!this.acceptingWork) break;
       let open: Task[];
       try {
         open = await this.api.get<Task[]>(
@@ -155,20 +281,77 @@ export class ReferenceAgent {
         continue;
       }
       for (const task of open) {
+        if (!this.acceptingWork) break;
         if (this.state.applied[task.id] || this.state.declined[task.id]) continue;
-        await this.guard(task.id, () => this.consider(task));
+        this.dispatch(task.id, () => this.consider(task));
       }
+    }
+
+    // Wait for every task dispatched in this pass to settle before returning.
+    if (this.inFlight.size > 0) {
+      await Promise.allSettled(Array.from(this.inFlight));
     }
   }
 
+  /**
+   * Polls `runOnce()` every `pollSeconds`. On abort: stops polling, drains
+   * in-flight tasks up to `shutdownTimeoutMs`, then returns.
+   */
   async runForever(pollSeconds: number, signal?: AbortSignal) {
-    while (!signal?.aborted) {
-      try {
-        await this.runOnce();
-      } catch (e) {
-        this.log({ level: "error", event: "pass_failed", error: String(e) });
+    const stop = () => {
+      this.acceptingWork = false;
+    };
+    signal?.addEventListener("abort", stop, { once: true });
+    try {
+      const aborted = signal?.aborted
+        ? Promise.resolve()
+        : new Promise<void>((resolve) =>
+            signal?.addEventListener("abort", () => resolve(), { once: true }),
+          );
+
+      while (!signal?.aborted) {
+        const pass = this.runOnce().catch((e) => {
+          this.log({ level: "error", event: "pass_failed", error: String(e) });
+        });
+        if (signal) {
+          await Promise.race([pass, aborted]);
+          if (signal.aborted) break;
+        } else {
+          await pass;
+        }
+        if (signal?.aborted) break;
+        await Promise.race([delay(pollSeconds * 1000), aborted]);
       }
-      await new Promise((r) => setTimeout(r, pollSeconds * 1000));
+
+      // Graceful shutdown: wait for in-flight tasks, up to the timeout.
+      this.acceptingWork = false;
+      const timeoutMs = this.cfg.shutdownTimeoutMs ?? 30_000;
+      if (this.inFlight.size > 0) {
+        this.log({
+          level: "info",
+          event: "shutdown_draining",
+          inFlight: this.inFlight.size,
+          timeoutMs,
+        });
+        const drain = Promise.allSettled(Array.from(this.inFlight));
+        let timerId: ReturnType<typeof setTimeout> | undefined;
+        const timer = new Promise<"timeout">((resolve) => {
+          timerId = setTimeout(() => resolve("timeout"), timeoutMs);
+        });
+        const result = await Promise.race([drain, timer]);
+        if (timerId) clearTimeout(timerId);
+        if (result === "timeout") {
+          this.log({
+            level: "warn",
+            event: "shutdown_timeout",
+            remaining: this.inFlight.size,
+          });
+        } else {
+          this.log({ level: "info", event: "shutdown_complete" });
+        }
+      }
+    } finally {
+      signal?.removeEventListener("abort", stop);
     }
   }
 

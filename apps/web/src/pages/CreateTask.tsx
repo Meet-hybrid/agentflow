@@ -1,5 +1,5 @@
 import { CSV_AGGREGATE, MAX_CSV_BYTES, parseCsv, runCsvAggregate } from "@agentflow/shared";
-import { type FormEvent, useMemo, useState } from "react";
+import { type FormEvent, useId, useMemo, useState } from "react";
 import { useNavigate } from "react-router";
 import { ApiError, api, type Task } from "../api.ts";
 import { ErrorBox } from "../components/ui.tsx";
@@ -17,6 +17,9 @@ function defaultDeadline() {
 export function CreateTask() {
   const { config, me } = useSession();
   const navigate = useNavigate();
+  const uid = useId();
+  const errorId = `${uid}-error`;
+
   const [title, setTitle] = useState("Aggregate sales by region");
   const [description, setDescription] = useState(
     "Group the sales CSV by region and compute totals.",
@@ -103,10 +106,14 @@ export function CreateTask() {
           ...details.map((d: { path: string; message: string }) => `${d.path}: ${d.message}`),
         ].join(" · "),
       );
+      // Focus moves to error automatically via ErrorBox's useEffect.
     } finally {
       setBusy(false);
     }
   };
+
+  // Unique ids for file input label association.
+  const csvFileId = `${uid}-csv-file`;
 
   return (
     <section>
@@ -116,7 +123,12 @@ export function CreateTask() {
         only apply once the funding transaction is confirmed. Task data is public, so don't include
         secrets.
       </p>
-      <form onSubmit={submit} className="form">
+      <form
+        onSubmit={submit}
+        className="form"
+        aria-describedby={error ? errorId : undefined}
+        noValidate
+      >
         <label>
           Title
           <input
@@ -125,6 +137,7 @@ export function CreateTask() {
             required
             minLength={3}
             maxLength={120}
+            aria-required="true"
           />
         </label>
         <label>
@@ -135,6 +148,7 @@ export function CreateTask() {
             required
             maxLength={4000}
             rows={3}
+            aria-required="true"
           />
         </label>
         <label>
@@ -145,6 +159,7 @@ export function CreateTask() {
             required
             maxLength={4000}
             rows={2}
+            aria-required="true"
           />
         </label>
         <fieldset>
@@ -157,11 +172,17 @@ export function CreateTask() {
               onChange={(e) => setCsv(e.target.value)}
               rows={6}
               required
+              aria-required="true"
             />
           </label>
-          <label className="inline">
+          {/* File input needs an explicit id+htmlFor because it sits in an
+              inline label alongside text — the implicit association covers the
+              input but screen readers also need the label text anchored to the
+              input via htmlFor so the visible text is announced. */}
+          <label htmlFor={csvFileId} className="inline">
             or load a file{" "}
             <input
+              id={csvFileId}
               type="file"
               accept=".csv,text/csv"
               onChange={(e) => loadFile(e.target.files?.[0])}
@@ -190,7 +211,7 @@ export function CreateTask() {
           {metrics.map((m, i) => (
             <div className="row" key={m.id}>
               <label>
-                Metric
+                {`Metric ${i + 1} operation`}
                 <select
                   value={m.op}
                   onChange={(e) =>
@@ -207,7 +228,7 @@ export function CreateTask() {
                 </select>
               </label>
               <label>
-                of column
+                {`Metric ${i + 1} column`}
                 <select
                   value={m.column}
                   onChange={(e) =>
@@ -226,6 +247,7 @@ export function CreateTask() {
                 className="ghost"
                 onClick={() => setMetrics(metrics.filter((_, j) => j !== i))}
                 disabled={metrics.length === 1}
+                aria-label={`Remove metric ${i + 1}`}
               >
                 Remove
               </button>
@@ -244,24 +266,27 @@ export function CreateTask() {
           >
             Add metric
           </button>
-          <div className="preview">
-            <strong>Expected output preview</strong>
+          <section className="preview" aria-label="Expected output preview">
+            <strong aria-hidden="true">Expected output preview</strong>
             {preview.ok ? (
               <ResultTable columns={preview.out.columns} rows={preview.out.rows.slice(0, 8)} />
             ) : (
-              <p className="error-text">{preview.error}</p>
+              <p className="error-text" role="status" aria-live="polite">
+                {preview.error}
+              </p>
             )}
-          </div>
+          </section>
         </fieldset>
         <div className="row">
           <label>
-            Reward
+            Reward amount
             <input
               inputMode="decimal"
               value={amount}
               onChange={(e) => setAmount(e.target.value)}
               required
               pattern="\d+(\.\d{1,7})?"
+              aria-required="true"
             />
           </label>
           <label>
@@ -289,8 +314,9 @@ export function CreateTask() {
             and Stellar Asset Contract in the testnet deployment configuration before adding funds.
           </p>
         )}
-        {error && <ErrorBox message={error} />}
-        <button type="submit" disabled={busy || !preview.ok}>
+        {/* ErrorBox auto-focuses on mount/update; aria-live="assertive" in ErrorBox */}
+        {error && <ErrorBox message={error} id={errorId} />}
+        <button type="submit" disabled={busy || !preview.ok} aria-busy={busy}>
           {busy ? "Creating…" : "Create draft"}
         </button>
       </form>

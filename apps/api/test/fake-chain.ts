@@ -22,6 +22,16 @@ import {
 } from "@stellar/stellar-sdk";
 import type { ChainGateway } from "../src/services/chain.ts";
 
+/** Minimal event record emitted by the fake chain. */
+export interface FakeEvent {
+  id: string;
+  ledger: number;
+  txHash: string;
+  name: string;
+  taskId: string | null;
+  data: Record<string, unknown>;
+}
+
 type Mode = "include" | "fail" | "drop" | "send_error" | "try_later";
 
 export class FakeChain implements ChainGateway {
@@ -37,6 +47,11 @@ export class FakeChain implements ChainGateway {
   closeTime = this.now;
   sent: string[] = [];
 
+  /** Events emitted by the fake contract (populated via recordEvent). */
+  private eventLog: FakeEvent[] = [];
+  private eventSeq = 0;
+  currentLedger = 100;
+
   readonly contractId: string;
   readonly passphrase: string;
   readonly reviewWindow: number;
@@ -45,6 +60,57 @@ export class FakeChain implements ChainGateway {
     this.contractId = contractId;
     this.passphrase = passphrase;
     this.reviewWindow = reviewWindow;
+  }
+
+  /**
+   * Adds an event to the fake event log.  Call this in tests to seed the
+   * event stream that `reconcile` will scan.
+   */
+  recordEvent(name: string, taskId: string | null, data: Record<string, unknown> = {}): void {
+    this.eventSeq++;
+    this.eventLog.push({
+      id: `${this.currentLedger}-${this.eventSeq}`,
+      ledger: this.currentLedger,
+      txHash: `fake-tx-${this.eventSeq}`,
+      name,
+      taskId,
+      data,
+    });
+  }
+
+  /** Implements the same interface as EscrowClient.events(). */
+  async events(
+    from: { startLedger: number } | { cursor: string },
+    limit = 100,
+  ): Promise<{
+    cursor: string;
+    latestLedger: number;
+    oldestLedger: number;
+    events: FakeEvent[];
+  }> {
+    let filtered: FakeEvent[];
+    if ("startLedger" in from) {
+      filtered = this.eventLog.filter((e) => e.ledger >= from.startLedger);
+    } else {
+      // cursor is the id of the last event returned; return everything after it
+      const idx = this.eventLog.findIndex((e) => e.id === from.cursor);
+      filtered = idx === -1 ? [] : this.eventLog.slice(idx + 1);
+    }
+    const page = filtered.slice(0, limit);
+    const lastId =
+      page.length > 0
+        ? (page[page.length - 1]?.id ?? "")
+        : ((from as { cursor?: string }).cursor ?? "");
+    return {
+      cursor: lastId,
+      latestLedger: this.currentLedger,
+      oldestLedger: 1,
+      events: page,
+    };
+  }
+
+  async latestLedger(): Promise<number> {
+    return this.currentLedger;
   }
 
   async prepare(source: string, call: EscrowCall): Promise<PreparedTx> {
