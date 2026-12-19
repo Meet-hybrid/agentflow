@@ -307,7 +307,18 @@ export async function submitSigned(
   opId: string,
   signedXdr: string,
 ) {
-  const op = await withTx(db, async (tx) => {
+  // Look up task_id first so every transaction acquires locks in the same
+  // canonical order (tasks -> chain_ops) as prepareOp, preventing AB-BA
+  // deadlocks under competing prepare/submit requests.
+  const { rows: lookup } = await db.query<{ task_id: string }>(
+    "select task_id from chain_ops where id = $1",
+    [opId],
+  );
+  const opTaskId = lookup[0]?.task_id;
+  if (!opTaskId) throw notFound("chain operation");
+
+  const { op, transitioned } = await withTx(db, async (tx) => {
+    const task = await lockTask(tx, opTaskId);
     const { rows } = await tx.query<ChainOpRow>(
       "select * from chain_ops where id = $1 for update",
       [opId],
@@ -315,8 +326,9 @@ export async function submitSigned(
     const op = rows[0];
     if (!op || op.requested_by_id !== who.id) throw notFound("chain operation");
     if (op.status !== "prepared") {
-      // Re-sending the same signed tx is harmless; report current state.
-      if (op.signed_xdr === signedXdr) return op;
+      // Re-sending the same signed tx is harmless; report current state
+      // without re-broadcasting to the network.
+      if (op.signed_xdr === signedXdr) return { op, transitioned: false };
       throw conflict("INVALID_STATE", `operation is already ${op.status}`);
     }
     if (op.max_time.getTime() <= Date.now()) {
@@ -336,7 +348,6 @@ export async function submitSigned(
       throw badRequest((e as Error).message);
     }
 
-    const task = await lockTask(tx, op.task_id);
     if (task.status !== op.from_status) {
       throw conflict(
         "STALE_OPERATION",
@@ -363,7 +374,7 @@ export async function submitSigned(
         to: op.pending_status ?? task.status,
         detail: { opId: op.id, txHash: op.tx_hash },
       });
-      return updated[0] as ChainOpRow;
+      return { op: updated[0] as ChainOpRow, transitioned: true };
     } catch (e) {
       if (isUniqueViolation(e, "chain_ops_one_inflight")) {
         throw conflict("TX_IN_FLIGHT", "another transaction for this task is being confirmed");
@@ -372,7 +383,7 @@ export async function submitSigned(
     }
   });
 
-  if (op.status === "submitted") {
+  if (transitioned && op.status === "submitted") {
     const sent = await chain
       .send(signedXdr)
       .catch((e: unknown) => ({ status: "UNKNOWN", error: String(e) }));
@@ -454,7 +465,15 @@ async function finishOp(
   opId: string,
   result: { status: "confirmed" | "failed" | "expired"; ledger?: number; error?: string },
 ): Promise<boolean> {
+  const { rows: lookup } = await db.query<{ task_id: string }>(
+    "select task_id from chain_ops where id = $1",
+    [opId],
+  );
+  const opTaskId = lookup[0]?.task_id;
+  if (!opTaskId) return false;
+
   const taskId = await withTx(db, async (tx) => {
+    const task = await lockTask(tx, opTaskId);
     const { rows } = await tx.query<ChainOpRow>(
       "select * from chain_ops where id = $1 for update",
       [opId],
@@ -466,7 +485,6 @@ async function finishOp(
        where id = $1`,
       [op.id, result.status, result.ledger ?? null, result.error ?? null],
     );
-    const task = await lockTask(tx, op.task_id);
     if (result.status === "confirmed") {
       await applyEffects(tx, op, task);
     } else if (op.pending_status && task.status === op.pending_status) {

@@ -460,6 +460,19 @@ export async function createSubmission(
 
   return withTx(db, async (tx) => {
     const task = await lockTask(tx, taskId);
+    // Re-check idempotency under the task lock so concurrent retries with the
+    // same idempotencyKey return the first submission without superseding it
+    // or hitting a unique constraint violation.
+    const existingInTx = await tx.query(
+      "select * from submissions where agent_id = $1 and idempotency_key = $2",
+      [agent.id, req.idempotencyKey],
+    );
+    if (existingInTx.rows[0]) {
+      if (existingInTx.rows[0].task_id !== taskId) {
+        throw conflict("IDEMPOTENCY_KEY_REUSED", "key used for another task");
+      }
+      return existingInTx.rows[0];
+    }
     if (task.assigned_agent_id !== agent.id) throw forbidden("task is not assigned to this agent");
     const err = checkAction("submit", task.status, "agent");
     if (err) throw conflict("INVALID_STATE", err.message);
@@ -485,24 +498,32 @@ export async function createSubmission(
       "update submissions set status = 'superseded' where task_id = $1 and status = 'pending_chain'",
       [taskId],
     );
-    const { rows } = await tx.query(
-      `insert into submissions (task_id, agent_id, attempt, idempotency_key, output, evidence,
-         output_sha256, digest, verification)
-       values ($1,$2,$3,$4,$5,$6,$7,$8,$9) returning *`,
-      [
-        taskId,
-        agent.id,
-        attempt,
-        req.idempotencyKey,
-        output,
-        // The stored evidence always names the attached artifacts' hashes,
-        // computed from the artifact rows rather than trusted from the agent.
-        { ...req.evidence, artifactSha256: hashes },
-        outputSha256,
-        digest,
-        verification,
-      ],
-    );
+    let rows: Record<string, unknown>[];
+    try {
+      ({ rows } = await tx.query(
+        `insert into submissions (task_id, agent_id, attempt, idempotency_key, output, evidence,
+           output_sha256, digest, verification)
+         values ($1,$2,$3,$4,$5,$6,$7,$8,$9) returning *`,
+        [
+          taskId,
+          agent.id,
+          attempt,
+          req.idempotencyKey,
+          output,
+          // The stored evidence always names the attached artifacts' hashes,
+          // computed from the artifact rows rather than trusted from the agent.
+          { ...req.evidence, artifactSha256: hashes },
+          outputSha256,
+          digest,
+          verification,
+        ],
+      ));
+    } catch (e) {
+      if (isUniqueViolation(e, "submissions_agent_id_idempotency_key_key")) {
+        throw conflict("IDEMPOTENCY_KEY_REUSED", "key used for another task");
+      }
+      throw e;
+    }
     const submission = rows[0] as { id: string };
     if (req.artifactIds.length) {
       await tx.query("update artifacts set submission_id = $1 where id = any($2::uuid[])", [

@@ -165,6 +165,7 @@ export class FakeChain implements ChainGateway {
       this.dropped.add(hash);
       return { status: "PENDING" };
     }
+    if (this.results.has(hash)) return { status: "DUPLICATE" };
     if (mode === "fail" || !entry) {
       this.results.set(hash, { status: "failed", ledger: 1, detail: "txFailed" });
       return { status: "PENDING" };

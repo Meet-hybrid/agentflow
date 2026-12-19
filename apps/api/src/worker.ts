@@ -82,7 +82,10 @@ export async function indexEvents({ db, chain, events, log, arbiterAddress }: Wo
   const touched = new Set<string>();
   // The page and the cursor advance atomically: a crash mid-page rolls both
   // back, so the restart re-fetches the same page (inserts are idempotent).
+  // Serialize concurrent indexers with an advisory transaction lock so cursor
+  // updates never race or regress.
   await withTx(db, async (tx) => {
+    await tx.query("select pg_advisory_xact_lock(4712)");
     for (const e of page.events) {
       await tx.query(
         `insert into chain_events (id, ledger, tx_hash, name, onchain_task_id, data)
@@ -94,7 +97,9 @@ export async function indexEvents({ db, chain, events, log, arbiterAddress }: Wo
     }
     await tx.query(
       `insert into indexer_state (key, cursor, ledger, updated_at) values ('escrow', $1, $2, now())
-       on conflict (key) do update set cursor = excluded.cursor, ledger = excluded.ledger, updated_at = now()`,
+       on conflict (key) do update
+         set cursor = excluded.cursor, ledger = excluded.ledger, updated_at = now()
+         where indexer_state.ledger is null or excluded.ledger >= indexer_state.ledger`,
       [page.cursor, page.latestLedger],
     );
   });
