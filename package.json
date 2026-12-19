@@ -14,13 +14,15 @@
     "lint": "biome check .",
     "format": "biome format --write .",
     "test": "pnpm -r --workspace-concurrency=1 run test && vitest run scripts/new-task-type.test.ts",
+    "test:migrations": "vitest run --config apps/api/vitest.config.ts apps/api/test/migrations.test.ts",
     "new-task-type": "node scripts/new-task-type.ts",
     "hygiene": "bash scripts/check-repo-hygiene.sh",
     "contract:build": "cd contracts && stellar contract build",
     "contract:test": "cd contracts && cargo test --locked",
     "db:up": "bash scripts/db.sh up",
     "db:down": "bash scripts/db.sh down",
-    "db:migrate": "pnpm --filter @agentflow/api run migrate"
+    "db:migrate": "pnpm --filter @agentflow/api run migrate",
+    "db:rollback": "pnpm --filter @agentflow/api run migrate:rollback"
   },
   "pnpm": {
     "onlyBuiltDependencies": []

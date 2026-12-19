@@ -16,8 +16,9 @@ bash scripts/db.sh up        # Postgres 16 on 127.0.0.1:55432 (databases: agentf
 | `pnpm contract:test` | contract unit tests |
 | `pnpm contract:build` | WASM build |
 | `pnpm db:migrate` | apply SQL migrations (the API also migrates on start) |
+| `pnpm db:rollback` | revert the last migration (`-- --steps N` or `-- --all`) |
 
-Database migrations live in `apps/api/src/db/migrations/` and are applied in filename order inside an advisory lock. Add a new numbered file; never edit an applied one.
+Database migrations live in `apps/api/src/db/migrations/` and are applied in filename order inside an advisory lock. Each `<name>.sql` must have a paired `<name>.down.sql` that reverts it; rollback runs the down files in reverse order. Add a new numbered file; never edit an applied one. CI runs the up/down migration tests against Postgres.
 
 Adding a task type touches the shared package, the API and the reference agent: run `pnpm new-task-type <name>` for the scaffold, then follow [adding-a-task-type.md](adding-a-task-type.md).
 

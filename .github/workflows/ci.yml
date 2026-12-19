@@ -85,4 +85,6 @@ jobs:
       - run: pnpm lint
       - run: pnpm typecheck
       - run: pnpm test
+      - name: Migration up/down tests
+        run: pnpm test:migrations
       - run: pnpm --filter @agentflow/web build
