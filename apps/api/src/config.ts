@@ -18,6 +18,11 @@ const envSchema = z.object({
   STELLAR_NETWORK_PASSPHRASE: z.string().default("Test SDF Network ; September 2015"),
   ESCROW_CONTRACT_ID: z.string().regex(/^C[A-Z2-7]{55}$/),
   ARBITER_ADDRESS: z.string().regex(/^G[A-Z2-7]{55}$/),
+  /** Stellar account allowed to read platform metrics; defaults to the arbiter. */
+  ADMIN_ADDRESS: z
+    .string()
+    .regex(/^G[A-Z2-7]{55}$/)
+    .optional(),
   /** JSON array of {code, contractId, decimals}. */
   ASSETS: z.string().transform((s, ctx) => {
     try {

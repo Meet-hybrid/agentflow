@@ -278,6 +278,50 @@ export const CHAIN_OP_STATUSES = [
 ] as const;
 export type ChainOpStatus = (typeof CHAIN_OP_STATUSES)[number];
 
+// ----- Admin metrics ----------------------------------------------------------
+
+/** Platform health metrics returned by GET /admin/metrics (#169). */
+export const platformMetricsSchema = z.object({
+  generatedAt: z.iso.datetime(),
+  tasks: z.object({
+    total: z.number().int().nonnegative(),
+    byStatus: z.record(z.enum(TASK_STATUSES), z.number().int().nonnegative()),
+    byType: z.record(z.enum(TASK_TYPES), z.number().int().nonnegative()),
+    active: z.number().int().nonnegative(),
+    completionRate: z.number().min(0).max(1),
+    disputeRate: z.number().min(0).max(1),
+  }),
+  agents: z.object({
+    total: z.number().int().nonnegative(),
+    active: z.number().int().nonnegative(),
+    suspended: z.number().int().nonnegative(),
+    assignedTasks: z.number().int().nonnegative(),
+    completedTasks: z.number().int().nonnegative(),
+    completionRate: z.number().min(0).max(1),
+  }),
+  worker: z.object({
+    chainOps: z.object({
+      total: z.number().int().nonnegative(),
+      prepared: z.number().int().nonnegative(),
+      submitted: z.number().int().nonnegative(),
+      confirmed: z.number().int().nonnegative(),
+      failed: z.number().int().nonnegative(),
+      expired: z.number().int().nonnegative(),
+      superseded: z.number().int().nonnegative(),
+    }),
+    staleSubmittedOps: z.number().int().nonnegative(),
+    confirmationRate: z.number().min(0).max(1),
+    lastIterationAt: z.iso.datetime().nullable(),
+    indexer: z.object({
+      cursor: z.string().nullable(),
+      ledger: z.number().int().nullable(),
+      updatedAt: z.iso.datetime().nullable(),
+    }),
+    healthy: z.boolean(),
+  }),
+});
+export type PlatformMetrics = z.infer<typeof platformMetricsSchema>;
+
 // ----- Errors -----------------------------------------------------------------
 
 export interface ApiError {

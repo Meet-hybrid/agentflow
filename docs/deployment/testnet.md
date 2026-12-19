@@ -67,7 +67,7 @@ This creates two Stellar CLI identities **in the OS keyring** (`--secure-store`)
 cp .env.example .env
 ```
 
-Fill `ESCROW_CONTRACT_ID`, `ARBITER_ADDRESS`, `ASSETS` and `SEP10_SERVER_SECRET_FILE` from the script output.
+Fill `ESCROW_CONTRACT_ID`, `ARBITER_ADDRESS`, `ADMIN_ADDRESS` (optional; defaults to the arbiter), `ASSETS` and `SEP10_SERVER_SECRET_FILE` from the script output.
 
 ## 3. Run
 

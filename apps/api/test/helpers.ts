@@ -20,6 +20,7 @@ export interface Harness {
   db: Db;
   chain: FakeChain;
   arbiter: Keypair;
+  admin: Keypair;
   /** Temporary artifact store for this harness; removed by close(). */
   artifactDir: string;
   close(): Promise<void>;
@@ -37,11 +38,13 @@ export async function setup(options: SetupOptions = {}): Promise<Harness> {
   await migrate(db);
   const artifactDir = await mkdtemp(join(tmpdir(), "agentflow-artifacts-"));
   const arbiter = Keypair.random();
+  const admin = Keypair.random();
   const contractId = StrKey.encodeContract(Buffer.alloc(32, 9));
   const config = loadConfig({
     DATABASE_URL: DB_URL,
     ESCROW_CONTRACT_ID: contractId,
     ARBITER_ADDRESS: arbiter.publicKey(),
+    ADMIN_ADDRESS: admin.publicKey(),
     ASSETS: JSON.stringify([
       { code: "XLM", contractId: StrKey.encodeContract(Buffer.alloc(32, 1)), decimals: 7 },
     ]),
@@ -64,6 +67,7 @@ export async function setup(options: SetupOptions = {}): Promise<Harness> {
     db,
     chain,
     arbiter,
+    admin,
     artifactDir,
     async close() {
       await app.close();

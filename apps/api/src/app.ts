@@ -61,6 +61,7 @@ import {
   submitSigned,
   syncTask,
 } from "./services/chain.ts";
+import { platformMetrics } from "./services/metrics.ts";
 import {
   apply,
   cancelDraft,
@@ -202,6 +203,13 @@ export function buildApp({ config, db, chain }: AppDeps) {
     if (!req.principal) throw unauthorized();
     return req.principal;
   };
+  const admin = (req: FastifyRequest): UserPrincipal => {
+    const who = req.principal;
+    if (!who) throw unauthorized();
+    const adminAddress = config.ADMIN_ADDRESS ?? config.ARBITER_ADDRESS;
+    if (who.kind !== "user" || who.address !== adminAddress) throw forbidden("admin only");
+    return who;
+  };
 
   app.setErrorHandler(
     (err: Error & { statusCode?: number; code?: string }, req, reply: FastifyReply) => {
@@ -254,6 +262,13 @@ export function buildApp({ config, db, chain }: AppDeps) {
   }));
 
   app.get("/openapi.json", async () => openApiDocument(config));
+
+  // ----- Admin ----------------------------------------------------------------
+
+  app.get("/admin/metrics", async (req) => {
+    admin(req);
+    return platformMetrics(db);
+  });
 
   // ----- Auth -----------------------------------------------------------------
 
@@ -312,7 +327,12 @@ export function buildApp({ config, db, chain }: AppDeps) {
     );
     return {
       kind: "user",
-      user: { id: who.id, address: who.address, isArbiter: who.address === config.ARBITER_ADDRESS },
+      user: {
+        id: who.id,
+        address: who.address,
+        isArbiter: who.address === config.ARBITER_ADDRESS,
+        isAdmin: who.address === (config.ADMIN_ADDRESS ?? config.ARBITER_ADDRESS),
+      },
       agents: rows,
     };
   });

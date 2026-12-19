@@ -118,6 +118,10 @@ export function startWorker(deps: WorkerDeps, intervalMs = 4000) {
         await expirePreparedOps(deps);
         if (tick % 3 === 0) await indexEvents(deps);
         if (tick % 5 === 0) await reconcileTasks(deps);
+        await deps.db.query(
+          `insert into worker_state (id, last_iteration_at) values ('default', now())
+           on conflict (id) do update set last_iteration_at = excluded.last_iteration_at`,
+        );
       } catch (e) {
         deps.log.error({ err: String(e) }, "worker iteration failed");
       }
