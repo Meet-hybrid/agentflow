@@ -1,3 +1,4 @@
+import { DEFAULT_ARTIFACT_CONTENT_TYPES } from "@agentflow/shared";
 import { resolveSecret } from "@agentflow/stellar";
 import { z } from "zod";
 
@@ -30,6 +31,41 @@ const envSchema = z.object({
   SEP10_SERVER_SECRET: z.string().regex(/^S[A-Z2-7]{55}$/),
   SEP10_HOME_DOMAIN: z.string().default("localhost"),
   SESSION_TTL_HOURS: z.coerce.number().int().min(1).max(720).default(24),
+  /** Local directory holding content-addressed artifact files (named by SHA-256). */
+  ARTIFACT_DIR: z.string().min(1).default(".agentflow/artifacts"),
+  /** Largest single artifact upload, in bytes. */
+  ARTIFACT_MAX_BYTES: z.coerce
+    .number()
+    .int()
+    .min(1)
+    .max(100 * 1024 * 1024)
+    .default(10 * 1024 * 1024),
+  /** Most artifacts (client + agent) one task may carry. */
+  ARTIFACT_MAX_PER_TASK: z.coerce.number().int().min(1).max(1000).default(20),
+  /** Comma-separated allowlist of upload content types (no parameters). */
+  ARTIFACT_ALLOWED_CONTENT_TYPES: z
+    .string()
+    .default(DEFAULT_ARTIFACT_CONTENT_TYPES.join(","))
+    .transform((s, ctx) => {
+      const types = [
+        ...new Set(
+          s
+            .split(",")
+            .map((t) => t.trim().toLowerCase())
+            .filter(Boolean),
+        ),
+      ];
+      const mime = /^[a-z0-9][a-z0-9!#$&^_.+-]*\/[a-z0-9][a-z0-9!#$&^_.+-]*$/;
+      if (!types.length || types.some((t) => !mime.test(t))) {
+        ctx.addIssue({
+          code: "custom",
+          message:
+            "must be a comma-separated list of content types like text/plain,application/pdf",
+        });
+        return z.NEVER;
+      }
+      return types;
+    }),
   LOG_LEVEL: z.enum(["fatal", "error", "warn", "info", "debug", "trace", "silent"]).default("info"),
 });
 

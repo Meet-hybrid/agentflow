@@ -50,7 +50,8 @@ export const ESCROW_ERRORS: Record<number, string> = {
   12: "InvalidPayee",
   13: "InvalidConfig",
   14: "ReviewWindowClosed",
-  15: "BatchTooLarge",
+  15: "DisputeTimeoutNotPassed",
+  16: "BatchTooLarge",
 };
 
 /** Maximum number of IDs accepted by the contract's get_tasks view. */

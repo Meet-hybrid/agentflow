@@ -6,15 +6,17 @@
 //! Contract, so every balance is real token movement:
 //!
 //! **P1, conservation on every terminal path.** For random amounts, deadlines,
-//! review windows, rejection counts and arbiter splits, each way a task can
-//! end (approve, claim after timeout, refund before assignment, refund after
-//! the deadline, dispute and resolve) leaves the contract holding zero for
+//! review windows, rejection counts, arbiter splits and dispute timeouts,
+//! each way a task can end (approve, claim after timeout, refund before
+//! assignment, refund after the deadline, dispute and resolve, dispute and
+//! settle after the dispute timeout) leaves the contract holding zero for
 //! that task, and the client's and payee's gains add up to exactly the
 //! amount funded.
 //!
 //! **P2, exact model over arbitrary call sequences.** Random sequences of
 //! every lifecycle call (fund, assign, submit, reject, approve, claim, abandon,
-//! refund, dispute, resolve), across three task ids, three counterparties and
+//! refund, dispute, resolve, settle after the dispute timeout, and the admin
+//! setters), across three task ids, three counterparties and
 //! moving time, are run against a plain Rust model of the rules. After every
 //! call:
 //! - the call succeeds exactly when the model says it should, and fails with
@@ -25,14 +27,16 @@
 //!   not ended, so a task that has ended can never pay out again;
 //! - the stored task matches the model field by field.
 //!
-//! **P3, terms are fixed at funding.** Changing the arbiter or the review
-//! window after a task is funded changes neither who resolves its dispute nor
-//! the window its client and payee work to.
+//! **P3, terms are fixed at funding.** Changing the arbiter, the review
+//! window or the dispute timeout after a task is funded changes neither who
+//! resolves its dispute, nor the window its client and payee work to, nor
+//! when anyone may settle its dispute 50/50.
 //!
-//! **P4, time limits are exact.** For random deadlines, review windows and
-//! submission times, each time limit (assign, submit, reject, claim, refund
-//! after the deadline, refund after a rejection) refuses one second early and
-//! allows exactly on time.
+//! **P4, time limits are exact.** For random deadlines, review windows,
+//! dispute timeouts and submission times, each time limit (assign, submit,
+//! reject, claim, refund after the deadline, refund after a rejection,
+//! settle after the dispute timeout) refuses one second early and allows
+//! exactly on time.
 //!
 //! Authorization is mocked here (`mock_all_auths`); `test.rs` checks who must
 //! sign each call. Runs are deterministic: proptest uses a fixed seed unless
@@ -173,7 +177,14 @@ enum Ending {
     Claim,
     RefundUnassigned,
     RefundAfterDeadline,
-    Resolve { by_payee: bool, bps: u32 },
+    Resolve {
+        by_payee: bool,
+        bps: u32,
+    },
+    /// Dispute, let the dispute timeout pass, then anyone settles 50/50.
+    TimeoutSettle {
+        by_payee: bool,
+    },
 }
 
 fn ending() -> impl Strategy<Value = Ending> {
@@ -184,6 +195,7 @@ fn ending() -> impl Strategy<Value = Ending> {
         Just(Ending::RefundAfterDeadline),
         (any::<bool>(), 0u32..=BPS_DENOMINATOR)
             .prop_map(|(by_payee, bps)| Ending::Resolve { by_payee, bps }),
+        any::<bool>().prop_map(|by_payee| Ending::TimeoutSettle { by_payee }),
         // The split boundaries, so they are hit on every run.
         Just(Ending::Resolve {
             by_payee: true,
@@ -206,9 +218,11 @@ proptest! {
         window in MIN_REVIEW_WINDOW_SECS..=7 * 24 * 3600,
         deadline_in in 1u64..=MAX_DEADLINE_SECS,
         rejections in 0u32..=3,
+        dispute_timeout in MIN_DISPUTE_TIMEOUT_SECS..=MAX_DISPUTE_TIMEOUT_SECS,
         end in ending(),
     ) {
         let w = World::new(window, amount + extra);
+        w.escrow.set_dispute_timeout(&dispute_timeout);
         let id = w.tid(0);
         let client = w.addr(Who::Client).clone();
         let payee = w.addr(Who::PayeeA).clone();
@@ -251,6 +265,21 @@ proptest! {
                         w.escrow.dispute(&id, if by_payee { &payee } else { &client });
                         w.escrow.resolve(&id, &bps);
                     }
+                    Ending::TimeoutSettle { by_payee } => {
+                        if by_payee {
+                            w.escrow.submit(&id, &w.evidence(0xaa));
+                        }
+                        w.escrow.dispute(&id, if by_payee { &payee } else { &client });
+                        // One second early is too early; exactly on time,
+                        // anyone may settle.
+                        w.advance(dispute_timeout - 1);
+                        prop_assert_eq!(
+                            outcome(w.escrow.try_settle_dispute_after_timeout(&id)),
+                            Err(Error::DisputeTimeoutNotPassed)
+                        );
+                        w.advance(1);
+                        w.escrow.settle_dispute_after_timeout(&id);
+                    }
                     Ending::RefundUnassigned => unreachable!(),
                 }
             }
@@ -265,6 +294,9 @@ proptest! {
             Ending::Approve | Ending::Claim => amount,
             Ending::RefundUnassigned | Ending::RefundAfterDeadline => 0,
             Ending::Resolve { bps, .. } => amount * bps as i128 / BPS_DENOMINATOR as i128,
+            Ending::TimeoutSettle { .. } => {
+                amount * TIMEOUT_PAYEE_BPS as i128 / BPS_DENOMINATOR as i128
+            }
         };
         prop_assert_eq!(payee_gain, expected_payee);
 
@@ -274,6 +306,7 @@ proptest! {
         prop_assert!(w.escrow.try_claim(&id).is_err());
         prop_assert!(w.escrow.try_refund(&id).is_err());
         prop_assert!(w.escrow.try_resolve(&id, &0).is_err());
+        prop_assert!(w.escrow.try_settle_dispute_after_timeout(&id).is_err());
         prop_assert_eq!(w.held(), 0);
     }
 }
@@ -319,7 +352,13 @@ enum Op {
         task: usize,
         bps: u32,
     },
+    SettleAfterTimeout {
+        task: usize,
+    },
     SetReviewWindow {
+        secs: u64,
+    },
+    SetDisputeTimeout {
         secs: u64,
     },
     Advance {
@@ -339,6 +378,7 @@ enum Edge {
     Deadline,
     ReviewEnds,
     DisputeWindowEnds,
+    DisputeTimeoutEnds,
 }
 
 fn who() -> impl Strategy<Value = Who> {
@@ -385,12 +425,19 @@ fn op() -> impl Strategy<Value = Op> {
             prop_oneof![9 => 0u32..=BPS_DENOMINATOR, 1 => BPS_DENOMINATOR + 1..=u32::MAX],
         )
             .prop_map(|(task, bps)| Op::Resolve { task, bps }),
+        2 => task.clone().prop_map(|task| Op::SettleAfterTimeout { task }),
         1 => prop_oneof![
             1 => MIN_REVIEW_WINDOW_SECS - 1..=MIN_REVIEW_WINDOW_SECS,
             8 => MIN_REVIEW_WINDOW_SECS..=7200,
             1 => MAX_REVIEW_WINDOW_SECS..=MAX_REVIEW_WINDOW_SECS + 1,
         ]
         .prop_map(|secs| Op::SetReviewWindow { secs }),
+        1 => prop_oneof![
+            1 => MIN_DISPUTE_TIMEOUT_SECS - 1..=MIN_DISPUTE_TIMEOUT_SECS,
+            8 => MIN_DISPUTE_TIMEOUT_SECS..=MAX_DISPUTE_TIMEOUT_SECS,
+            1 => MAX_DISPUTE_TIMEOUT_SECS..=MAX_DISPUTE_TIMEOUT_SECS + 1,
+        ]
+        .prop_map(|secs| Op::SetDisputeTimeout { secs }),
         3 => prop_oneof![
             1u64..=30,
             30u64..=4_000,
@@ -399,7 +446,12 @@ fn op() -> impl Strategy<Value = Op> {
         .prop_map(|secs| Op::Advance { secs }),
         4 => (
             task,
-            prop_oneof![Just(Edge::Deadline), Just(Edge::ReviewEnds), Just(Edge::DisputeWindowEnds)],
+            prop_oneof![
+                Just(Edge::Deadline),
+                Just(Edge::ReviewEnds),
+                Just(Edge::DisputeWindowEnds),
+                Just(Edge::DisputeTimeoutEnds),
+            ],
             any::<bool>(),
         )
             .prop_map(|(task, edge, early)| Op::AdvanceToEdge { task, edge, early }),
@@ -412,6 +464,8 @@ struct MTask {
     amount: i128,
     deadline: u64,
     window: u64,
+    dispute_timeout: u64,
+    disputed_at: Option<u64>,
     payee: Option<Who>,
     evidence: Option<u8>,
     submitted_at: u64,
@@ -429,6 +483,7 @@ fn ended(state: TaskState) -> bool {
 
 struct Model {
     window: u64,
+    dispute_timeout: u64,
     tasks: [Option<MTask>; TASKS],
     balances: [i128; 4],
     held: i128,
@@ -447,6 +502,9 @@ impl Model {
             Edge::Deadline => t.deadline,
             Edge::ReviewEnds if t.state == TaskState::Submitted => t.submitted_at + t.window,
             Edge::DisputeWindowEnds if t.rejections > 0 => t.rejected_at + t.window,
+            Edge::DisputeTimeoutEnds if t.state == TaskState::Disputed => {
+                t.disputed_at.unwrap() + t.dispute_timeout
+            }
             _ => return 0,
         };
         let at = if early { at - 1 } else { at };
@@ -481,6 +539,8 @@ impl Model {
                     amount,
                     deadline: now + deadline_in,
                     window: self.window,
+                    dispute_timeout: self.dispute_timeout,
+                    disputed_at: None,
                     payee: None,
                     evidence: None,
                     submitted_at: 0,
@@ -602,7 +662,9 @@ impl Model {
                 if !matches!(t.state, TaskState::Assigned | TaskState::Submitted) {
                     return Err(Error::InvalidState);
                 }
-                self.tasks[task].as_mut().unwrap().state = TaskState::Disputed;
+                let t = self.tasks[task].as_mut().unwrap();
+                t.state = TaskState::Disputed;
+                t.disputed_at = Some(now);
                 Ok(())
             }
             Op::Resolve { task, bps } => {
@@ -621,11 +683,34 @@ impl Model {
                 self.pay(Who::Client, to_client);
                 Ok(())
             }
+            Op::SettleAfterTimeout { task } => {
+                let t = self.task(task)?;
+                if t.state != TaskState::Disputed {
+                    return Err(Error::InvalidState);
+                }
+                if now < t.disputed_at.unwrap() + t.dispute_timeout {
+                    return Err(Error::DisputeTimeoutNotPassed);
+                }
+                let payee = t.payee.unwrap();
+                let to_payee = t.amount * TIMEOUT_PAYEE_BPS as i128 / BPS_DENOMINATOR as i128;
+                let to_client = t.amount - to_payee;
+                self.tasks[task].as_mut().unwrap().state = TaskState::Resolved;
+                self.pay(payee, to_payee);
+                self.pay(Who::Client, to_client);
+                Ok(())
+            }
             Op::SetReviewWindow { secs } => {
                 if !(MIN_REVIEW_WINDOW_SECS..=MAX_REVIEW_WINDOW_SECS).contains(&secs) {
                     return Err(Error::InvalidConfig);
                 }
                 self.window = secs;
+                Ok(())
+            }
+            Op::SetDisputeTimeout { secs } => {
+                if !(MIN_DISPUTE_TIMEOUT_SECS..=MAX_DISPUTE_TIMEOUT_SECS).contains(&secs) {
+                    return Err(Error::InvalidConfig);
+                }
+                self.dispute_timeout = secs;
                 Ok(())
             }
             Op::Advance { .. } | Op::AdvanceToEdge { .. } => Ok(()),
@@ -656,7 +741,11 @@ fn run(w: &World, op: &Op, step: u8) -> Result<(), Error> {
         Op::Refund { task } => outcome(e.try_refund(&w.tid(task))),
         Op::Dispute { task, by } => outcome(e.try_dispute(&w.tid(task), w.addr(by))),
         Op::Resolve { task, bps } => outcome(e.try_resolve(&w.tid(task), &bps)),
+        Op::SettleAfterTimeout { task } => {
+            outcome(e.try_settle_dispute_after_timeout(&w.tid(task)))
+        }
         Op::SetReviewWindow { secs } => outcome(e.try_set_review_window(&secs)),
+        Op::SetDisputeTimeout { secs } => outcome(e.try_set_dispute_timeout(&secs)),
         Op::Advance { secs } => {
             w.advance(secs);
             Ok(())
@@ -679,6 +768,7 @@ proptest! {
         let w = World::new(window, start_balance);
         let mut m = Model {
             window,
+            dispute_timeout: DEFAULT_DISPUTE_TIMEOUT_SECS,
             tasks: [None, None, None],
             balances: [start_balance, 0, 0, 0],
             held: 0,
@@ -696,6 +786,12 @@ proptest! {
             let expected = m.apply(op, w.now(), step);
             let actual = run(&w, op, step);
             prop_assert_eq!(actual, expected, "step {}: {:?}", i, op);
+            prop_assert_eq!(
+                w.escrow.get_dispute_timeout(),
+                m.dispute_timeout,
+                "step {}: dispute timeout setting",
+                i
+            );
 
             // Every balance is exactly what the model says.
             for who in [Who::Client, Who::PayeeA, Who::PayeeB, Who::Outsider] {
@@ -727,6 +823,11 @@ proptest! {
                         prop_assert_eq!(t.amount, mt.amount);
                         prop_assert_eq!(t.deadline, mt.deadline);
                         prop_assert_eq!(t.review_window, mt.window);
+                        prop_assert_eq!(
+                            w.escrow.get_task_dispute_timeout(&w.tid(n)),
+                            mt.dispute_timeout
+                        );
+                        prop_assert_eq!(w.escrow.get_disputed_at(&w.tid(n)), mt.disputed_at);
                         prop_assert_eq!(t.payee, mt.payee.map(|p| w.addr(p).clone()));
                         prop_assert_eq!(t.evidence, mt.evidence.map(|e| w.evidence(e)));
                         prop_assert_eq!(t.submitted_at, mt.submitted_at);
@@ -752,9 +853,12 @@ proptest! {
         amount in 1i128..=MAX_AMOUNT,
         window in MIN_REVIEW_WINDOW_SECS..=7200,
         new_window in MIN_REVIEW_WINDOW_SECS..=MAX_REVIEW_WINDOW_SECS,
+        dispute_timeout in MIN_DISPUTE_TIMEOUT_SECS..=MAX_DISPUTE_TIMEOUT_SECS,
+        new_dispute_timeout in MIN_DISPUTE_TIMEOUT_SECS..=MAX_DISPUTE_TIMEOUT_SECS,
         bps in 0u32..=BPS_DENOMINATOR,
     ) {
         let w = World::new(window, amount);
+        w.escrow.set_dispute_timeout(&dispute_timeout);
         let id = w.tid(0);
         let payee = w.addr(Who::PayeeA).clone();
         w.escrow.fund(&id, w.addr(Who::Client), &w.token.address, &amount, &(START + 86_400));
@@ -764,16 +868,26 @@ proptest! {
         let new_arbiter = Address::generate(&w.env);
         w.escrow.set_arbiter(&new_arbiter);
         w.escrow.set_review_window(&new_window);
+        w.escrow.set_dispute_timeout(&new_dispute_timeout);
 
         let t = w.escrow.get_task(&id);
         prop_assert_eq!(&t.arbiter, &w.arbiter);
         prop_assert_eq!(t.review_window, window);
+        prop_assert_eq!(w.escrow.get_task_dispute_timeout(&id), dispute_timeout);
 
         // The claim opens on the funded window, not the new one.
         w.advance(window - 1);
         prop_assert_eq!(outcome(w.escrow.try_claim(&id)), Err(Error::ReviewWindowOpen));
         w.advance(1);
         w.escrow.dispute(&id, w.addr(Who::Client));
+
+        // The timeout fixed at funding governs, not the new setting: one
+        // second before it, nobody may settle yet.
+        w.advance(dispute_timeout - 1);
+        prop_assert_eq!(
+            outcome(w.escrow.try_settle_dispute_after_timeout(&id)),
+            Err(Error::DisputeTimeoutNotPassed)
+        );
 
         // Only the arbiter fixed at funding may resolve: its address is the one
         // `resolve` requires.
@@ -819,6 +933,7 @@ proptest! {
         window in MIN_REVIEW_WINDOW_SECS..=7 * 24 * 3600,
         deadline_in in 2u64..=MAX_DEADLINE_SECS,
         submit_frac in 0u64..=1_000,
+        dispute_timeout in MIN_DISPUTE_TIMEOUT_SECS..=MAX_DISPUTE_TIMEOUT_SECS,
     ) {
         let at = |w: &World, t: u64| w.env.ledger().set_timestamp(t);
 
@@ -875,5 +990,30 @@ proptest! {
         at(&w, opens);
         prop_assert_eq!(outcome(w.escrow.try_refund(&id)), Ok(()));
         prop_assert_eq!(w.balance(Who::Client), 1_000);
+
+        // The dispute timeout opens exactly `dispute_timeout` after the
+        // dispute: one second early fails, on time settles 50/50.
+        let w = World::new(window, 1_000);
+        w.escrow.set_dispute_timeout(&dispute_timeout);
+        let id = w.tid(0);
+        w.escrow.fund(
+            &id,
+            w.addr(Who::Client),
+            &w.token.address,
+            &1_000,
+            &(START + deadline_in),
+        );
+        w.escrow.assign(&id, w.addr(Who::PayeeA));
+        w.escrow.dispute(&id, w.addr(Who::Client));
+        at(&w, START + dispute_timeout - 1);
+        prop_assert_eq!(
+            outcome(w.escrow.try_settle_dispute_after_timeout(&id)),
+            Err(Error::DisputeTimeoutNotPassed)
+        );
+        at(&w, START + dispute_timeout);
+        prop_assert_eq!(outcome(w.escrow.try_settle_dispute_after_timeout(&id)), Ok(()));
+        prop_assert_eq!(w.balance(Who::PayeeA), 500);
+        prop_assert_eq!(w.balance(Who::Client), 500);
+        prop_assert_eq!(w.held(), 0);
     }
 }

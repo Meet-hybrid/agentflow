@@ -397,48 +397,65 @@ export async function submitSigned(
   return opView(rows[0] as ChainOpRow);
 }
 
+/** Minimal logger shape for poll diagnostics. */
+export interface PollLog {
+  warn(obj: Record<string, unknown>, msg: string): void;
+}
+
 /**
- * Checks a submitted op against the network. Returns true when the op reached
- * a final state.
+ * Checks a submitted op against the network. Returns true when this call
+ * moved the op to a final state (false if another worker already had, or
+ * the network has not answered yet).
  */
-export async function pollOp(db: Db, chain: ChainGateway, op: ChainOpRow): Promise<boolean> {
+export async function pollOp(
+  db: Db,
+  chain: ChainGateway,
+  op: ChainOpRow,
+  log?: PollLog,
+): Promise<boolean> {
   let outcome: TxOutcome;
   try {
     outcome = await chain.outcome(op.tx_hash);
-  } catch {
-    return false; // Network trouble: try again later; never guess.
+  } catch (e) {
+    // Network trouble: try again later; never guess a final state.
+    log?.warn({ opId: op.id, txHash: op.tx_hash, err: String(e) }, "outcome check failed");
+    return false;
   }
   if (outcome.status === "success") {
-    await finishOp(db, chain, op.id, { status: "confirmed", ledger: outcome.ledger });
-    return true;
+    return finishOp(db, chain, op.id, { status: "confirmed", ledger: outcome.ledger });
   }
   if (outcome.status === "failed") {
-    await finishOp(db, chain, op.id, {
+    return finishOp(db, chain, op.id, {
       status: "failed",
       ledger: outcome.ledger,
       error: outcome.detail,
     });
-    return true;
   }
   // NOT_FOUND: once the network has closed a ledger past the tx's max time,
   // the tx can never be included.
   if (outcome.latestLedgerCloseTime > Math.floor(op.max_time.getTime() / 1000)) {
-    await finishOp(db, chain, op.id, {
+    return finishOp(db, chain, op.id, {
       status: "expired",
       error: "not included before its time bounds",
     });
-    return true;
   }
-  if (op.signed_xdr) await chain.send(op.signed_xdr).catch(() => {});
+  if (op.signed_xdr) {
+    await chain
+      .send(op.signed_xdr)
+      .catch((e: unknown) =>
+        log?.warn({ opId: op.id, txHash: op.tx_hash, err: String(e) }, "resend failed"),
+      );
+  }
   return false;
 }
 
+/** Finalises a submitted op; returns false if another worker already had. */
 async function finishOp(
   db: Db,
   chain: ChainGateway,
   opId: string,
   result: { status: "confirmed" | "failed" | "expired"; ledger?: number; error?: string },
-) {
+): Promise<boolean> {
   const taskId = await withTx(db, async (tx) => {
     const { rows } = await tx.query<ChainOpRow>(
       "select * from chain_ops where id = $1 for update",
@@ -470,6 +487,7 @@ async function finishOp(
     return task.id;
   });
   if (taskId) await syncTask(db, chain, taskId);
+  return taskId !== null;
 }
 
 /** Off-chain records that accompany a confirmed contract call. */
@@ -567,12 +585,17 @@ export async function syncTasks(db: Db, chain: ChainGateway, taskIds: readonly s
     try {
       states = found.length ? await chain.readTasks(found.map((task) => task.onchain_id)) : [];
       if (states.length !== found.length) throw new Error("unexpected task count");
-    } catch (e) {
-      const reason = unavailable(`could not read escrow states: ${(e as Error).message}`);
+    } catch {
+      // The batch read failed as a whole. Fall back to one read per task so
+      // a single bad task cannot stop the rest of the batch from syncing.
       results.push(
-        ...tasks.map((task) =>
-          task.status === "rejected" ? task : { status: "rejected" as const, reason },
-        ),
+        ...(await Promise.allSettled(
+          tasks.map((task) =>
+            task.status === "rejected"
+              ? Promise.reject(task.reason)
+              : syncTask(db, chain, task.value.id),
+          ),
+        )),
       );
       continue;
     }

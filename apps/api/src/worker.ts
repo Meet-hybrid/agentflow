@@ -7,22 +7,33 @@
  */
 import type { EscrowClient } from "@agentflow/stellar";
 import type { FastifyBaseLogger } from "fastify";
-import type { Db } from "./db/pool.ts";
+import { type Db, withTx } from "./db/pool.ts";
+import { recordArbiterDecision } from "./services/arbiter.ts";
 import { type ChainGateway, type ChainOpRow, pollOp, syncTasks } from "./services/chain.ts";
 
 export interface WorkerDeps {
   db: Db;
   chain: ChainGateway;
   events?: Pick<EscrowClient, "events" | "latestLedger">;
+  /** Configured arbiter; Resolved events are recorded against this address. */
+  arbiterAddress?: string;
   log: Pick<FastifyBaseLogger, "info" | "warn" | "error">;
 }
 
-export async function pollSubmittedOps({ db, chain }: WorkerDeps) {
+export async function pollSubmittedOps({ db, chain, log }: WorkerDeps) {
   const { rows } = await db.query<ChainOpRow>(
     "select * from chain_ops where status = 'submitted' order by submitted_at limit 50",
   );
   let finished = 0;
-  for (const op of rows) if (await pollOp(db, chain, op)) finished++;
+  for (const op of rows) {
+    // One op's failure (e.g. a DB error finalising it) must not starve the
+    // rest of the batch; it stays submitted and is retried next pass.
+    try {
+      if (await pollOp(db, chain, op, log)) finished++;
+    } catch (e) {
+      log.warn({ opId: op.id, err: String(e) }, "poll failed");
+    }
+  }
   return { checked: rows.length, finished };
 }
 
@@ -53,7 +64,7 @@ export async function reconcileTasks({ db, chain, log }: WorkerDeps, staleSecond
   return rows.length;
 }
 
-export async function indexEvents({ db, chain, events, log }: WorkerDeps) {
+export async function indexEvents({ db, chain, events, log, arbiterAddress }: WorkerDeps) {
   if (!events) return 0;
   const { rows } = await db.query<{ cursor: string | null; ledger: number | null }>(
     "select cursor, ledger from indexer_state where key = 'escrow'",
@@ -73,19 +84,24 @@ export async function indexEvents({ db, chain, events, log }: WorkerDeps) {
     return 0;
   }
   const touched = new Set<string>();
-  for (const e of page.events) {
-    await db.query(
-      `insert into chain_events (id, ledger, tx_hash, name, onchain_task_id, data)
-       values ($1, $2, $3, $4, $5, $6) on conflict (id) do nothing`,
-      [e.id, e.ledger, e.txHash, e.name, e.taskId, JSON.stringify(e.data)],
+  // The page and the cursor advance atomically: a crash mid-page rolls both
+  // back, so the restart re-fetches the same page (inserts are idempotent).
+  await withTx(db, async (tx) => {
+    for (const e of page.events) {
+      await tx.query(
+        `insert into chain_events (id, ledger, tx_hash, name, onchain_task_id, data)
+         values ($1, $2, $3, $4, $5, $6) on conflict (id) do nothing`,
+        [e.id, e.ledger, e.txHash, e.name, e.taskId, JSON.stringify(e.data)],
+      );
+      if (arbiterAddress) await recordArbiterDecision(tx, e, arbiterAddress);
+      if (e.taskId) touched.add(e.taskId);
+    }
+    await tx.query(
+      `insert into indexer_state (key, cursor, ledger, updated_at) values ('escrow', $1, $2, now())
+       on conflict (key) do update set cursor = excluded.cursor, ledger = excluded.ledger, updated_at = now()`,
+      [page.cursor, page.latestLedger],
     );
-    if (e.taskId) touched.add(e.taskId);
-  }
-  await db.query(
-    `insert into indexer_state (key, cursor, ledger, updated_at) values ('escrow', $1, $2, now())
-     on conflict (key) do update set cursor = excluded.cursor, ledger = excluded.ledger, updated_at = now()`,
-    [page.cursor, page.latestLedger],
-  );
+  });
   if (touched.size) {
     const { rows: tasks } = await db.query<{ id: string }>(
       "select id from tasks where onchain_id = any($1)",

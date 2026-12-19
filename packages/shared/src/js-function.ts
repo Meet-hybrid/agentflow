@@ -10,8 +10,13 @@
  * This is the first task type meant for AI agents: writing the function takes
  * judgement, but checking it doesn't.
  *
- * Limitations: the tests are public, so code that special-cases the test
- * inputs also passes; the client's review is the check against that. Plain
+ * The public `tests` in the spec are visible to everyone. A client may also
+ * supply `hiddenTests` when creating the task (see `createTaskRequest`):
+ * those are stored separately from the spec, are never returned to agents,
+ * other users or unauthenticated callers, and are run by the platform at
+ * verification time. The report an agent receives only says whether the
+ * hidden set passed as a whole, so code that special-cases the public
+ * inputs still has to generalise to pass. Plain
  * synchronous JavaScript only (no imports, no I/O, no Promises). Values are
  * compared as JSON, so `undefined`, functions, `NaN` and `-0` can't be
  * expected results.
@@ -26,6 +31,9 @@ export const MAX_JS_SPEC_BYTES = 64 * 1024;
 export const MAX_JS_CODE_BYTES = 64 * 1024;
 export const MAX_JS_TESTS = 50;
 export const MAX_JS_ARGS = 10;
+/** Hidden tests have their own caps, separate from the public spec's. */
+export const MAX_JS_HIDDEN_TESTS = 50;
+export const MAX_JS_HIDDEN_TESTS_BYTES = 64 * 1024;
 
 const byteLength = (s: string) => new TextEncoder().encode(s).length;
 
@@ -51,6 +59,21 @@ export const jsFunctionSpecSchema = z
   });
 export type JsFunctionSpec = z.infer<typeof jsFunctionSpecSchema>;
 
+/**
+ * Tests only the client and the platform may see. Same shape and per-test
+ * limits as the public tests, with a separate cap on the count and on the
+ * total size, so they neither eat into nor extend the public spec's budget.
+ * They are deliberately not part of `jsFunctionSpecSchema`: the spec (and
+ * its sha256, which agents check their evidence against) stays public.
+ */
+export const jsHiddenTestsSchema = z
+  .array(jsTestCaseSchema)
+  .max(MAX_JS_HIDDEN_TESTS)
+  .refine((tests) => byteLength(canonicalJson(tests)) <= MAX_JS_HIDDEN_TESTS_BYTES, {
+    message: `hidden tests must be at most ${MAX_JS_HIDDEN_TESTS_BYTES / 1024} KiB in total`,
+  });
+export type JsHiddenTests = z.infer<typeof jsHiddenTestsSchema>;
+
 export const jsFunctionOutputSchema = z.object({
   language: z.literal("javascript"),
   code: z
@@ -62,14 +85,27 @@ export const jsFunctionOutputSchema = z.object({
 });
 export type JsFunctionOutput = z.infer<typeof jsFunctionOutputSchema>;
 
-/** Result of running a submission against a task's tests. */
+/**
+ * Result of running a submission against a task's tests.
+ *
+ * `passed`, `total` and `failures` describe the public tests only, so the
+ * report can be shown to the agent. When the task has hidden tests,
+ * `hiddenTestsPassed` says whether that whole set passed — never how many
+ * there are, their inputs or expected values, or which of them failed.
+ * `matches` is true only when the public tests and (if present) the hidden
+ * set all pass.
+ */
 export interface JsTestReport {
   method: "test-suite";
-  /** True only if every test passed. */
+  /** True only if every public test and the hidden set (if any) passed. */
   matches: boolean;
+  /** Public tests passed. */
   passed: number;
+  /** Public tests in total. */
   total: number;
-  /** The first few failures, for the agent and the client's review. */
+  /** The first few public failures, for the agent and the client's review. */
   failures: { test: number; error?: string; actual?: unknown; expected?: unknown }[];
+  /** Present only when the task has hidden tests: did the whole set pass? */
+  hiddenTestsPassed?: boolean;
   durationMs: number;
 }

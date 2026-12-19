@@ -22,6 +22,16 @@ import {
 } from "@stellar/stellar-sdk";
 import type { ChainGateway } from "../src/services/chain.ts";
 
+/** Minimal event record emitted by the fake chain. */
+export interface FakeEvent {
+  id: string;
+  ledger: number;
+  txHash: string;
+  name: string;
+  taskId: string | null;
+  data: Record<string, unknown>;
+}
+
 type Mode = "include" | "fail" | "drop" | "send_error" | "try_later";
 
 export class FakeChain implements ChainGateway {
@@ -36,6 +46,26 @@ export class FakeChain implements ChainGateway {
   now = Math.floor(Date.now() / 1000);
   closeTime = this.now;
   sent: string[] = [];
+  /**
+   * Escrow events emitted by the fake contract, for indexer/reconcile tests.
+   * Populated by applied calls (see `emit`) and by `recordEvent`; tests may
+   * also push events directly.
+   */
+  emitted: FakeEvent[] = [];
+  private eventSeq = 0;
+  currentLedger = 100;
+
+  private emit(txHash: string, call: EscrowCall) {
+    if (call.fn !== "resolve") return;
+    this.emitted.push({
+      id: `fake-event-${++this.eventSeq}`,
+      ledger: this.currentLedger,
+      txHash,
+      name: "Resolved",
+      taskId: call.taskId,
+      data: { payee_bps: call.payeeBps },
+    });
+  }
 
   readonly contractId: string;
   readonly passphrase: string;
@@ -45,6 +75,57 @@ export class FakeChain implements ChainGateway {
     this.contractId = contractId;
     this.passphrase = passphrase;
     this.reviewWindow = reviewWindow;
+  }
+
+  /**
+   * Adds an event to the fake event log.  Call this in tests to seed the
+   * event stream that `reconcile` will scan.
+   */
+  recordEvent(name: string, taskId: string | null, data: Record<string, unknown> = {}): void {
+    this.eventSeq++;
+    this.emitted.push({
+      id: `${this.currentLedger}-${this.eventSeq}`,
+      ledger: this.currentLedger,
+      txHash: `fake-tx-${this.eventSeq}`,
+      name,
+      taskId,
+      data,
+    });
+  }
+
+  /** Implements the same interface as EscrowClient.events(). */
+  async events(
+    from: { startLedger: number } | { cursor: string },
+    limit = 100,
+  ): Promise<{
+    cursor: string;
+    latestLedger: number;
+    oldestLedger: number;
+    events: FakeEvent[];
+  }> {
+    let filtered: FakeEvent[];
+    if ("startLedger" in from) {
+      filtered = this.emitted.filter((e) => e.ledger >= from.startLedger);
+    } else {
+      // cursor is the id of the last event returned; return everything after it
+      const idx = this.emitted.findIndex((e) => e.id === from.cursor);
+      filtered = idx === -1 ? [] : this.emitted.slice(idx + 1);
+    }
+    const page = filtered.slice(0, limit);
+    const lastId =
+      page.length > 0
+        ? (page[page.length - 1]?.id ?? "")
+        : ((from as { cursor?: string }).cursor ?? "");
+    return {
+      cursor: lastId,
+      latestLedger: this.currentLedger,
+      oldestLedger: 1,
+      events: page,
+    };
+  }
+
+  async latestLedger(): Promise<number> {
+    return this.currentLedger;
   }
 
   async prepare(source: string, call: EscrowCall): Promise<PreparedTx> {
@@ -104,6 +185,7 @@ export class FakeChain implements ChainGateway {
     try {
       this.check(entry.source, entry.call);
       this.apply(entry.source, entry.call);
+      this.emit(hash, entry.call);
       this.results.set(hash, { status: "success", ledger: 1 });
     } catch {
       this.results.set(hash, { status: "failed", ledger: 1, detail: "txFailed" });
@@ -118,6 +200,7 @@ export class FakeChain implements ChainGateway {
   direct(source: string, call: EscrowCall) {
     this.check(source, call);
     this.apply(source, call);
+    this.emit("direct", call);
   }
 
   private fail(code: string): never {
