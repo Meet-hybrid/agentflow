@@ -43,6 +43,13 @@ import {
   unauthorized,
   unsupportedMediaType,
 } from "./errors.ts";
+import {
+  createLogger,
+  resolveTraceId,
+  type StructuredLogger,
+  stripQueryString,
+  TRACE_ID_HEADER,
+} from "./observability.ts";
 import { openApiDocument } from "./openapi.ts";
 import { agentStats } from "./services/agents.ts";
 import { listArbiterDecisions } from "./services/arbiter.ts";
@@ -85,6 +92,8 @@ import {
 declare module "fastify" {
   interface FastifyRequest {
     principal: Principal | null;
+    traceId: string;
+    requestStartMs: number;
   }
 }
 
@@ -92,6 +101,7 @@ export interface AppDeps {
   config: Config;
   db: Db;
   chain: ChainGateway;
+  logger?: StructuredLogger;
 }
 
 function parse<S extends z.ZodType>(schema: S, value: unknown): z.infer<S> {
@@ -107,12 +117,10 @@ function parse<S extends z.ZodType>(schema: S, value: unknown): z.infer<S> {
 
 const idParams = z.object({ id: uuid });
 
-export function buildApp({ config, db, chain }: AppDeps) {
+export function buildApp({ config, db, chain, logger }: AppDeps) {
+  const obsLog = logger ?? createLogger({ level: config.LOG_LEVEL, service: "api" });
   const app = Fastify({
-    logger:
-      config.LOG_LEVEL === "silent"
-        ? false
-        : { level: config.LOG_LEVEL, redact: ["req.headers.authorization", "req.headers.cookie"] },
+    logger: false,
     bodyLimit: 1024 * 1024,
     trustProxy: false,
   });
@@ -176,8 +184,14 @@ export function buildApp({ config, db, chain }: AppDeps) {
   app.register(cors, {
     origin: [config.WEB_ORIGIN],
     methods: ["GET", "POST", "PATCH", "DELETE"],
-    allowedHeaders: ["authorization", "content-type", "x-artifact-filename", "x-artifact-sha256"],
-    exposedHeaders: ["content-disposition", "content-length"],
+    allowedHeaders: [
+      "authorization",
+      "content-type",
+      "x-artifact-filename",
+      "x-artifact-sha256",
+      TRACE_ID_HEADER,
+    ],
+    exposedHeaders: ["content-disposition", "content-length", TRACE_ID_HEADER],
   });
   app.register(rateLimit, {
     max: 300,
@@ -186,8 +200,34 @@ export function buildApp({ config, db, chain }: AppDeps) {
   });
 
   app.decorateRequest("principal", null);
-  app.addHook("onRequest", async (req) => {
+  app.decorateRequest("traceId", "");
+  app.decorateRequest("requestStartMs", 0);
+  app.addHook("onRequest", async (req, reply) => {
+    req.requestStartMs = obsLog.nowMs();
+    req.traceId = resolveTraceId(req.headers[TRACE_ID_HEADER]);
+    reply.header(TRACE_ID_HEADER, req.traceId);
     req.principal = await authenticate(db, req);
+  });
+
+  app.addHook("onResponse", async (req, reply) => {
+    const durationMs = Math.max(0, obsLog.nowMs() - req.requestStartMs);
+    const route = req.routeOptions?.url ?? stripQueryString(req.url);
+    const status = reply.statusCode;
+    const fields = {
+      event: "http_request",
+      traceId: req.traceId,
+      method: req.method,
+      route,
+      status,
+      durationMs,
+    };
+    if (status >= 500) {
+      obsLog.error(fields, "request completed");
+    } else if (status >= 400) {
+      obsLog.warn(fields, "request completed");
+    } else {
+      obsLog.info(fields, "request completed");
+    }
   });
 
   const user = (req: FastifyRequest): UserPrincipal => {
@@ -205,7 +245,20 @@ export function buildApp({ config, db, chain }: AppDeps) {
 
   app.setErrorHandler(
     (err: Error & { statusCode?: number; code?: string }, req, reply: FastifyReply) => {
+      if (req.traceId) reply.header(TRACE_ID_HEADER, req.traceId);
+      const route = req.routeOptions?.url ?? stripQueryString(req.url);
       if (err instanceof ApiError) {
+        obsLog.warn(
+          {
+            event: "http_error",
+            traceId: req.traceId,
+            method: req.method,
+            route,
+            status: err.status,
+            errorCode: err.code,
+          },
+          "request failed",
+        );
         return reply
           .status(err.status)
           .send({ error: { code: err.code, message: err.message, details: err.details } });
@@ -228,7 +281,18 @@ export function buildApp({ config, db, chain }: AppDeps) {
           .status(err.statusCode)
           .send({ error: { code: err.code ?? "BAD_REQUEST", message: err.message } });
       }
-      req.log.error({ err }, "unhandled error");
+      obsLog.error(
+        {
+          event: "unhandled_error",
+          traceId: req.traceId,
+          method: req.method,
+          route,
+          status: 500,
+          errorCode: "INTERNAL",
+          err,
+        },
+        "unhandled error",
+      );
       return reply.status(500).send({ error: { code: "INTERNAL", message: "internal error" } });
     },
   );
@@ -566,6 +630,7 @@ export function buildApp({ config, db, chain }: AppDeps) {
       anyone(req),
       parse(idParams, req.params).id,
       parse(prepareChainOpRequest, req.body),
+      { traceId: req.traceId, log: obsLog },
     );
     reply.status(201);
     return op;
@@ -577,7 +642,10 @@ export function buildApp({ config, db, chain }: AppDeps) {
 
   app.post("/chain-ops/:id/signed", async (req) => {
     const { signedXdr } = parse(signedTxRequest, req.body);
-    return submitSigned(db, config, chain, anyone(req), parse(idParams, req.params).id, signedXdr);
+    return submitSigned(db, config, chain, anyone(req), parse(idParams, req.params).id, signedXdr, {
+      traceId: req.traceId,
+      log: obsLog,
+    });
   });
 
   // Public audit trail; rows are written only by the chain indexer.

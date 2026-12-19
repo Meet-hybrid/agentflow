@@ -91,3 +91,23 @@ A successful upload returns `201` with the metadata: `id`, `taskId`, `submission
 The assigned agent attaches artifacts to a submission by uploading them first, then naming them in the submission request: `{"artifactIds": ["…"], …}`. Every id must name an artifact that agent uploaded for that task and has not already attached. The stored submission evidence then includes `artifactSha256`, the attached hashes in request order (if the agent also sends `evidence.artifactSha256`, it must match). If the submission write fails, the artifacts stay attached to the task — no orphan file — and can be named again on retry.
 
 Downloads (`GET /tasks/:id/artifacts/:artifactId`) require authorization: the client, the assigned agent, and — while the task is `disputed` — the arbiter. Any other authenticated user gets `404` with no metadata, exactly as if the artifact did not exist. Responses are attachments (`Content-Disposition` with the original filename), carry a safe content type (active types such as HTML/SVG are downgraded to `application/octet-stream` even if an operator allowlisted them for upload) and `x-content-type-options: nosniff`.
+
+## Request tracing and structured logs
+
+Every API request is assigned a trace identifier returned in the `x-trace-id` response header:
+
+- If the caller sends a valid `x-trace-id` header (`8–128` characters matching `[A-Za-z0-9._-]+`, and not token/key-shaped), the API reuses it; otherwise a random UUID is generated.
+- `x-trace-id` is included in CORS `allowedHeaders` and `exposedHeaders`.
+- Every process (`api`, `worker`, `reconcile`) emits one JSON object per line with the fixed envelope `{time, level, service, event, msg, traceId}` plus allow-listed fields:
+  - HTTP requests (`event: "http_request"`): `method`, `route` (route pattern, never query strings or bodies), `status`, `durationMs`.
+  - Chain operations (`chain_op_prepared`, `chain_op_submitted`, `chain_op_confirmed`, `chain_op_failed`, `chain_op_expired`): `opId`, `taskId`, `action`, `contractFn`, `txHash`, `opStatus`, `ledger`, carrying the `traceId` of the request that created the `chain_ops` row.
+  - Worker & reconcile jobs (`event: "worker_job"` / `"reconcile_done"`): `job`, `counts`, `durationMs`, `latestLedger`.
+  - Unhandled errors (`event: "unhandled_error"`): stable `errorCode: "INTERNAL"`, `errorName`, and sanitized `stack` in server logs only; clients receive only `{"error": {"code": "INTERNAL", "message": "internal error"}}`.
+- Log level is controlled via `LOG_LEVEL` (`fatal|error|warn|info|debug|trace|silent`, default `info`).
+- **Redaction and retention:** known secret fields (`authorization`, `cookie`, `token`, `secret`, `signedXdr`, `unsignedXdr`, `body`, `payload`, `spec`, `query`) and unknown objects are stripped/redacted before output, and bearer/AgentFlow tokens, Stellar `S...` seeds, and database URL credentials are scrubbed from strings. Because logs exclude secrets, signed transactions, query strings, and task bodies, standard operational retention (for example 14–30 days in log aggregation) is safe without exposing credentials or user content.
+
+### Following a request end to end
+
+1. Capture `x-trace-id` from the API response (or send your own `x-trace-id` on `POST /tasks/:id/chain-ops`).
+2. Filter API logs by `traceId` to see the `http_request` line and `chain_op_prepared` / `chain_op_submitted` events.
+3. Filter worker logs by the same `traceId` to see `chain_op_confirmed` (or `chain_op_failed` / `chain_op_expired` / poll warnings) written when the background worker finalises that operation.

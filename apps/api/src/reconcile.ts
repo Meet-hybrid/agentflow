@@ -9,6 +9,7 @@
  *     state, and use the same `syncTask` path the worker uses.
  */
 
+import { randomUUID } from "node:crypto";
 import type { OnchainTask } from "@agentflow/shared";
 import { statusFromChain } from "@agentflow/shared";
 import type { EscrowClient } from "@agentflow/stellar";
@@ -21,9 +22,10 @@ export interface ReconcileDeps {
   chain: ChainGateway;
   events: Pick<EscrowClient, "events" | "latestLedger">;
   log: {
-    info(obj: unknown, msg?: string): void;
-    warn(obj: unknown, msg?: string): void;
-    error(obj: unknown, msg?: string): void;
+    info(obj: Record<string, unknown>, msg?: string): void;
+    warn(obj: Record<string, unknown>, msg?: string): void;
+    error(obj: Record<string, unknown>, msg?: string): void;
+    nowMs?: () => number;
   };
 }
 
@@ -66,11 +68,17 @@ export async function reconcile(
 ): Promise<ReconcileResult> {
   const { db, chain, events: escrowEvents, log } = deps;
   const fix = opts.fix ?? false;
+  const traceId = randomUUID();
+  const getNowMs = () => (typeof log.nowMs === "function" ? log.nowMs() : performance.now());
+  const started = getNowMs();
 
   const latestLedger = await escrowEvents.latestLedger();
   const startLedger = opts.startLedger ?? Math.max(1, latestLedger - 1000);
 
-  log.info({ startLedger, latestLedger, fix }, "reconcile: starting");
+  log.info(
+    { event: "reconcile_started", traceId, job: "reconcile", startLedger, latestLedger, fix },
+    "reconcile: starting",
+  );
 
   // Collect every onchain task id that appears in the event window.
   const seenOnchainIds = new Set<string>();
@@ -82,7 +90,10 @@ export async function reconcile(
     try {
       page = await escrowEvents.events(from);
     } catch (e) {
-      log.warn({ err: String(e) }, "reconcile: event fetch failed; stopping scan early");
+      log.warn(
+        { event: "reconcile_fetch_failed", traceId, job: "reconcile", err: e },
+        "reconcile: event fetch failed; stopping scan early",
+      );
       break;
     }
     for (const ev of page.events) {
@@ -94,7 +105,16 @@ export async function reconcile(
     from = { cursor: page.cursor };
   }
 
-  log.info({ eventsScanned, distinctTasks: seenOnchainIds.size }, "reconcile: event scan complete");
+  log.info(
+    {
+      event: "reconcile_scan_complete",
+      traceId,
+      job: "reconcile",
+      eventsScanned,
+      distinctTasks: seenOnchainIds.size,
+    },
+    "reconcile: event scan complete",
+  );
 
   const differences: Difference[] = [];
   let tasksChecked = 0;
@@ -119,7 +139,10 @@ export async function reconcile(
         dbValue: null,
         chainValue: "present",
       });
-      log.warn({ onchainId }, "reconcile: task on-chain but not in database");
+      log.warn(
+        { event: "reconcile_missing_task", traceId, job: "reconcile", onchainId },
+        "reconcile: task on-chain but not in database",
+      );
       continue;
     }
 
@@ -131,7 +154,10 @@ export async function reconcile(
     try {
       onchain = await chain.readTask(onchainId);
     } catch (e) {
-      log.warn({ onchainId, err: String(e) }, "reconcile: could not read chain task; skipping");
+      log.warn(
+        { event: "reconcile_read_failed", traceId, job: "reconcile", onchainId, err: e },
+        "reconcile: could not read chain task; skipping",
+      );
       continue;
     }
 
@@ -151,7 +177,16 @@ export async function reconcile(
         chainValue: expectedStatus,
       });
       log.warn(
-        { taskId: row.id, onchainId, dbStatus: row.status, chainStatus: expectedStatus },
+        {
+          event: "reconcile_mismatch",
+          traceId,
+          job: "reconcile",
+          taskId: row.id,
+          onchainId,
+          field: "status",
+          dbStatus: row.status,
+          chainStatus: expectedStatus,
+        },
         "reconcile: status mismatch",
       );
     }
@@ -166,7 +201,16 @@ export async function reconcile(
         chainValue: onchain.amount.toString(),
       });
       log.warn(
-        { taskId: row.id, onchainId, dbAmount: row.amount, chainAmount: onchain.amount.toString() },
+        {
+          event: "reconcile_mismatch",
+          traceId,
+          job: "reconcile",
+          taskId: row.id,
+          onchainId,
+          field: "amount",
+          dbAmount: row.amount,
+          chainAmount: onchain.amount.toString(),
+        },
         "reconcile: amount mismatch",
       );
     }
@@ -182,8 +226,12 @@ export async function reconcile(
       });
       log.warn(
         {
+          event: "reconcile_mismatch",
+          traceId,
+          job: "reconcile",
           taskId: row.id,
           onchainId,
+          field: "rejections",
           dbRejections: row.rejections,
           chainRejections: onchain.rejections,
         },
@@ -196,9 +244,22 @@ export async function reconcile(
       try {
         await syncTask(db, chain, row.id);
         fixed++;
-        log.info({ taskId: row.id, onchainId }, "reconcile: fixed");
+        log.info(
+          { event: "reconcile_fixed", traceId, job: "reconcile", taskId: row.id, onchainId },
+          "reconcile: fixed",
+        );
       } catch (e) {
-        log.error({ taskId: row.id, onchainId, err: String(e) }, "reconcile: fix failed");
+        log.error(
+          {
+            event: "reconcile_fix_failed",
+            traceId,
+            job: "reconcile",
+            taskId: row.id,
+            onchainId,
+            err: e,
+          },
+          "reconcile: fix failed",
+        );
       }
     }
   }
@@ -212,6 +273,22 @@ export async function reconcile(
     fixed,
   };
 
-  log.info(result, "reconcile: done");
+  log.info(
+    {
+      event: "reconcile_done",
+      traceId,
+      job: "reconcile",
+      startLedger,
+      latestLedger,
+      counts: {
+        eventsScanned,
+        tasksChecked,
+        differences: differences.length,
+        fixed,
+      },
+      durationMs: Math.max(0, getNowMs() - started),
+    },
+    "reconcile: done",
+  );
   return result;
 }

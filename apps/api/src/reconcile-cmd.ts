@@ -12,6 +12,7 @@ import { loadConfig } from "./config.ts";
 import { migrate } from "./db/migrate.ts";
 import { createPool } from "./db/pool.ts";
 import { stellarGateway } from "./gateway.ts";
+import { createLogger } from "./observability.ts";
 import { reconcile } from "./reconcile.ts";
 
 // ---------------------------------------------------------------------------
@@ -56,21 +57,8 @@ if (startLedger !== undefined && (!Number.isInteger(startLedger) || startLedger 
 // ---------------------------------------------------------------------------
 // Run
 // ---------------------------------------------------------------------------
-const line =
-  (level: string) =>
-  (obj: unknown, msg?: string): void => {
-    console.log(
-      JSON.stringify({
-        level,
-        time: Date.now(),
-        msg,
-        ...(typeof obj === "object" && obj !== null ? obj : { data: obj }),
-      }),
-    );
-  };
-const log = { info: line("info"), warn: line("warn"), error: line("error") };
-
 const config = loadConfig();
+const log = createLogger({ level: config.LOG_LEVEL, service: "reconcile" });
 const db = createPool(config.DATABASE_URL);
 await migrate(db);
 

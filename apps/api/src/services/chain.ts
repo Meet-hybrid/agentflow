@@ -34,6 +34,7 @@ import type { Principal } from "../auth.ts";
 import type { Config } from "../config.ts";
 import { type Db, isUniqueViolation, type Tx, withTx } from "../db/pool.ts";
 import { ApiError, badRequest, conflict, forbidden, notFound, unavailable } from "../errors.ts";
+import { type StructuredLogger, sanitizeLogString } from "../observability.ts";
 import { getTask, lockTask, recordEvent, roleOn, type TaskRow } from "./tasks.ts";
 
 /** What the API needs from the network; implemented by EscrowClient. */
@@ -62,6 +63,18 @@ export interface ChainOpRow {
   pending_status: TaskStatus | null;
   error: string | null;
   ledger: number | null;
+  trace_id?: string | null;
+}
+
+export interface ChainLog {
+  info?(obj: Record<string, unknown>, msg?: string): void;
+  warn(obj: Record<string, unknown>, msg?: string): void;
+  error?(obj: Record<string, unknown>, msg?: string): void;
+}
+
+export interface ChainOpContext {
+  traceId?: string | null;
+  log?: ChainLog | StructuredLogger;
 }
 
 export function opView(op: ChainOpRow) {
@@ -221,6 +234,7 @@ export async function prepareOp(
   who: Principal,
   taskId: string,
   req: PrepareChainOpRequest,
+  ctx: ChainOpContext = {},
 ) {
   return withTx(db, async (tx) => {
     const task = await lockTask(tx, taskId);
@@ -243,7 +257,21 @@ export async function prepareOp(
        order by created_at desc limit 1`,
       [task.id, p.action, who.id, p.params],
     );
-    if (reusable[0]) return opView(reusable[0]);
+    if (reusable[0]) {
+      ctx.log?.info?.(
+        {
+          event: "chain_op_reused",
+          traceId: reusable[0].trace_id ?? ctx.traceId ?? null,
+          opId: reusable[0].id,
+          taskId: task.id,
+          action: reusable[0].action,
+          contractFn: reusable[0].contract_fn,
+          txHash: reusable[0].tx_hash,
+        },
+        "reused prepared chain operation",
+      );
+      return opView(reusable[0]);
+    }
 
     let prepared: PreparedTx;
     try {
@@ -263,8 +291,8 @@ export async function prepareOp(
     );
     const { rows } = await tx.query<ChainOpRow>(
       `insert into chain_ops (task_id, action, contract_fn, params, signer, requested_by_type, requested_by_id,
-         tx_hash, unsigned_xdr, max_time, from_status, pending_status)
-       values ($1,$2,$3,$4,$5,$6,$7,$8,$9,to_timestamp($10),$11,$12) returning *`,
+         tx_hash, unsigned_xdr, max_time, from_status, pending_status, trace_id)
+       values ($1,$2,$3,$4,$5,$6,$7,$8,$9,to_timestamp($10),$11,$12,$13) returning *`,
       [
         task.id,
         p.action,
@@ -278,6 +306,7 @@ export async function prepareOp(
         prepared.maxTime,
         task.status,
         ACTION_FOR_ROLE_PENDING[p.action] ?? null,
+        ctx.traceId ?? null,
       ],
     );
     const op = rows[0] as ChainOpRow;
@@ -287,6 +316,18 @@ export async function prepareOp(
       action: `prepare_${p.action}`,
       detail: { opId: op.id, txHash: op.tx_hash, signer: p.signer },
     });
+    ctx.log?.info?.(
+      {
+        event: "chain_op_prepared",
+        traceId: op.trace_id ?? ctx.traceId ?? null,
+        opId: op.id,
+        taskId: task.id,
+        action: op.action,
+        contractFn: op.contract_fn,
+        txHash: op.tx_hash,
+      },
+      "prepared chain operation",
+    );
     return opView(op);
   });
 }
@@ -306,6 +347,7 @@ export async function submitSigned(
   who: Principal,
   opId: string,
   signedXdr: string,
+  ctx: ChainOpContext = {},
 ) {
   const op = await withTx(db, async (tx) => {
     const { rows } = await tx.query<ChainOpRow>(
@@ -373,22 +415,67 @@ export async function submitSigned(
   });
 
   if (op.status === "submitted") {
+    const traceId = op.trace_id ?? ctx.traceId ?? null;
     const sent = await chain
       .send(signedXdr)
       .catch((e: unknown) => ({ status: "UNKNOWN", error: String(e) }));
     if (sent.status === "ERROR") {
       // Rejected before inclusion: it can never succeed.
-      await finishOp(db, chain, op.id, {
-        status: "failed",
-        error: sent.error ?? "rejected by the network",
-      });
+      ctx.log?.warn(
+        {
+          event: "chain_op_send_rejected",
+          traceId,
+          opId: op.id,
+          taskId: op.task_id,
+          action: op.action,
+          txHash: op.tx_hash,
+          opStatus: "failed",
+        },
+        "chain operation rejected on send",
+      );
+      await finishOp(
+        db,
+        chain,
+        op.id,
+        {
+          status: "failed",
+          error: sent.error ?? "rejected by the network",
+        },
+        ctx.log,
+        traceId,
+      );
     } else if (sent.status !== "PENDING" && sent.status !== "DUPLICATE") {
       // TRY_AGAIN_LATER or a transport error: ambiguous. The worker resends
       // until the time bounds pass, then checks the outcome.
+      ctx.log?.warn(
+        {
+          event: "chain_op_send_retry",
+          traceId,
+          opId: op.id,
+          taskId: op.task_id,
+          action: op.action,
+          txHash: op.tx_hash,
+          opStatus: "submitted",
+        },
+        "chain operation send uncertain; worker will retry",
+      );
       await db.query("update chain_ops set error = $2, updated_at = now() where id = $1", [
         op.id,
         `send: ${sent.status} ${sent.error ?? ""}`.trim(),
       ]);
+    } else {
+      ctx.log?.info?.(
+        {
+          event: "chain_op_submitted",
+          traceId,
+          opId: op.id,
+          taskId: op.task_id,
+          action: op.action,
+          txHash: op.tx_hash,
+          opStatus: "submitted",
+        },
+        "submitted signed chain operation",
+      );
     }
   }
   const { rows } = await db.query<ChainOpRow>("select * from chain_ops where id = $1", [opId]);
@@ -396,9 +483,7 @@ export async function submitSigned(
 }
 
 /** Minimal logger shape for poll diagnostics. */
-export interface PollLog {
-  warn(obj: Record<string, unknown>, msg: string): void;
-}
+export type PollLog = ChainLog;
 
 /**
  * Checks a submitted op against the network. Returns true when this call
@@ -410,39 +495,82 @@ export async function pollOp(
   chain: ChainGateway,
   op: ChainOpRow,
   log?: PollLog,
+  fallbackTraceId?: string | null,
 ): Promise<boolean> {
+  const traceId = op.trace_id ?? fallbackTraceId ?? null;
   let outcome: TxOutcome;
   try {
     outcome = await chain.outcome(op.tx_hash);
   } catch (e) {
     // Network trouble: try again later; never guess a final state.
-    log?.warn({ opId: op.id, txHash: op.tx_hash, err: String(e) }, "outcome check failed");
+    log?.warn(
+      {
+        event: "chain_op_poll_error",
+        traceId,
+        opId: op.id,
+        taskId: op.task_id,
+        action: op.action,
+        txHash: op.tx_hash,
+        err: sanitizeLogString(String(e)),
+      },
+      "outcome check failed",
+    );
     return false;
   }
   if (outcome.status === "success") {
-    return finishOp(db, chain, op.id, { status: "confirmed", ledger: outcome.ledger });
+    return finishOp(
+      db,
+      chain,
+      op.id,
+      { status: "confirmed", ledger: outcome.ledger },
+      log,
+      traceId,
+    );
   }
   if (outcome.status === "failed") {
-    return finishOp(db, chain, op.id, {
-      status: "failed",
-      ledger: outcome.ledger,
-      error: outcome.detail,
-    });
+    return finishOp(
+      db,
+      chain,
+      op.id,
+      {
+        status: "failed",
+        ledger: outcome.ledger,
+        error: outcome.detail,
+      },
+      log,
+      traceId,
+    );
   }
   // NOT_FOUND: once the network has closed a ledger past the tx's max time,
   // the tx can never be included.
   if (outcome.latestLedgerCloseTime > Math.floor(op.max_time.getTime() / 1000)) {
-    return finishOp(db, chain, op.id, {
-      status: "expired",
-      error: "not included before its time bounds",
-    });
+    return finishOp(
+      db,
+      chain,
+      op.id,
+      {
+        status: "expired",
+        error: "not included before its time bounds",
+      },
+      log,
+      traceId,
+    );
   }
   if (op.signed_xdr) {
-    await chain
-      .send(op.signed_xdr)
-      .catch((e: unknown) =>
-        log?.warn({ opId: op.id, txHash: op.tx_hash, err: String(e) }, "resend failed"),
-      );
+    await chain.send(op.signed_xdr).catch((e: unknown) =>
+      log?.warn(
+        {
+          event: "chain_op_resend_failed",
+          traceId,
+          opId: op.id,
+          taskId: op.task_id,
+          action: op.action,
+          txHash: op.tx_hash,
+          err: sanitizeLogString(String(e)),
+        },
+        "resend failed",
+      ),
+    );
   }
   return false;
 }
@@ -453,8 +581,10 @@ async function finishOp(
   chain: ChainGateway,
   opId: string,
   result: { status: "confirmed" | "failed" | "expired"; ledger?: number; error?: string },
+  log?: PollLog,
+  fallbackTraceId?: string | null,
 ): Promise<boolean> {
-  const taskId = await withTx(db, async (tx) => {
+  const finalised = await withTx(db, async (tx) => {
     const { rows } = await tx.query<ChainOpRow>(
       "select * from chain_ops where id = $1 for update",
       [opId],
@@ -482,10 +612,28 @@ async function finishOp(
       from: task.status,
       detail: { opId: op.id, txHash: op.tx_hash, ledger: result.ledger, error: result.error },
     });
-    return task.id;
+    return op;
   });
-  if (taskId) await syncTask(db, chain, taskId);
-  return taskId !== null;
+  if (finalised) {
+    await syncTask(db, chain, finalised.task_id);
+    const level = result.status === "confirmed" ? "info" : "warn";
+    const fields = {
+      event: `chain_op_${result.status}`,
+      traceId: finalised.trace_id ?? fallbackTraceId ?? null,
+      opId: finalised.id,
+      taskId: finalised.task_id,
+      action: finalised.action,
+      txHash: finalised.tx_hash,
+      opStatus: result.status,
+      ledger: result.ledger ?? null,
+    };
+    if (level === "info") {
+      log?.info?.(fields, `chain operation ${result.status}`);
+    } else {
+      log?.warn(fields, `chain operation ${result.status}`);
+    }
+  }
+  return finalised !== null;
 }
 
 /** Off-chain records that accompany a confirmed contract call. */

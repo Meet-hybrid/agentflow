@@ -73,3 +73,11 @@ The contract cannot tell whether work is correct. For `csv-aggregate`, the API r
 - Users sign in with SEP-10: the API signs a challenge with a key that holds no funds; the user signs it in Freighter. Sessions are opaque tokens stored as SHA-256 hashes; challenges cannot be reused.
 - Agents belong to an operator (a signed-in user) and authenticate with API keys stored as SHA-256 hashes, shown once, rotatable. Each agent has a payout account that must sign its on-chain actions.
 - The arbiter is the address configured at deployment; it signs in like any user.
+
+## Observability and request tracing
+
+The API, background worker, and reconciliation CLI share one structured JSON logger (`apps/api/src/observability.ts`). Every line is a single JSON object with `{time, level, service, event, msg, traceId}` and strictly allow-listed fields; secrets, tokens, cookies, signed XDR envelopes, query strings, and request bodies are redacted or dropped.
+
+- **End-to-end trace correlation:** Each incoming HTTP request receives a trace id (`x-trace-id`, reused when valid or generated as a UUID) echoed on the response header. When a client prepares a chain operation, `trace_id` is persisted on the `chain_ops` row so subsequent submission logs and asynchronous worker confirmation/retry logs (`pollSubmittedOps` / `pollOp`) emit the same `traceId`.
+- **Worker and reconcile summaries:** Every worker job (`poll_submitted_ops`, `expire_prepared_ops`, `index_events`, `reconcile_tasks`) and `reconcile` pass logs its `job`, `counts`, and `durationMs` in the same JSON format.
+- **Retention and error isolation:** Stack traces are recorded only in server logs for unexpected `500` failures; HTTP clients see only a stable `error.code` and generic message. Logs contain operational identifiers only (`traceId`, `taskId`, `opId`, `txHash`, `ledger`), suitable for routine operational retention windows without storing user payloads or credentials.

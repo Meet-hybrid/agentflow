@@ -5,11 +5,19 @@
  *  - indexes escrow events and re-syncs the tasks they mention;
  *  - periodically re-syncs every non-terminal task from the contract.
  */
+import { randomUUID } from "node:crypto";
 import type { EscrowClient } from "@agentflow/stellar";
-import type { FastifyBaseLogger } from "fastify";
 import { type Db, withTx } from "./db/pool.ts";
+import { type StructuredLogger, sanitizeLogString } from "./observability.ts";
 import { recordArbiterDecision } from "./services/arbiter.ts";
 import { type ChainGateway, type ChainOpRow, pollOp, syncTask } from "./services/chain.ts";
+
+export interface WorkerLogger {
+  info(obj: Record<string, unknown>, msg?: string): void;
+  warn(obj: Record<string, unknown>, msg?: string): void;
+  error(obj: Record<string, unknown>, msg?: string): void;
+  nowMs?: () => number;
+}
 
 export interface WorkerDeps {
   db: Db;
@@ -17,10 +25,16 @@ export interface WorkerDeps {
   events?: Pick<EscrowClient, "events" | "latestLedger">;
   /** Configured arbiter; Resolved events are recorded against this address. */
   arbiterAddress?: string;
-  log: Pick<FastifyBaseLogger, "info" | "warn" | "error">;
+  log: WorkerLogger | Pick<StructuredLogger, "info" | "warn" | "error" | "nowMs">;
+}
+
+function nowMs(log: WorkerDeps["log"]): number {
+  return "nowMs" in log && typeof log.nowMs === "function" ? log.nowMs() : performance.now();
 }
 
 export async function pollSubmittedOps({ db, chain, log }: WorkerDeps) {
+  const started = nowMs(log);
+  const jobTraceId = randomUUID();
   const { rows } = await db.query<ChainOpRow>(
     "select * from chain_ops where status = 'submitted' order by submitted_at limit 50",
   );
@@ -29,22 +43,59 @@ export async function pollSubmittedOps({ db, chain, log }: WorkerDeps) {
     // One op's failure (e.g. a DB error finalising it) must not starve the
     // rest of the batch; it stays submitted and is retried next pass.
     try {
-      if (await pollOp(db, chain, op, log)) finished++;
+      if (await pollOp(db, chain, op, log, jobTraceId)) finished++;
     } catch (e) {
-      log.warn({ opId: op.id, err: String(e) }, "poll failed");
+      log.warn(
+        {
+          event: "chain_op_poll_failed",
+          traceId: op.trace_id ?? jobTraceId,
+          job: "poll_submitted_ops",
+          opId: op.id,
+          taskId: op.task_id,
+          txHash: op.tx_hash,
+          err: sanitizeLogString(String(e)),
+        },
+        "poll failed",
+      );
     }
   }
-  return { checked: rows.length, finished };
+  const counts = { checked: rows.length, finished };
+  log.info(
+    {
+      event: "worker_job",
+      traceId: jobTraceId,
+      job: "poll_submitted_ops",
+      counts,
+      durationMs: Math.max(0, nowMs(log) - started),
+    },
+    "worker job completed",
+  );
+  return counts;
 }
 
-export async function expirePreparedOps({ db }: WorkerDeps) {
+export async function expirePreparedOps({ db, log }: WorkerDeps) {
+  const started = nowMs(log);
+  const jobTraceId = randomUUID();
   const { rowCount } = await db.query(
     "update chain_ops set status = 'expired', finished_at = now(), updated_at = now() where status = 'prepared' and max_time < now()",
   );
-  return rowCount ?? 0;
+  const expired = rowCount ?? 0;
+  log.info(
+    {
+      event: "worker_job",
+      traceId: jobTraceId,
+      job: "expire_prepared_ops",
+      counts: { expired },
+      durationMs: Math.max(0, nowMs(log) - started),
+    },
+    "worker job completed",
+  );
+  return expired;
 }
 
 export async function reconcileTasks({ db, chain, log }: WorkerDeps, staleSeconds = 60) {
+  const started = nowMs(log);
+  const jobTraceId = randomUUID();
   const { rows } = await db.query<{ id: string }>(
     `select id from tasks
      where status not in ('paid', 'resolved', 'refunded', 'cancelled')
@@ -54,14 +105,35 @@ export async function reconcileTasks({ db, chain, log }: WorkerDeps, staleSecond
   );
   for (const { id } of rows) {
     await syncTask(db, chain, id).catch((e: unknown) =>
-      log.warn({ taskId: id, err: String(e) }, "sync failed"),
+      log.warn(
+        {
+          event: "task_sync_failed",
+          traceId: jobTraceId,
+          job: "reconcile_tasks",
+          taskId: id,
+          err: sanitizeLogString(String(e)),
+        },
+        "sync failed",
+      ),
     );
   }
+  log.info(
+    {
+      event: "worker_job",
+      traceId: jobTraceId,
+      job: "reconcile_tasks",
+      counts: { synced: rows.length },
+      durationMs: Math.max(0, nowMs(log) - started),
+    },
+    "worker job completed",
+  );
   return rows.length;
 }
 
 export async function indexEvents({ db, chain, events, log, arbiterAddress }: WorkerDeps) {
   if (!events) return 0;
+  const started = nowMs(log);
+  const jobTraceId = randomUUID();
   const { rows } = await db.query<{ cursor: string | null; ledger: number | null }>(
     "select cursor, ledger from indexer_state where key = 'escrow'",
   );
@@ -75,7 +147,15 @@ export async function indexEvents({ db, chain, events, log, arbiterAddress }: Wo
   } catch (e) {
     // The cursor may have fallen out of the RPC retention window; restart near
     // the tip. Periodic reconciliation covers anything skipped.
-    log.warn({ err: String(e) }, "event fetch failed; resetting cursor");
+    log.warn(
+      {
+        event: "indexer_fetch_failed",
+        traceId: jobTraceId,
+        job: "index_events",
+        err: sanitizeLogString(String(e)),
+      },
+      "event fetch failed; resetting cursor",
+    );
     await db.query("delete from indexer_state where key = 'escrow'");
     return 0;
   }
@@ -105,6 +185,17 @@ export async function indexEvents({ db, chain, events, log, arbiterAddress }: Wo
     );
     for (const t of tasks) await syncTask(db, chain, t.id).catch(() => {});
   }
+  log.info(
+    {
+      event: "worker_job",
+      traceId: jobTraceId,
+      job: "index_events",
+      counts: { events: page.events.length, tasksTouched: touched.size },
+      latestLedger: page.latestLedger,
+      durationMs: Math.max(0, nowMs(log) - started),
+    },
+    "worker job completed",
+  );
   return page.events.length;
 }
 
@@ -119,7 +210,10 @@ export function startWorker(deps: WorkerDeps, intervalMs = 4000) {
         if (tick % 3 === 0) await indexEvents(deps);
         if (tick % 5 === 0) await reconcileTasks(deps);
       } catch (e) {
-        deps.log.error({ err: String(e) }, "worker iteration failed");
+        deps.log.error(
+          { event: "worker_iteration_failed", job: "worker_loop", err: e },
+          "worker iteration failed",
+        );
       }
       tick++;
       await new Promise((r) => setTimeout(r, intervalMs));
