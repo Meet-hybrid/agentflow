@@ -6,6 +6,7 @@ import {
   checkAction,
   hashJson,
   type JsFunctionSpec,
+  jsHiddenTestsSchema,
   OUTPUT_SCHEMAS,
   type Role,
   runCsvAggregate,
@@ -33,6 +34,8 @@ export interface TaskRow {
   acceptance_criteria: string;
   task_type: string;
   spec: unknown;
+  /** Client-only js-function tests; never exposed except to the client. */
+  hidden_tests: unknown;
   spec_sha256: string;
   asset_code: string;
   asset_contract: string;
@@ -62,8 +65,19 @@ export function assetFor(config: Config, code: string) {
   return asset;
 }
 
-export function taskView(config: Config, row: TaskRow, opts: { includeSpec: boolean }) {
+/**
+ * The task as `viewer` may see it. Hidden tests are included only with the
+ * spec and only for the task's own client — agents, other users and
+ * unauthenticated callers never receive them, on any route.
+ */
+export function taskView(
+  config: Config,
+  row: TaskRow,
+  opts: { includeSpec: boolean; viewer?: Principal | null },
+) {
   const asset = config.ASSETS.find((a) => a.code === row.asset_code);
+  const isClient = opts.viewer?.kind === "user" && opts.viewer.id === row.client_id;
+  const hiddenTests = jsHiddenTestsSchema.safeParse(row.hidden_tests);
   return {
     id: row.id,
     onchainId: row.onchain_id,
@@ -72,6 +86,9 @@ export function taskView(config: Config, row: TaskRow, opts: { includeSpec: bool
     acceptanceCriteria: row.acceptance_criteria,
     taskType: row.task_type,
     ...(opts.includeSpec ? { spec: row.spec } : {}),
+    ...(opts.includeSpec && isClient && hiddenTests.success && hiddenTests.data.length
+      ? { hiddenTests: hiddenTests.data }
+      : {}),
     specSha256: row.spec_sha256,
     status: row.status,
     reward: {
@@ -181,8 +198,9 @@ export async function createTask(
   return withTx(db, async (tx) => {
     const { rows } = await tx.query<{ id: string }>(
       `insert into tasks (onchain_id, client_id, title, description, acceptance_criteria, task_type,
-         spec, spec_sha256, asset_code, asset_contract, amount, deadline, max_duration_seconds, status)
-       values ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,'draft') returning id`,
+         spec, hidden_tests, spec_sha256, asset_code, asset_contract, amount, deadline,
+         max_duration_seconds, status)
+       values ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,'draft') returning id`,
       [
         onchainId,
         user.id,
@@ -191,6 +209,9 @@ export async function createTask(
         req.acceptanceCriteria,
         req.spec.type,
         req.spec,
+        // Stringified: node-pg would otherwise send a JS array as a
+        // Postgres array literal, not JSON. Null when there are none.
+        req.hiddenTests?.length ? JSON.stringify(req.hiddenTests) : null,
         specSha256,
         asset.code,
         asset.contractId,
@@ -490,12 +511,32 @@ const VERIFY_TIMEOUT_MS = 30_000;
  */
 async function verify(task: TaskRow, output: unknown, outputSha256: string) {
   if (task.task_type === "js-function") {
-    const report = await runJsFunctionTestsIsolated(
-      task.spec as JsFunctionSpec,
-      (output as { code: string }).code,
-      { timeoutMs: VERIFY_TIMEOUT_MS },
-    );
-    return { ...report, outputSha256 };
+    const spec = task.spec as JsFunctionSpec;
+    const code = (output as { code: string }).code;
+    const report = await runJsFunctionTestsIsolated(spec, code, {
+      timeoutMs: VERIFY_TIMEOUT_MS,
+    });
+    if (task.hidden_tests == null) return { ...report, outputSha256 };
+    const hidden = jsHiddenTestsSchema.safeParse(task.hidden_tests);
+    if (!hidden.success) {
+      // Stored hidden tests that no longer parse must fail closed, not be
+      // silently skipped.
+      return { ...report, matches: false, hiddenTestsPassed: false, outputSha256 };
+    }
+    if (!hidden.data.length) return { ...report, outputSha256 };
+    // Run the hidden set as its own suite and keep only the verdict: the
+    // stored report is shown to the agent, so it must not carry hidden
+    // inputs, expected values, counts or per-test failures.
+    const hiddenReport = await runJsFunctionTestsIsolated({ ...spec, tests: hidden.data }, code, {
+      timeoutMs: VERIFY_TIMEOUT_MS,
+    });
+    return {
+      ...report,
+      matches: report.matches && hiddenReport.matches,
+      hiddenTestsPassed: hiddenReport.matches,
+      durationMs: report.durationMs + hiddenReport.durationMs,
+      outputSha256,
+    };
   }
   const started = Date.now();
   try {
@@ -555,14 +596,35 @@ export async function taskHistory(db: Db, config: Config, who: Principal | null,
   ]);
   // Outputs are visible to the parties and the arbiter; others see hashes only.
   const canSeeOutput = role !== null;
+  // Hidden tests are the client's alone. The stored verification report
+  // already carries only a pass/fail for the hidden set, but scrub any
+  // hidden-test payload out of event/run/submission detail as well, so no
+  // history route can leak them to agents, other users or anonymous callers.
+  const isClient = role === "client";
+  const scrub = <T>(rows: T[]): T[] => (isClient ? rows : rows.map(redactHiddenTests));
   return {
-    task: taskView(config, task, { includeSpec: true }),
+    task: taskView(config, task, { includeSpec: true, viewer: who }),
     role,
-    events: events.rows,
+    events: scrub(events.rows),
     chainOps: ops.rows,
-    submissions: submissions.rows.map((s) => (canSeeOutput ? s : { ...s, output: undefined })),
-    reviews: reviews.rows,
-    disputes: disputes.rows,
-    agentRuns: runs.rows,
+    submissions: scrub(
+      submissions.rows.map((s) => (canSeeOutput ? s : { ...s, output: undefined })),
+    ),
+    reviews: scrub(reviews.rows),
+    disputes: scrub(disputes.rows),
+    agentRuns: scrub(runs.rows),
   };
+}
+
+/** Deep-copies a value with every `hiddenTests`/`hidden_tests` key removed. */
+export function redactHiddenTests<T>(value: T): T {
+  if (Array.isArray(value)) return value.map(redactHiddenTests) as T;
+  if (value && typeof value === "object" && !(value instanceof Date)) {
+    return Object.fromEntries(
+      Object.entries(value)
+        .filter(([key]) => key !== "hiddenTests" && key !== "hidden_tests")
+        .map(([key, v]) => [key, redactHiddenTests(v)]),
+    ) as T;
+  }
+  return value;
 }

@@ -1,4 +1,4 @@
-import type { JsFunctionSpec } from "@agentflow/shared";
+import type { JsFunctionSpec, JsTestCase } from "@agentflow/shared";
 import { useCallback, useEffect, useState } from "react";
 import { useParams } from "react-router";
 import { api, type Task } from "../api.ts";
@@ -55,6 +55,8 @@ interface History {
       // test-suite (js-function)
       passed?: number;
       total?: number;
+      /** Pass/fail for the whole hidden set; no per-test detail exists. */
+      hiddenTestsPassed?: boolean;
       failures?: { test: number; error?: string; actual?: unknown; expected?: unknown }[];
     };
     created_at: string;
@@ -151,7 +153,9 @@ export function TaskDetail() {
               </details>
             </>
           )}
-          {task.spec?.type === "js-function" && <JsFunctionSpecView spec={task.spec} />}
+          {task.spec?.type === "js-function" && (
+            <JsFunctionSpecView spec={task.spec} hiddenTests={task.hiddenTests} />
+          )}
         </div>
         <aside className="panel">
           <h2>Escrow</h2>
@@ -412,36 +416,62 @@ function Actions({
   );
 }
 
-function JsFunctionSpecView({ spec }: { spec: JsFunctionSpec }) {
+/**
+ * Public spec for everyone; `hiddenTests` is only ever present in the API
+ * response for the task's client, and is marked as invisible to agents.
+ */
+export function JsFunctionSpecView({
+  spec,
+  hiddenTests,
+}: {
+  spec: JsFunctionSpec;
+  hiddenTests?: JsTestCase[];
+}) {
+  const lines = (tests: JsTestCase[]) =>
+    tests
+      .map(
+        (t) => `${spec.functionName}(...${JSON.stringify(t.args)}) → ${JSON.stringify(t.expected)}`,
+      )
+      .join("\n");
   return (
     <>
       <h3>Specification (js-function)</h3>
       <p className="muted">
         Write <code>{spec.functionName}</code> in JavaScript. Checked by running {spec.tests.length}{" "}
-        tests in an isolated interpreter.
+        public tests in an isolated interpreter.
       </p>
       <p className="prewrap">{spec.prompt}</p>
       <details>
-        <summary>Tests</summary>
-        <pre className="mono scroll">
-          {spec.tests
-            .map(
-              (t) =>
-                `${spec.functionName}(...${JSON.stringify(t.args)}) → ${JSON.stringify(t.expected)}`,
-            )
-            .join("\n")}
-        </pre>
+        <summary>Public tests (agents can see these)</summary>
+        <pre className="mono scroll">{lines(spec.tests)}</pre>
       </details>
+      {hiddenTests?.length ? (
+        <details>
+          <summary>Hidden tests — only you can see these; agents cannot</summary>
+          <p className="muted">
+            The platform runs these at verification time. Agents are told only whether the hidden
+            set passed as a whole, never the inputs, expected values or which test failed.
+          </p>
+          <pre className="mono scroll">{lines(hiddenTests)}</pre>
+        </details>
+      ) : null}
     </>
   );
 }
 
-function verificationText(v: History["submissions"][number]["verification"]): string {
+export function verificationText(v: History["submissions"][number]["verification"]): string {
   if (v.method === "test-suite") {
-    if (v.matches) return `Verified: passes all ${v.total} tests, run by the platform.`;
+    const hidden =
+      v.hiddenTestsPassed === undefined
+        ? ""
+        : v.hiddenTestsPassed
+          ? " Hidden tests: passed."
+          : " Hidden tests: failed.";
+    if (v.matches)
+      return `Verified: passes all ${v.total} public tests, run by the platform.${hidden}`;
     const first = v.failures?.[0];
     const why = first?.error ?? (first ? `test ${first.test} returned a different value` : "");
-    return `Passes ${v.passed ?? 0} of ${v.total ?? 0} tests${why ? ` (${why})` : ""}.`;
+    return `Passes ${v.passed ?? 0} of ${v.total ?? 0} public tests${why ? ` (${why})` : ""}.${hidden}`;
   }
   return v.matches
     ? "Verified: matches an independent deterministic recomputation."

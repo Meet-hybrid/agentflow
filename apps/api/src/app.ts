@@ -300,9 +300,10 @@ export function buildApp({ config, db, chain }: AppDeps) {
   );
 
   app.post("/tasks", async (req, reply) => {
-    const task = await createTask(db, config, user(req), parse(createTaskRequest, req.body));
+    const client = user(req);
+    const task = await createTask(db, config, client, parse(createTaskRequest, req.body));
     reply.status(201);
-    return taskView(config, task, { includeSpec: true });
+    return taskView(config, task, { includeSpec: true, viewer: client });
   });
 
   app.get("/tasks/:id", async (req) => {
@@ -310,7 +311,7 @@ export function buildApp({ config, db, chain }: AppDeps) {
     const who = req.principal;
     if (task.status === "draft" && !(who?.kind === "user" && who.id === task.client_id))
       throw notFound("task");
-    return taskView(config, task, { includeSpec: true });
+    return taskView(config, task, { includeSpec: true, viewer: who });
   });
 
   app.get("/tasks/:id/history", async (req) => {
@@ -326,19 +327,21 @@ export function buildApp({ config, db, chain }: AppDeps) {
     return history;
   });
 
-  app.post("/tasks/:id/cancel", async (req) =>
-    taskView(config, await cancelDraft(db, user(req), parse(idParams, req.params).id), {
+  app.post("/tasks/:id/cancel", async (req) => {
+    const client = user(req);
+    return taskView(config, await cancelDraft(db, client, parse(idParams, req.params).id), {
       includeSpec: true,
-    }),
-  );
+      viewer: client,
+    });
+  });
 
   app.post(
     "/tasks/:id/sync",
     { config: { rateLimit: { max: 30, timeWindow: "1 minute" } } },
     async (req) => {
-      anyone(req);
+      const who = anyone(req);
       const task = await syncTask(db, chain, parse(idParams, req.params).id);
-      return taskView(config, task, { includeSpec: true });
+      return taskView(config, task, { includeSpec: true, viewer: who });
     },
   );
 
@@ -352,11 +355,13 @@ export function buildApp({ config, db, chain }: AppDeps) {
     listApplications(db, anyone(req), parse(idParams, req.params).id),
   );
 
-  app.post("/tasks/:id/start", async (req) =>
-    taskView(config, await startTask(db, agent(req), parse(idParams, req.params).id), {
+  app.post("/tasks/:id/start", async (req) => {
+    const who = agent(req);
+    return taskView(config, await startTask(db, who, parse(idParams, req.params).id), {
       includeSpec: true,
-    }),
-  );
+      viewer: who,
+    });
+  });
 
   app.post("/tasks/:id/runs", async (req, reply) => {
     await recordRun(

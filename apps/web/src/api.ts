@@ -1,4 +1,4 @@
-import type { TaskSpec } from "@agentflow/shared";
+import type { JsTestCase, TaskSpec } from "@agentflow/shared";
 
 /** Fetch wrapper for the AgentFlow API. */
 const BASE = (import.meta.env.VITE_API_URL as string | undefined) ?? "http://127.0.0.1:8787";
@@ -55,6 +55,8 @@ export interface Task {
   acceptanceCriteria: string;
   taskType: string;
   spec?: TaskSpec;
+  /** js-function hidden tests; the API only returns these to the client. */
+  hiddenTests?: JsTestCase[];
   specSha256: string;
   status: string;
   reward: { asset: string; assetContract: string; amount: string; baseUnits: string };
