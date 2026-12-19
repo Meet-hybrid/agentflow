@@ -441,6 +441,11 @@ export async function createSubmission(
       parsedOutput.error.issues.map((i) => ({ path: i.path.join("."), message: i.message })),
     );
   }
+  // Artifacts to attach must be this agent's own unattached uploads for this
+  // task; re-checked under lock in the transaction below.
+  const artifactSha256 = await submissionArtifactHashes(db, taskId, agent.id, req.artifactIds);
+  checkEvidenceArtifactHashes(req, artifactSha256);
+
   const output = parsedOutput.data;
   const outputSha256 = await hashJson(output);
   if (outputSha256 !== req.evidence.outputSha256) {
@@ -458,6 +463,8 @@ export async function createSubmission(
     if (req.evidence.specSha256 !== task.spec_sha256) {
       throw badRequest("evidence.specSha256 does not match the task specification");
     }
+    const hashes = await submissionArtifactHashes(tx, taskId, agent.id, req.artifactIds, true);
+    checkEvidenceArtifactHashes(req, hashes);
 
     const { rows: prev } = await tx.query<{ attempt: number }>(
       "select coalesce(max(attempt), 0) as attempt from submissions where task_id = $1",
@@ -485,20 +492,72 @@ export async function createSubmission(
         attempt,
         req.idempotencyKey,
         output,
-        req.evidence,
+        // The stored evidence always names the attached artifacts' hashes,
+        // computed from the artifact rows rather than trusted from the agent.
+        { ...req.evidence, artifactSha256: hashes },
         outputSha256,
         digest,
         verification,
       ],
     );
+    const submission = rows[0] as { id: string };
+    if (req.artifactIds.length) {
+      await tx.query("update artifacts set submission_id = $1 where id = any($2::uuid[])", [
+        submission.id,
+        req.artifactIds,
+      ]);
+    }
     await recordEvent(tx, {
       taskId,
       actor: { type: "agent", id: agent.id },
       action: "submission_received",
-      detail: { attempt, matches: verification.matches },
+      detail: { attempt, matches: verification.matches, artifactSha256: hashes },
     });
     return rows[0];
   });
+}
+
+/**
+ * Hashes of the artifacts a submission attaches, in request order. Every id
+ * must name an artifact this agent uploaded for this task that is not already
+ * attached to a submission; anything else is refused, so a submission can
+ * never claim the client's files or another task's.
+ */
+async function submissionArtifactHashes(
+  q: Db | Tx,
+  taskId: string,
+  agentId: string,
+  artifactIds: string[],
+  lock = false,
+): Promise<string[]> {
+  if (!artifactIds.length) return [];
+  const { rows } = await q.query<{ id: string; sha256: string }>(
+    `select id, sha256 from artifacts
+     where id = any($1::uuid[]) and task_id = $2 and uploader_agent_id = $3
+       and submission_id is null ${lock ? "for update" : ""}`,
+    [artifactIds, taskId, agentId],
+  );
+  const byId = new Map(rows.map((r) => [r.id, r.sha256]));
+  const hashes = artifactIds.map((id) => byId.get(id));
+  if (hashes.some((h) => h === undefined)) {
+    throw badRequest(
+      "artifactIds must name artifacts this agent uploaded for this task that are not attached to a submission",
+    );
+  }
+  return hashes as string[];
+}
+
+function checkEvidenceArtifactHashes(
+  req: z.infer<typeof submissionRequest>,
+  artifactSha256: string[],
+) {
+  const claimed = req.evidence.artifactSha256;
+  if (
+    claimed !== undefined &&
+    (claimed.length !== artifactSha256.length || claimed.some((h, i) => h !== artifactSha256[i]))
+  ) {
+    throw badRequest("evidence.artifactSha256 does not match the attached artifacts");
+  }
 }
 
 /** Hard limit for running a js-function submission's tests. */

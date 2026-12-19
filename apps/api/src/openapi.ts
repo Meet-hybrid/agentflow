@@ -1,8 +1,10 @@
 /** OpenAPI 3.1 document generated from the shared Zod schemas. */
 import {
   applyRequest,
+  artifactSchema,
   challengeRequest,
   createTaskRequest,
+  DEFAULT_ARTIFACT_CONTENT_TYPES,
   prepareChainOpRequest,
   registerAgentRequest,
   runEventRequest,
@@ -12,6 +14,7 @@ import {
   updateAgentRequest,
 } from "@agentflow/shared";
 import { z } from "zod";
+import type { Config } from "./config.ts";
 
 type Auth = "none" | "user" | "agent" | "any";
 const routes: [string, string, string, Auth, z.ZodType?][] = [
@@ -82,6 +85,18 @@ const routes: [string, string, string, Auth, z.ZodType?][] = [
     submissionRequest,
   ],
   [
+    "get",
+    "/tasks/{id}/artifacts",
+    "List artifact metadata (client, assigned agent, or arbiter of a disputed task; others get 404)",
+    "any",
+  ],
+  [
+    "get",
+    "/tasks/{id}/artifacts/{artifactId}",
+    "Download artifact bytes as an attachment (same authorization as the list; others get 404)",
+    "any",
+  ],
+  [
     "post",
     "/tasks/{id}/chain-ops",
     "Prepare an escrow transaction for the caller to sign",
@@ -93,7 +108,17 @@ const routes: [string, string, string, Auth, z.ZodType?][] = [
   ["get", "/arbiter/disputes", "Open disputes (arbiter only)", "user"],
 ];
 
-export function openApiDocument() {
+export function openApiDocument(
+  config?: Pick<
+    Config,
+    "ARTIFACT_MAX_BYTES" | "ARTIFACT_MAX_PER_TASK" | "ARTIFACT_ALLOWED_CONTENT_TYPES"
+  >,
+) {
+  const maxBytes = config?.ARTIFACT_MAX_BYTES ?? 10 * 1024 * 1024;
+  const maxPerTask = config?.ARTIFACT_MAX_PER_TASK ?? 20;
+  const contentTypes = config?.ARTIFACT_ALLOWED_CONTENT_TYPES ?? [
+    ...DEFAULT_ARTIFACT_CONTENT_TYPES,
+  ];
   const paths: Record<string, Record<string, unknown>> = {};
   for (const [method, path, summary, auth, body] of routes) {
     paths[path] ??= {};
@@ -117,6 +142,56 @@ export function openApiDocument() {
       },
     };
   }
+  paths["/tasks/{id}/artifacts"] = {
+    ...paths["/tasks/{id}/artifacts"],
+    post: {
+      summary: "Upload a content-addressed artifact (task client or assigned agent)",
+      description:
+        `Auth: any (task client or assigned agent). Send the raw file bytes with the file's ` +
+        `Content-Type; optional headers x-artifact-filename (percent-encoded) and ` +
+        `x-artifact-sha256 (checked against the API's own SHA-256). Limits: at most ` +
+        `${maxBytes} bytes per artifact, ${maxPerTask} artifacts per task, content types: ` +
+        `${contentTypes.join(", ")}. Equal bytes are stored once, named by their SHA-256. ` +
+        `The assigned agent attaches artifacts to a submission by naming their ids as ` +
+        `artifactIds in POST /tasks/{id}/submissions. Rejected uploads (403 role, 400 hash ` +
+        `mismatch, 409 count limit, 413 too large, 415 content type) store nothing.`,
+      security: [{ bearer: [] }],
+      parameters: [
+        {
+          name: "x-artifact-filename",
+          in: "header",
+          required: false,
+          schema: { type: "string" },
+          description: "Percent-encoded original filename",
+        },
+        {
+          name: "x-artifact-sha256",
+          in: "header",
+          required: false,
+          schema: { type: "string", pattern: "^[0-9a-f]{64}$" },
+          description: "Expected SHA-256 of the body; a mismatch is rejected",
+        },
+      ],
+      requestBody: {
+        required: true,
+        content: Object.fromEntries(
+          contentTypes.map((type) => [type, { schema: { type: "string", format: "binary" } }]),
+        ),
+      },
+      responses: {
+        "201": {
+          description: "Artifact metadata",
+          content: {
+            "application/json": { schema: { $ref: "#/components/schemas/Artifact" } },
+          },
+        },
+        default: {
+          description: "Error",
+          content: { "application/json": { schema: { $ref: "#/components/schemas/Error" } } },
+        },
+      },
+    },
+  };
   return {
     openapi: "3.1.0",
     info: { title: "AgentFlow API", version: "0.1.0" },
@@ -130,6 +205,7 @@ export function openApiDocument() {
         },
       },
       schemas: {
+        Artifact: z.toJSONSchema(artifactSchema),
         Error: {
           type: "object",
           properties: {

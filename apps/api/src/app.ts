@@ -1,3 +1,4 @@
+import { createReadStream } from "node:fs";
 import {
   applyRequest,
   challengeRequest,
@@ -30,8 +31,23 @@ import {
 } from "./auth.ts";
 import type { Config } from "./config.ts";
 import { type Db, isUniqueViolation } from "./db/pool.ts";
-import { ApiError, badRequest, conflict, forbidden, notFound, unauthorized } from "./errors.ts";
+import {
+  ApiError,
+  badRequest,
+  conflict,
+  forbidden,
+  notFound,
+  unauthorized,
+  unsupportedMediaType,
+} from "./errors.ts";
 import { openApiDocument } from "./openapi.ts";
+import {
+  artifactForDownload,
+  contentDisposition,
+  listArtifacts,
+  safeDownloadContentType,
+  uploadArtifact,
+} from "./services/artifacts.ts";
 import {
   type ChainGateway,
   getOp,
@@ -96,8 +112,61 @@ export function buildApp({ config, db, chain }: AppDeps) {
     networkPassphrase: config.STELLAR_NETWORK_PASSPHRASE,
   };
 
+  // Artifact uploads are raw bytes in the file's own content type, which can
+  // collide with the JSON/text parsers (a .json or .txt artifact). Parse the
+  // allowlisted types (and anything else, so it can be refused with 415) as
+  // buffers up to the artifact limit, and restore the usual JSON/text
+  // behaviour for every other route. JSON request bodies stay capped at the
+  // global 1 MiB bodyLimit.
+  const isArtifactUpload = (req: FastifyRequest) =>
+    req.method === "POST" && /^\/tasks\/[^/]+\/artifacts(?:\?.*)?$/.test(req.url);
+  const rawBody =
+    (contentType: string) =>
+    (req: FastifyRequest, body: Buffer, done: (err: Error | null, value?: unknown) => void) => {
+      if (isArtifactUpload(req)) return done(null, body);
+      if (body.length > 1024 * 1024) {
+        return done(Object.assign(new Error("request body too large"), { statusCode: 413 }));
+      }
+      if (contentType === "application/json") {
+        try {
+          return done(null, body.length ? JSON.parse(body.toString("utf8")) : {});
+        } catch {
+          return done(Object.assign(new Error("invalid JSON body"), { statusCode: 400 }));
+        }
+      }
+      if (contentType.startsWith("text/")) return done(null, body.toString("utf8"));
+      return done(
+        Object.assign(new Error(`unsupported content type ${contentType}`), { statusCode: 415 }),
+      );
+    };
+  for (const contentType of new Set([
+    ...config.ARTIFACT_ALLOWED_CONTENT_TYPES,
+    "application/json",
+    "text/plain",
+  ])) {
+    app.addContentTypeParser(
+      contentType,
+      { parseAs: "buffer", bodyLimit: Math.max(config.ARTIFACT_MAX_BYTES, 1024 * 1024) },
+      rawBody(contentType),
+    );
+  }
+  app.addContentTypeParser(
+    "*",
+    { parseAs: "buffer", bodyLimit: config.ARTIFACT_MAX_BYTES },
+    (req, body, done) => {
+      if (isArtifactUpload(req)) return done(null, body);
+      const type = req.headers["content-type"]?.split(";")[0]?.trim() ?? "unknown";
+      done(Object.assign(new Error(`unsupported content type ${type}`), { statusCode: 415 }));
+    },
+  );
+
   app.register(helmet);
-  app.register(cors, { origin: [config.WEB_ORIGIN], methods: ["GET", "POST", "PATCH", "DELETE"] });
+  app.register(cors, {
+    origin: [config.WEB_ORIGIN],
+    methods: ["GET", "POST", "PATCH", "DELETE"],
+    allowedHeaders: ["authorization", "content-type", "x-artifact-filename", "x-artifact-sha256"],
+    exposedHeaders: ["content-disposition", "content-length"],
+  });
   app.register(rateLimit, {
     max: 300,
     timeWindow: "1 minute",
@@ -129,6 +198,16 @@ export function buildApp({ config, db, chain }: AppDeps) {
           .status(err.status)
           .send({ error: { code: err.code, message: err.message, details: err.details } });
       }
+      if (err.statusCode === 413) {
+        return reply
+          .status(413)
+          .send({ error: { code: "PAYLOAD_TOO_LARGE", message: err.message } });
+      }
+      if (err.statusCode === 415) {
+        return reply
+          .status(415)
+          .send({ error: { code: "UNSUPPORTED_MEDIA_TYPE", message: err.message } });
+      }
       if (err.statusCode === 429) {
         return reply.status(429).send({ error: { code: "RATE_LIMITED", message: err.message } });
       }
@@ -155,9 +234,14 @@ export function buildApp({ config, db, chain }: AppDeps) {
     escrowContractId: config.ESCROW_CONTRACT_ID,
     arbiter: config.ARBITER_ADDRESS,
     assets: config.ASSETS,
+    artifacts: {
+      maxBytes: config.ARTIFACT_MAX_BYTES,
+      maxPerTask: config.ARTIFACT_MAX_PER_TASK,
+      contentTypes: config.ARTIFACT_ALLOWED_CONTENT_TYPES,
+    },
   }));
 
-  app.get("/openapi.json", async () => openApiDocument());
+  app.get("/openapi.json", async () => openApiDocument(config));
 
   // ----- Auth -----------------------------------------------------------------
 
@@ -383,6 +467,49 @@ export function buildApp({ config, db, chain }: AppDeps) {
     );
     reply.status(201);
     return submission;
+  });
+
+  // ----- Artifacts --------------------------------------------------------------
+
+  app.post(
+    "/tasks/:id/artifacts",
+    { config: { rateLimit: { max: 60, timeWindow: "1 minute" } } },
+    async (req, reply) => {
+      const who = anyone(req);
+      if (!Buffer.isBuffer(req.body)) {
+        throw unsupportedMediaType("send the file bytes as the request body");
+      }
+      const artifact = await uploadArtifact(db, config, who, parse(idParams, req.params).id, {
+        body: req.body,
+        contentType: req.headers["content-type"],
+        filename: req.headers["x-artifact-filename"],
+        providedSha256: req.headers["x-artifact-sha256"],
+      });
+      reply.status(201);
+      return artifact;
+    },
+  );
+
+  app.get("/tasks/:id/artifacts", async (req) =>
+    listArtifacts(db, config, anyone(req), parse(idParams, req.params).id),
+  );
+
+  app.get("/tasks/:id/artifacts/:artifactId", async (req, reply) => {
+    const { id, artifactId } = parse(z.object({ id: uuid, artifactId: uuid }), req.params);
+    const { artifact, filePath } = await artifactForDownload(
+      db,
+      config,
+      anyone(req),
+      id,
+      artifactId,
+    );
+    reply
+      .header("content-type", safeDownloadContentType(artifact.contentType))
+      .header("content-disposition", contentDisposition(artifact.filename))
+      .header("content-length", artifact.sizeBytes)
+      .header("x-content-type-options", "nosniff")
+      .header("cache-control", "private, no-store");
+    return reply.send(createReadStream(filePath));
   });
 
   // ----- Chain operations -------------------------------------------------------

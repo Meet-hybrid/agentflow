@@ -28,6 +28,9 @@ secrets/
 .idea/
 .devcontainer/
 
+# Local artifact store (ARTIFACT_DIR default)
+.agentflow/
+
 # OS / logs
 .DS_Store
 Thumbs.db

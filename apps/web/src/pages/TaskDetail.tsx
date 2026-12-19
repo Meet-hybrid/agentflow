@@ -1,7 +1,21 @@
-import type { JsFunctionSpec, JsTestCase } from "@agentflow/shared";
-import { useCallback, useEffect, useState } from "react";
+import {
+  DEFAULT_ARTIFACT_CONTENT_TYPES,
+  type JsFunctionSpec,
+  type JsTestCase,
+} from "@agentflow/shared";
+import { useCallback, useEffect, useRef, useState } from "react";
 import { useParams } from "react-router";
-import { api, type Task } from "../api.ts";
+import {
+  type Artifact,
+  type ArtifactLimits,
+  api,
+  downloadArtifact,
+  formatBytes,
+  listArtifacts,
+  type Task,
+  uploadArtifact,
+  validateArtifactFile,
+} from "../api.ts";
 import {
   Empty,
   ErrorBox,
@@ -47,6 +61,7 @@ interface History {
       | { language: "javascript"; code: string };
     output_sha256: string;
     digest: string;
+    evidence?: { artifactSha256?: string[] };
     verification: {
       matches: boolean;
       expectedOutputSha256?: string;
@@ -217,6 +232,10 @@ export function TaskDetail() {
           reload={history.reload}
           network={network}
         />
+      )}
+
+      {(role === "client" || (role === "arbiter" && task.status === "disputed")) && (
+        <Artifacts task={task} role={role} limits={config.artifacts} />
       )}
 
       <Submissions history={history.data} />
@@ -416,6 +435,124 @@ function Actions({
   );
 }
 
+function Artifacts({
+  task,
+  role,
+  limits: configured,
+}: {
+  task: Task;
+  role: string;
+  limits?: ArtifactLimits;
+}) {
+  const limits: ArtifactLimits = configured ?? {
+    maxBytes: 10 * 1024 * 1024,
+    maxPerTask: 20,
+    contentTypes: [...DEFAULT_ARTIFACT_CONTENT_TYPES],
+  };
+  const artifacts = useAsync(() => listArtifacts(task.id), [task.id]);
+  const [file, setFile] = useState<File | null>(null);
+  const [progress, setProgress] = useState<number | null>(null);
+  const [error, setError] = useState<string | null>(null);
+  const [downloading, setDownloading] = useState<string | null>(null);
+  const input = useRef<HTMLInputElement>(null);
+  const uploading = progress !== null;
+
+  const upload = async () => {
+    if (!file) return;
+    const invalid = validateArtifactFile(file, limits);
+    if (invalid) return setError(invalid);
+    if ((artifacts.data?.length ?? 0) >= limits.maxPerTask) {
+      return setError(`This task already has the maximum of ${limits.maxPerTask} artifacts.`);
+    }
+    setError(null);
+    setProgress(0);
+    try {
+      await uploadArtifact(task.id, file, setProgress);
+      setFile(null);
+      if (input.current) input.current.value = "";
+      await artifacts.reload();
+    } catch (e) {
+      setError((e as Error).message);
+    } finally {
+      setProgress(null);
+    }
+  };
+
+  const download = async (artifact: Artifact) => {
+    setError(null);
+    setDownloading(artifact.id);
+    try {
+      await downloadArtifact(task.id, artifact);
+    } catch (e) {
+      setError((e as Error).message);
+    } finally {
+      setDownloading(null);
+    }
+  };
+
+  return (
+    <section className="panel">
+      <h2>Artifacts</h2>
+      <p className="muted small">
+        Files attached to this task, stored by their SHA-256. Up to {limits.maxPerTask} per task,
+        each at most {formatBytes(limits.maxBytes)}; allowed types: {limits.contentTypes.join(", ")}
+        .{role === "arbiter" && " As arbiter of this disputed task you can download them."}
+      </p>
+      {artifacts.loading && !artifacts.data && <Loading what="Loading artifacts" />}
+      {artifacts.error && <ErrorBox message={artifacts.error} />}
+      {error && <ErrorBox message={error} />}
+      {artifacts.data?.length === 0 && <Empty>No artifacts yet.</Empty>}
+      <ul className="list">
+        {artifacts.data?.map((a) => (
+          <li key={a.id}>
+            <div>
+              <strong>{a.filename}</strong>{" "}
+              {a.submissionId && <span className="badge">submission</span>}
+              <p className="muted small">
+                {formatBytes(a.sizeBytes)} · {a.contentType} · uploaded by the {a.uploaderRole} ·{" "}
+                {fmtDate(a.createdAt)} · sha256 <span className="mono">{short(a.sha256, 10)}</span>
+              </p>
+            </div>
+            <button
+              type="button"
+              className="ghost"
+              onClick={() => void download(a)}
+              disabled={downloading === a.id}
+            >
+              {downloading === a.id ? "Downloading…" : "Download"}
+            </button>
+          </li>
+        ))}
+      </ul>
+      {role === "client" && (
+        <div className="artifact-upload">
+          <label>
+            Attach a file to this task
+            <input
+              ref={input}
+              type="file"
+              accept={limits.contentTypes.join(",")}
+              disabled={uploading}
+              onChange={(e) => {
+                setFile(e.target.files?.[0] ?? null);
+                setError(null);
+              }}
+            />
+          </label>
+          <button type="button" onClick={() => void upload()} disabled={!file || uploading}>
+            {uploading ? "Uploading…" : "Upload artifact"}
+          </button>
+          {progress !== null && (
+            <p role="status" aria-live="polite">
+              <progress value={progress} max={100} /> {progress}%
+            </p>
+          )}
+        </div>
+      )}
+    </section>
+  );
+}
+
 /**
  * Public spec for everyone; `hiddenTests` is only ever present in the API
  * response for the task's client, and is marked as invisible to agents.
@@ -495,6 +632,17 @@ function Submissions({ history }: { history: History }) {
           <p className="muted small">
             Output sha256 <span className="mono">{short(s.output_sha256, 10)}</span> · on-chain
             evidence <span className="mono">{short(s.digest, 10)}</span>
+            {s.evidence?.artifactSha256?.length ? (
+              <>
+                {" "}
+                · artifacts{" "}
+                {s.evidence.artifactSha256.map((h) => (
+                  <span key={h} className="mono">
+                    {short(h, 10)}{" "}
+                  </span>
+                ))}
+              </>
+            ) : null}
           </p>
           {s.output && "code" in s.output ? (
             <pre className="mono scroll">{s.output.code}</pre>

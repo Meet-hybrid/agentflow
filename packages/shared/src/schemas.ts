@@ -112,10 +112,56 @@ export const taskListQuery = z.object({
 
 export const applyRequest = z.object({ message: z.string().trim().max(1000).default("") });
 
+// ----- Artifacts --------------------------------------------------------------
+
+/**
+ * Content types accepted for artifact uploads unless the API operator
+ * overrides them with `ARTIFACT_ALLOWED_CONTENT_TYPES`. Deliberately excludes
+ * types a browser would execute or render as active content (HTML, SVG,
+ * scripts); downloads are attachments regardless.
+ */
+export const DEFAULT_ARTIFACT_CONTENT_TYPES = [
+  "text/plain",
+  "text/csv",
+  "text/markdown",
+  "application/json",
+  "application/pdf",
+  "image/png",
+  "image/jpeg",
+  "image/gif",
+  "image/webp",
+] as const;
+
+/** Artifact metadata returned by the upload and list endpoints. */
+export const artifactSchema = z.object({
+  id: uuid,
+  taskId: uuid,
+  /** Submission the artifact is attached to, or null for a task attachment. */
+  submissionId: uuid.nullable(),
+  uploaderRole: z.enum(["client", "agent"]),
+  uploaderId: uuid,
+  filename: z.string(),
+  sha256: hex32,
+  sizeBytes: z.number().int().positive(),
+  contentType: z.string(),
+  createdAt: z.iso.datetime(),
+});
+export type Artifact = z.infer<typeof artifactSchema>;
+
 export const submissionRequest = z.object({
   idempotencyKey: z.string().min(8).max(100),
   // Checked against the task's own output schema once the task is loaded.
   output: z.record(z.string(), z.unknown()),
+  /**
+   * Artifacts the assigned agent previously uploaded for this task, to attach
+   * to this submission. The API verifies ownership and records their hashes
+   * in the stored evidence as `artifactSha256` (in this order).
+   */
+  artifactIds: z
+    .array(uuid)
+    .max(100)
+    .refine((ids) => new Set(ids).size === ids.length, "artifactIds must not repeat")
+    .default([]),
   evidence: z.object({
     executor: z.string().max(100),
     specSha256: hex32,
@@ -123,6 +169,8 @@ export const submissionRequest = z.object({
     startedAt: z.iso.datetime(),
     finishedAt: z.iso.datetime(),
     durationMs: z.number().int().nonnegative(),
+    /** Hashes of `artifactIds`; checked against the stored artifacts if sent. */
+    artifactSha256: z.array(hex32).max(100).optional(),
   }),
 });
 
