@@ -156,6 +156,65 @@ differences exist but `--fix` was not passed, and code 2 on a fatal error.
   transaction-locked update that will not race with the worker's own syncs.
 - Running it twice in a row is safe: the second pass will find nothing to do.
 
+## Database backup, restore, and verification
+
+PostgreSQL holds tasks, applications, submissions, `chain_ops`, and history.
+Use the operations scripts under `scripts/` to take verified backups, restore
+safely, and audit live consistency. All commands read connection settings from
+`DATABASE_URL` (or standard `PG*` variables) and redact connection URLs and
+passwords from output and errors.
+
+### Backup
+
+```bash
+DATABASE_URL=postgres://... bash scripts/db-backup.sh
+# Or choose an explicit output file:
+DATABASE_URL=postgres://... bash scripts/db-backup.sh --output /var/backups/agentflow/2026-12-19.dump
+```
+
+Creates a compressed custom-format dump (`*.dump`, mode `600`) and a companion
+`*.manifest.json` listing the UTC timestamp, database name, applied migration
+version, core table row counts, and SHA-256 checksum of the dump. Existing
+files are never overwritten.
+
+### Restore
+
+```bash
+# Restore into an empty database:
+DATABASE_URL=postgres://... bash scripts/db-restore.sh --dump /var/backups/agentflow/2026-12-19.dump
+
+# Overwrite a non-empty database (requires explicit --force and interactive confirmation,
+# or --yes in non-interactive automation):
+DATABASE_URL=postgres://... bash scripts/db-restore.sh --dump /var/backups/agentflow/2026-12-19.dump --force
+```
+
+Safety rules:
+
+- Verifies the manifest JSON and dump SHA-256 hash before touching the database.
+- Refuses to restore into a database that already contains tables unless
+  `--force` is supplied (and prompts for confirmation unless `--yes` is passed).
+- Restores inside a single transaction (`pg_restore --single-transaction --exit-on-error`)
+  so failures on a fresh database leave no partial data.
+- Runs pending SQL migrations (`apps/api/src/db/migrate-cli.ts`) after restore.
+- After restoring, run `pnpm --filter @agentflow/api reconcile` to align any
+  transactions confirmed on-chain since the backup was taken.
+
+### Verification
+
+```bash
+# Check dump readability and SHA-256 against its manifest (no DB required):
+bash scripts/db-verify.sh --dump /var/backups/agentflow/2026-12-19.dump
+
+# Also check that a restored database matches manifest tables, row counts, and migration version:
+DATABASE_URL=postgres://... bash scripts/db-verify.sh --dump /var/backups/agentflow/2026-12-19.dump --check-db
+
+# Audit a live database for missing migrations, orphaned chain_ops, and task/history status drift:
+DATABASE_URL=postgres://... bash scripts/db-verify.sh --live
+```
+
+Each check exits `0` when consistent and non-zero with a diagnostic reason on
+any mismatch.
+
 ## Production notes
 
 Not production-ready: no audit, single-key arbiter, testnet only. Before mainnet: an independent audit, a multisig arbiter, a secrets manager for the SEP-10 key, TLS termination and a reverse proxy (set `trustProxy` accordingly), monitoring of the worker and RPC, and backups.

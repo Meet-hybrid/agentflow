@@ -16,6 +16,10 @@ bash scripts/db.sh up        # Postgres 16 on 127.0.0.1:55432 (databases: agentf
 | `pnpm contract:test` | contract unit tests |
 | `pnpm contract:build` | WASM build |
 | `pnpm db:migrate` | apply SQL migrations (the API also migrates on start) |
+| `bash scripts/db-backup.sh` | create a compressed Postgres backup + SHA-256 manifest |
+| `bash scripts/db-restore.sh --dump PATH` | verify manifest hash, restore atomically, and run pending migrations |
+| `bash scripts/db-verify.sh --dump PATH [--check-db]` / `--live` | verify backup integrity or live DB consistency |
+| `bash scripts/test-db-tools.sh` | end-to-end test suite for backup, restore, and verify commands |
 
 Database migrations live in `apps/api/src/db/migrations/` and are applied in filename order inside an advisory lock. Add a new numbered file; never edit an applied one.
 
