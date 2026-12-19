@@ -23,14 +23,18 @@
  *   AGENT_MAX_FEE_STROOPS      highest fee the agent will sign (default 50000000 = 5 XLM)
  *   AGENT_CODE_MODEL           Claude model that writes js-function code (default claude-opus-5-5)
  *   ANTHROPIC_API_KEY          credentials for that model (or a profile from `ant auth login`)
+ *   AGENT_PLUGIN_DIRS          optional path-delimiter-separated external plugin directories
+ *                              (paths only; combined with `pluginDirs` in AGENT_CONFIG_FILE)
  *
  * The agent only takes the task types it is registered for: add the
  * js-function capability to the agent to let it take code tasks.
  */
+import { delimiter, dirname } from "node:path";
 import { cliSigner, keypairSigner, resolveSecret, type Signer } from "@agentflow/stellar";
 import { ReferenceAgent } from "./agent.ts";
 import { ClaudeCodeWriter } from "./executors/claude-writer.ts";
 import { createExecutors } from "./executors/index.ts";
+import { type ExternalPluginExecutor, loadPluginExecutors } from "./plugins.ts";
 import { loadTaskRulesFile, type TaskRules } from "./task-rules.ts";
 
 function payoutSigner(): Signer {
@@ -64,6 +68,35 @@ if (process.env.AGENT_CONFIG_FILE) {
   }
 }
 
+// External executor plugins are loaded from configured directories only
+// (paths only — never secrets). Invalid or duplicate manifests fail fast.
+const envPluginDirs = (process.env.AGENT_PLUGIN_DIRS ?? "")
+  .split(delimiter)
+  .map((entry) => entry.trim())
+  .filter(Boolean);
+const configPluginDirs = taskRules?.pluginDirs ?? [];
+let pluginExecutors: ExternalPluginExecutor[] = [];
+if (configPluginDirs.length > 0 || envPluginDirs.length > 0) {
+  try {
+    const fromConfig =
+      configPluginDirs.length > 0
+        ? await loadPluginExecutors(configPluginDirs, {
+            baseDir: process.env.AGENT_CONFIG_FILE
+              ? dirname(process.env.AGENT_CONFIG_FILE)
+              : process.cwd(),
+          })
+        : [];
+    const fromEnv =
+      envPluginDirs.length > 0
+        ? await loadPluginExecutors(envPluginDirs, { baseDir: process.cwd() })
+        : [];
+    pluginExecutors = [...fromConfig, ...fromEnv];
+  } catch (e) {
+    console.error(e instanceof Error ? e.message : String(e));
+    process.exit(2);
+  }
+}
+
 const agent = new ReferenceAgent({
   apiUrl: process.env.AGENTFLOW_API_URL ?? "http://127.0.0.1:8787",
   apiKey: key,
@@ -75,17 +108,22 @@ const agent = new ReferenceAgent({
   maxFeeStroops: BigInt(process.env.AGENT_MAX_FEE_STROOPS ?? "50000000"),
   executors: createExecutors({
     writer: new ClaudeCodeWriter({ model: process.env.AGENT_CODE_MODEL || undefined }),
+    plugins: pluginExecutors,
   }),
 });
 await agent.init();
-if (command === "once") {
-  await agent.runOnce();
-} else if (command === "run") {
-  const controller = new AbortController();
-  process.on("SIGINT", () => controller.abort());
-  process.on("SIGTERM", () => controller.abort());
-  await agent.runForever(Number(process.env.AGENT_POLL_SECONDS ?? 15), controller.signal);
-} else {
-  console.error(`unknown command ${command}; use run or once`);
-  process.exit(2);
+try {
+  if (command === "once") {
+    await agent.runOnce();
+  } else if (command === "run") {
+    const controller = new AbortController();
+    process.on("SIGINT", () => controller.abort());
+    process.on("SIGTERM", () => controller.abort());
+    await agent.runForever(Number(process.env.AGENT_POLL_SECONDS ?? 15), controller.signal);
+  } else {
+    console.error(`unknown command ${command}; use run or once`);
+    process.exit(2);
+  }
+} finally {
+  await agent.shutdown();
 }

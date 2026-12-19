@@ -9,11 +9,43 @@
  * Node 22's permission model does not restrict network access; executors
  * shipped here never open connections.
  */
-import { spawn } from "node:child_process";
+import { type ChildProcess, spawn } from "node:child_process";
 import { fileURLToPath } from "node:url";
 
 export const CODE_ROOT = fileURLToPath(new URL("../../../", import.meta.url));
 const MAX_OUTPUT_BYTES = 8 * 1024 * 1024;
+
+/**
+ * Returns true when this Node runtime supports the `--permission` flag.
+ */
+export function supportsNodePermissionModel(): boolean {
+  if (process.allowedNodeEnvironmentFlags?.has("--permission")) return true;
+  const [major = 0, minor = 0] = process.versions.node.split(".").map((n) => Number(n));
+  return major > 22 || (major === 22 && minor >= 13);
+}
+
+/**
+ * Kills a child process and, when spawned detached on POSIX, its entire
+ * process group so grandchild processes cannot outlive a timed-out or
+ * cancelled executor.
+ */
+export function killProcessGroup(child: ChildProcess, signal: NodeJS.Signals = "SIGKILL"): void {
+  const pid = child.pid;
+  if (pid !== undefined && process.platform !== "win32") {
+    try {
+      process.kill(-pid, signal);
+      return;
+    } catch {
+      // Fall back to direct child kill if the process group is already gone
+      // or the child was not spawned as a process group leader.
+    }
+  }
+  try {
+    child.kill(signal);
+  } catch {
+    // Process already exited.
+  }
+}
 
 export class SandboxError extends Error {
   override name = "SandboxError";

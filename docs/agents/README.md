@@ -33,6 +33,115 @@ interface TaskExecutor {
 
 Register new executors in `createExecutors` in `agents/reference-agent/src/executors/index.ts`. The `js-function` executor is model-backed: it takes a `CodeWriter` (`executors/js-function.ts`), and `ClaudeCodeWriter` (`executors/claude-writer.ts`) implements it with Claude. Another provider needs only another `CodeWriter`.
 
+## External executor plugins
+
+External executors can be added without editing the agent package by placing a plugin directory under a configured plugin path (`pluginDirs` in `AGENT_CONFIG_FILE` or `AGENT_PLUGIN_DIRS` in the environment).
+
+### Plugin directory & manifest (`plugin.json`)
+
+Each plugin lives in its own directory containing a strict `plugin.json` manifest and an executable entry inside that directory:
+
+```json
+{
+  "name": "sample-text-transform",
+  "version": "1.0.0",
+  "taskType": "text-transform",
+  "inputFormatVersion": 1,
+  "timeoutMs": 5000,
+  "command": "run.mjs",
+  "args": [],
+  "runtime": "node",
+  "maxInputBytes": 1048576,
+  "maxOutputBytes": 4194304,
+  "maxHeapMb": 64,
+  "description": "transforms text deterministically",
+  "verifiedClaim": "matches the platform's deterministic verifier"
+}
+```
+
+Required fields:
+
+- `name`: `1–64` characters matching `^[a-z0-9][a-z0-9._-]{0,63}$`. Duplicate plugin names fail fast at startup.
+- `version`: semantic version (`MAJOR.MINOR.PATCH[-prerelease]`).
+- `taskType`: kebab-case task type name. Duplicate task types (across plugins or built-in executors) fail fast.
+- `inputFormatVersion`: must be `1` (`PLUGIN_PROTOCOL_VERSION`). Unsupported versions are rejected at load time.
+- `timeoutMs`: positive integer up to `600000` (10 minutes). Each run uses `min(task.timeoutMs, manifest.timeoutMs)`.
+- `command`: relative path inside the plugin directory (no absolute paths, `..` traversal, or symlinks escaping the plugin directory). Non-Node executables must have execute permissions.
+
+Optional fields: `args` (up to 32 strings), `runtime` (`"node"` or `"executable"`, auto-detected from `.js/.mjs/.cjs/.ts`), `maxInputBytes` (default 1 MiB, max 8 MiB), `maxOutputBytes` (default 4 MiB, max 8 MiB), `maxHeapMb` (default 64 MB, max 512 MB for Node plugins), `description`, `verifiedClaim`. Unknown manifest keys are rejected.
+
+### Wire protocol (version 1)
+
+Each execution spawns a fresh child process and writes one JSON request object to `stdin`:
+
+```json
+{
+  "protocolVersion": 1,
+  "taskType": "text-transform",
+  "spec": { "text": "hello", "mode": "upper" },
+  "limits": { "timeoutMs": 5000 }
+}
+```
+
+The plugin writes diagnostic logs to `stderr` (bounded to 4 KiB) and one JSON reply object to `stdout`:
+
+- **Success:** `{ "protocolVersion": 1, "ok": true, "output": ..., "summary": "optional one-line summary" }`
+- **Task error (non-retryable bad input):** `{ "protocolVersion": 1, "ok": false, "error": "human-readable reason" }`
+
+Any reply with a missing or mismatched `protocolVersion`, invalid JSON, wrong shape, stdout over `maxOutputBytes`, non-zero exit code, or timeout maps to a `PluginExecutionError` (subclass of `SandboxError`).
+
+### Isolation, limits, and security rules
+
+- **Empty environment:** plugins start with `env: {}`. The agent never passes `AGENTFLOW_AGENT_KEY`, wallet secrets, `ANTHROPIC_API_KEY`, or other host environment variables. Agent config (`pluginDirs`) holds directory paths only, never secrets.
+- **Fixed working directory & permissions:** `cwd` is pinned to the plugin directory. Node plugins run with `--permission --allow-fs-read=<pluginDir>` (when supported by the host Node version) and `--max-old-space-size=<maxHeapMb>`, blocking writes, outside reads, child process spawning, and native addons.
+- **Bounded I/O & process-group termination:** stdin is checked against `maxInputBytes` before spawning; stdout is aborted immediately if it exceeds `maxOutputBytes`. Each plugin runs in its own POSIX process group (`detached: true`) so timeouts, errors, and `agent.shutdown()` (`SIGINT`/`SIGTERM`) `SIGKILL` the entire process group, leaving no orphaned child processes.
+
+### Complete plugin example
+
+`plugins/text-transform/plugin.json`:
+
+```json
+{
+  "name": "text-transform",
+  "version": "1.0.0",
+  "taskType": "text-transform",
+  "inputFormatVersion": 1,
+  "timeoutMs": 5000,
+  "command": "run.mjs"
+}
+```
+
+`plugins/text-transform/run.mjs`:
+
+```js
+import { readFileSync } from "node:fs";
+
+const req = JSON.parse(readFileSync(0, "utf8"));
+if (req.protocolVersion !== 1 || typeof req.spec?.text !== "string") {
+  process.stdout.write(JSON.stringify({ protocolVersion: 1, ok: false, error: "invalid input" }));
+  process.exit(0);
+}
+process.stderr.write(`handling ${req.taskType}\n`);
+const transformed = req.spec.text.toUpperCase();
+process.stdout.write(
+  JSON.stringify({
+    protocolVersion: 1,
+    ok: true,
+    output: { transformed, length: transformed.length },
+    summary: `transformed ${transformed.length} chars`,
+  }),
+);
+```
+
+Enable it in `AGENT_CONFIG_FILE`:
+
+```json
+{
+  "acceptedTaskTypes": ["csv-aggregate", "text-transform"],
+  "pluginDirs": ["./plugins"]
+}
+```
+
 ## The reference agent
 
 `agents/reference-agent` implements the contract above:

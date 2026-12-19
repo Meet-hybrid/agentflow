@@ -44,6 +44,8 @@ export interface TaskExecutor {
   execute(spec: unknown, opts: { timeoutMs: number }): Promise<ExecutionResult>;
   /** One line about a result, for the task's run log. */
   summarize(output: unknown): string;
+  /** Optional cleanup hook invoked when the agent shuts down. */
+  shutdown?(): Promise<void>;
 }
 
 const ENTRY = fileURLToPath(new URL("./csv-aggregate-entry.ts", import.meta.url));
@@ -96,15 +98,26 @@ export const csvAggregateExecutor: TaskExecutor = {
 
 /**
  * The executors an agent runs. With a `writer` (an AI model) the agent can
- * also take js-function tasks.
+ * also take js-function tasks. External plugin executors (loaded from
+ * configured plugin directories) can be passed via `plugins`.
  */
-export function createExecutors(opts: { writer?: CodeWriter } = {}): Record<string, TaskExecutor> {
+export function createExecutors(
+  opts: { writer?: CodeWriter; plugins?: readonly TaskExecutor[] } = {},
+): Record<string, TaskExecutor> {
   const executors: Record<string, TaskExecutor> = {
     [csvAggregateExecutor.taskType]: csvAggregateExecutor,
   };
   if (opts.writer) {
     const js = jsFunctionExecutor({ writer: opts.writer });
     executors[js.taskType] = js;
+  }
+  for (const plugin of opts.plugins ?? []) {
+    if (Object.hasOwn(executors, plugin.taskType)) {
+      throw new Error(
+        `duplicate executor for taskType "${plugin.taskType}" (${plugin.id} conflicts with ${executors[plugin.taskType]?.id})`,
+      );
+    }
+    executors[plugin.taskType] = plugin;
   }
   return executors;
 }
