@@ -266,6 +266,53 @@ fn unknown_task_is_reported() {
     );
 }
 
+#[test]
+fn batch_lookup_matches_single_reads_in_order_and_does_not_bump_ttl() {
+    use soroban_sdk::testutils::storage::Persistent as _;
+
+    let s = setup();
+    let first = s.fund(1);
+    let second = s.assigned(2);
+    let missing = tid(&s.env, 9);
+    let key = DataKey::Task(first.clone());
+    let ttl = || {
+        s.env.as_contract(&s.escrow.address, || {
+            s.env.storage().persistent().get_ttl(&key)
+        })
+    };
+    let before = ttl();
+    let ids = vec![
+        &s.env,
+        second.clone(),
+        missing,
+        first.clone(),
+        second.clone(),
+    ];
+    let tasks = s.escrow.get_tasks(&ids);
+    assert_eq!(tasks.len(), ids.len());
+    for (id, task) in ids.iter().zip(tasks.iter()) {
+        if id == tid(&s.env, 9) {
+            assert_eq!(task, None);
+        } else {
+            assert_eq!(task, Some(s.escrow.get_task(&id)));
+        }
+    }
+    assert_eq!(ttl(), before);
+}
+
+#[test]
+fn batch_lookup_enforces_limit() {
+    let s = setup();
+    let mut ids = Vec::new(&s.env);
+    assert_eq!(s.escrow.get_tasks(&ids).len(), 0);
+    for _ in 0..MAX_TASKS_PER_LOOKUP {
+        ids.push_back(tid(&s.env, 9));
+    }
+    assert_eq!(s.escrow.get_tasks(&ids).len(), MAX_TASKS_PER_LOOKUP);
+    ids.push_back(tid(&s.env, 9));
+    assert_eq!(s.escrow.try_get_tasks(&ids), Err(Ok(Error::BatchTooLarge)));
+}
+
 // ----- Happy path ------------------------------------------------------------
 
 #[test]

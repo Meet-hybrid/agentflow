@@ -12,7 +12,12 @@ import {
   updateAgentRequest,
   uuid,
 } from "@agentflow/shared";
-import { createChallenge, type Sep10Config, verifyChallenge } from "@agentflow/stellar";
+import {
+  createChallenge,
+  MAX_TASKS_PER_LOOKUP,
+  type Sep10Config,
+  verifyChallenge,
+} from "@agentflow/stellar";
 import cors from "@fastify/cors";
 import helmet from "@fastify/helmet";
 import rateLimit from "@fastify/rate-limit";
@@ -39,6 +44,7 @@ import {
   prepareOp,
   submitSigned,
   syncTask,
+  syncTasks,
 } from "./services/chain.ts";
 import {
   apply,
@@ -304,6 +310,37 @@ export function buildApp({ config, db, chain }: AppDeps) {
     reply.status(201);
     return taskView(config, task, { includeSpec: true });
   });
+
+  app.post(
+    "/tasks/sync",
+    { config: { rateLimit: { max: 30, timeWindow: "1 minute" } } },
+    async (req) => {
+      const who = anyone(req);
+      const { ids } = parse(
+        z.object({ ids: z.array(uuid).min(1).max(MAX_TASKS_PER_LOOKUP) }),
+        req.body,
+      );
+      const results = await syncTasks(db, chain, ids);
+      return {
+        results: results.map((result, index) => {
+          const id = ids[index];
+          if (result.status === "rejected") {
+            const error = result.reason;
+            return {
+              id,
+              task: null,
+              error: error instanceof ApiError ? error.code : "SYNC_FAILED",
+            };
+          }
+          const task = result.value;
+          if (task.status === "draft" && !(who.kind === "user" && who.id === task.client_id)) {
+            return { id, task: null, error: "NOT_FOUND" };
+          }
+          return { id, task: taskView(config, task, { includeSpec: true }) };
+        }),
+      };
+    },
+  );
 
   app.get("/tasks/:id", async (req) => {
     const task = await getTask(db, parse(idParams, req.params).id);
