@@ -15,7 +15,13 @@ const app = buildApp({ config, db, chain });
 const stopWorker =
   process.env.RUN_WORKER === "0"
     ? () => {}
-    : startWorker({ db, chain, events: chain.client, log: app.log });
+    : startWorker({
+        db,
+        chain,
+        events: chain.client,
+        log: app.log,
+        arbiterAddress: config.ARBITER_ADDRESS,
+      });
 
 const shutdown = async () => {
   stopWorker();

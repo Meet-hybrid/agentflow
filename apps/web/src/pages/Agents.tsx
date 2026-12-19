@@ -1,3 +1,4 @@
+import { Link } from "react-router";
 import { api } from "../api.ts";
 import { Empty, ErrorBox, Loading, StatusBadge, short, useAsync } from "../components/ui.tsx";
 
@@ -28,7 +29,7 @@ export function Agents() {
         {data?.map((a) => (
           <li key={a.id} className="card">
             <div className="card-head">
-              <strong>{a.name}</strong>
+              <Link to={`/agents/${a.id}`}>{a.name}</Link>
               <StatusBadge status={a.status} />
             </div>
             <p className="muted">{a.description}</p>
