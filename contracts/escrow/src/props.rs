@@ -14,9 +14,9 @@
 //! amount funded.
 //!
 //! **P2, exact model over arbitrary call sequences.** Random sequences of
-//! every lifecycle call (fund, assign, submit, reject, approve, claim, abandon,
-//! refund, dispute, resolve, settle after the dispute timeout, and the admin
-//! setters), across three task ids, three counterparties and
+//! every lifecycle call (fund, top up, assign, submit, reject, approve, claim,
+//! abandon, refund, dispute, resolve, settle after the dispute timeout, and
+//! the admin setters), across three task ids, three counterparties and
 //! moving time, are run against a plain Rust model of the rules. After every
 //! call:
 //! - the call succeeds exactly when the model says it should, and fails with
@@ -58,6 +58,10 @@ use soroban_sdk::{
 const START: u64 = 1_000_000;
 const MAX_AMOUNT: i128 = 1_000_000_000_000_000;
 const TASKS: usize = 3;
+/// Largest single top-up in P2, and the most ops in one P2 sequence; the
+/// client is minted enough for every fund plus a top-up on every step.
+const MAX_TOP_UP: i128 = 1_000_000_000;
+const MAX_OPS: usize = 80;
 
 fn quiet_env() -> Env {
     // Proptest runs hundreds of cases per test; don't write a snapshot file
@@ -322,6 +326,10 @@ enum Op {
         amount: i128,
         deadline_in: u64,
     },
+    TopUp {
+        task: usize,
+        amount: i128,
+    },
     Assign {
         task: usize,
         to: Who,
@@ -406,6 +414,11 @@ fn op() -> impl Strategy<Value = Op> {
             ],
         )
             .prop_map(|(task, amount, deadline_in)| Op::Fund { task, amount, deadline_in }),
+        2 => (
+            task.clone(),
+            prop_oneof![1 => -5i128..=0, 9 => 1i128..=MAX_TOP_UP],
+        )
+            .prop_map(|(task, amount)| Op::TopUp { task, amount }),
         // Assigning the client must fail; the outsider is never assigned, so
         // it stays a non-party for disputes.
         3 => (
@@ -548,6 +561,22 @@ impl Model {
                     rejected_at: 0,
                     state: TaskState::Funded,
                 });
+                self.balances[Who::Client as usize] -= amount;
+                self.held += amount;
+                Ok(())
+            }
+            Op::TopUp { task, amount } => {
+                let t = self.task(task)?;
+                if t.state != TaskState::Funded {
+                    return Err(Error::InvalidState);
+                }
+                if now >= t.deadline {
+                    return Err(Error::DeadlinePassed);
+                }
+                if amount <= 0 {
+                    return Err(Error::InvalidAmount);
+                }
+                self.tasks[task].as_mut().unwrap().amount += amount;
                 self.balances[Who::Client as usize] -= amount;
                 self.held += amount;
                 Ok(())
@@ -732,6 +761,7 @@ fn run(w: &World, op: &Op, step: u8) -> Result<(), Error> {
             &amount,
             &(w.now() + deadline_in),
         )),
+        Op::TopUp { task, amount } => outcome(e.try_top_up(&w.tid(task), &amount)),
         Op::Assign { task, to } => outcome(e.try_assign(&w.tid(task), w.addr(to))),
         Op::Submit { task } => outcome(e.try_submit(&w.tid(task), &w.evidence(step))),
         Op::Reject { task } => outcome(e.try_reject(&w.tid(task))),
@@ -760,11 +790,11 @@ proptest! {
     #[test]
     fn p2_random_sequences_match_the_model(
         window in MIN_REVIEW_WINDOW_SECS..=7200,
-        ops in proptest::collection::vec(op(), 1..80),
+        ops in proptest::collection::vec(op(), 1..MAX_OPS),
     ) {
-        // Enough for every possible fund, so a failed transfer never hides
-        // a contract bug.
-        let start_balance = MAX_AMOUNT * TASKS as i128;
+        // Enough for every possible fund and top-up, so a failed transfer
+        // never hides a contract bug.
+        let start_balance = MAX_AMOUNT * TASKS as i128 + MAX_TOP_UP * MAX_OPS as i128;
         let w = World::new(window, start_balance);
         let mut m = Model {
             window,

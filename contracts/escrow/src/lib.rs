@@ -7,6 +7,8 @@
 //! ```text
 //!            fund (client)
 //!   (none) ───────────────▶ Funded ──refund (client)──────────────▶ Refunded
+//!                             │ ▲ top_up (client, before deadline):
+//!                             └─┘ raises the reward, stays Funded
 //!                             │  ▲
 //!              assign (client)│  │abandon (payee)
 //!                             ▼  │
@@ -164,6 +166,16 @@ pub struct Funded {
     pub token: Address,
     pub amount: i128,
     pub deadline: u64,
+}
+
+#[contractevent]
+pub struct RewardIncreased {
+    #[topic]
+    pub task_id: BytesN<32>,
+    /// How much this top-up added.
+    pub amount: i128,
+    /// The task's reward after the top-up.
+    pub total: i128,
 }
 
 #[contractevent]
@@ -356,6 +368,39 @@ impl TaskEscrow {
             token,
             amount,
             deadline,
+        }
+        .publish(&env);
+        Ok(())
+    }
+
+    /// Client adds `amount` of the task's own token to the reward of a task
+    /// that nobody has been assigned yet, before its deadline. Every later
+    /// payout (refund, approve, claim, resolve, timeout settlement) pays the
+    /// new total, because they all pay `task.amount`.
+    pub fn top_up(env: Env, task_id: BytesN<32>, amount: i128) -> Result<(), Error> {
+        let mut task = load(&env, &task_id)?;
+        task.client.require_auth();
+        expect_state(&task, TaskState::Funded)?;
+        if env.ledger().timestamp() >= task.deadline {
+            return Err(Error::DeadlinePassed);
+        }
+        if amount <= 0 {
+            return Err(Error::InvalidAmount);
+        }
+        task.amount = task
+            .amount
+            .checked_add(amount)
+            .ok_or(Error::InvalidAmount)?;
+        save(&env, &task_id, &task);
+        token::Client::new(&env, &task.token).transfer(
+            &task.client,
+            env.current_contract_address(),
+            &amount,
+        );
+        RewardIncreased {
+            task_id,
+            amount,
+            total: task.amount,
         }
         .publish(&env);
         Ok(())

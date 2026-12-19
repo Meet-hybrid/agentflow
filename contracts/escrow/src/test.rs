@@ -324,6 +324,229 @@ fn unknown_task_is_reported() {
     );
 }
 
+// ----- Top-up ----------------------------------------------------------------
+
+const TOP_UP: i128 = 1_234_567;
+
+impl Setup {
+    /// Asserts the last invocation published exactly one escrow event: the
+    /// `reward_increased` event for `id` with these fields.
+    fn assert_reward_increased_event(&self, id: &BytesN<32>, amount: i128, total: i128) {
+        let data: Map<Symbol, Val> = Map::from_array(
+            &self.env,
+            [
+                (Symbol::new(&self.env, "amount"), amount.into_val(&self.env)),
+                (Symbol::new(&self.env, "total"), total.into_val(&self.env)),
+            ],
+        );
+        assert_eq!(
+            self.env
+                .events()
+                .all()
+                .filter_by_contract(&self.escrow.address),
+            vec![
+                &self.env,
+                (
+                    self.escrow.address.clone(),
+                    vec![
+                        &self.env,
+                        Symbol::new(&self.env, "reward_increased").into_val(&self.env),
+                        id.clone().into_val(&self.env),
+                    ],
+                    data.into_val(&self.env),
+                ),
+            ]
+        );
+    }
+
+    /// A funded task whose reward was raised by `TOP_UP`.
+    fn topped_up(&self, n: u8) -> BytesN<32> {
+        let id = self.fund(n);
+        self.escrow.top_up(&id, &TOP_UP);
+        id
+    }
+}
+
+#[test]
+fn top_up_moves_tokens_raises_the_reward_and_requires_client_signature() {
+    let s = setup();
+    let id = s.fund(1);
+    let client_before = s.balance(&s.client);
+
+    s.escrow.top_up(&id, &TOP_UP);
+    s.assert_signed_by(&s.client, "top_up");
+    s.assert_reward_increased_event(&id, TOP_UP, AMOUNT + TOP_UP);
+
+    let task = s.escrow.get_task(&id);
+    assert_eq!(task.amount, AMOUNT + TOP_UP);
+    assert_eq!(task.state, TaskState::Funded);
+    assert_eq!(s.balance(&s.client), client_before - TOP_UP);
+    assert_eq!(s.balance(&s.escrow.address), AMOUNT + TOP_UP);
+
+    // Top-ups add up.
+    s.escrow.top_up(&id, &1);
+    s.assert_reward_increased_event(&id, 1, AMOUNT + TOP_UP + 1);
+    assert_eq!(s.escrow.get_task(&id).amount, AMOUNT + TOP_UP + 1);
+    assert_eq!(s.balance(&s.escrow.address), AMOUNT + TOP_UP + 1);
+}
+
+#[test]
+fn top_up_fails_when_someone_else_signs() {
+    let s = setup();
+    let id = s.fund(1);
+    for signer in [&s.agent, &s.stranger, &s.admin, &s.arbiter] {
+        s.only_signer(signer, "top_up", (id.clone(), TOP_UP).into_val(&s.env));
+        assert!(s.escrow.try_top_up(&id, &TOP_UP).is_err());
+    }
+    s.env.mock_all_auths();
+    assert_eq!(s.escrow.get_task(&id).amount, AMOUNT);
+    assert_eq!(s.balance(&s.escrow.address), AMOUNT);
+}
+
+#[test]
+fn top_up_rejects_non_positive_amounts_and_overflow() {
+    let s = setup();
+    let id = s.fund(1);
+    for amount in [0i128, -1, i128::MIN] {
+        assert_eq!(
+            s.escrow.try_top_up(&id, &amount),
+            Err(Ok(Error::InvalidAmount)),
+            "amount {amount}"
+        );
+    }
+    // The new total would overflow: rejected before any transfer.
+    assert_eq!(
+        s.escrow.try_top_up(&id, &i128::MAX),
+        Err(Ok(Error::InvalidAmount))
+    );
+    assert_eq!(s.escrow.get_task(&id).amount, AMOUNT);
+    assert_eq!(s.balance(&s.escrow.address), AMOUNT);
+}
+
+#[test]
+fn top_up_only_before_the_deadline() {
+    let s = setup();
+    let id = s.fund(1);
+    s.set_time(DEADLINE - 1);
+    s.escrow.top_up(&id, &TOP_UP);
+    s.set_time(DEADLINE);
+    assert_eq!(
+        s.escrow.try_top_up(&id, &TOP_UP),
+        Err(Ok(Error::DeadlinePassed))
+    );
+    s.set_time(DEADLINE + DAY);
+    assert_eq!(
+        s.escrow.try_top_up(&id, &TOP_UP),
+        Err(Ok(Error::DeadlinePassed))
+    );
+    assert_eq!(s.escrow.get_task(&id).amount, AMOUNT + TOP_UP);
+}
+
+#[test]
+fn top_up_only_while_funded() {
+    let s = setup();
+    let assigned = s.assigned(1);
+    let submitted = s.submitted(2);
+    let disputed = s.disputed(3);
+    let released = s.submitted(4);
+    s.escrow.approve(&released);
+    let refunded = s.fund(5);
+    s.escrow.refund(&refunded);
+    let resolved = s.disputed(6);
+    s.escrow.resolve(&resolved, &5_000);
+    let held = s.balance(&s.escrow.address);
+
+    for id in [assigned, submitted, disputed, released, refunded, resolved] {
+        assert_eq!(
+            s.escrow.try_top_up(&id, &TOP_UP),
+            Err(Ok(Error::InvalidState))
+        );
+    }
+    assert_eq!(s.balance(&s.escrow.address), held);
+    assert_eq!(
+        s.escrow.try_top_up(&tid(&s.env, 9), &TOP_UP),
+        Err(Ok(Error::TaskNotFound))
+    );
+}
+
+#[test]
+fn top_up_survives_an_abandon_and_reassignment() {
+    let s = setup();
+    let id = s.topped_up(1);
+    s.escrow.assign(&id, &s.agent);
+    s.escrow.abandon(&id);
+    // Back to Funded, so it may be topped up again.
+    s.escrow.top_up(&id, &TOP_UP);
+    assert_eq!(s.escrow.get_task(&id).amount, AMOUNT + 2 * TOP_UP);
+}
+
+#[test]
+fn every_payout_pays_the_topped_up_total() {
+    let total = AMOUNT + TOP_UP;
+
+    // Refund.
+    let s = setup();
+    let id = s.topped_up(1);
+    let before = s.balance(&s.client);
+    s.escrow.refund(&id);
+    assert_eq!(s.balance(&s.client), before + total);
+    assert_eq!(s.balance(&s.escrow.address), 0);
+
+    // Approve.
+    let s = setup();
+    let id = s.topped_up(1);
+    s.escrow.assign(&id, &s.agent);
+    s.escrow.submit(&id, &evidence(&s.env));
+    s.escrow.approve(&id);
+    assert_eq!(s.balance(&s.agent), total);
+    assert_eq!(s.balance(&s.escrow.address), 0);
+
+    // Claim after the review window.
+    let s = setup();
+    let id = s.topped_up(1);
+    s.escrow.assign(&id, &s.agent);
+    s.escrow.submit(&id, &evidence(&s.env));
+    s.set_time(START + REVIEW);
+    s.escrow.claim(&id);
+    assert_eq!(s.balance(&s.agent), total);
+    assert_eq!(s.balance(&s.escrow.address), 0);
+
+    // Refund after the deadline.
+    let s = setup();
+    let id = s.topped_up(1);
+    s.escrow.assign(&id, &s.agent);
+    s.set_time(DEADLINE + 1);
+    let before = s.balance(&s.client);
+    s.escrow.refund(&id);
+    assert_eq!(s.balance(&s.client), before + total);
+    assert_eq!(s.balance(&s.escrow.address), 0);
+
+    // Arbiter ruling, at an uneven split.
+    let s = setup();
+    let id = s.topped_up(1);
+    s.escrow.assign(&id, &s.agent);
+    s.escrow.dispute(&id, &s.client);
+    let before = s.balance(&s.client);
+    s.escrow.resolve(&id, &3_333);
+    let to_payee = total * 3_333 / 10_000;
+    assert_eq!(s.balance(&s.agent), to_payee);
+    assert_eq!(s.balance(&s.client), before + total - to_payee);
+    assert_eq!(s.balance(&s.escrow.address), 0);
+
+    // Dispute-timeout settlement.
+    let s = setup();
+    let id = s.topped_up(1);
+    s.escrow.assign(&id, &s.agent);
+    s.escrow.dispute(&id, &s.agent);
+    s.set_time(START + DEFAULT_DISPUTE_TIMEOUT_SECS);
+    let before = s.balance(&s.client);
+    s.escrow.settle_dispute_after_timeout(&id);
+    let to_payee = total * TIMEOUT_PAYEE_BPS as i128 / BPS_DENOMINATOR as i128;
+    assert_eq!(s.balance(&s.agent), to_payee);
+    assert_eq!(s.balance(&s.client), before + total - to_payee);
+    assert_eq!(s.balance(&s.escrow.address), 0);
+}
+
 // ----- Happy path ------------------------------------------------------------
 
 #[test]

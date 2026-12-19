@@ -1,6 +1,6 @@
 # Escrow contract
 
-Source: [`contracts/escrow/src/lib.rs`](../../contracts/escrow/src/lib.rs) · Tests: [`test.rs`](../../contracts/escrow/src/test.rs) (51 tests) and [`props.rs`](../../contracts/escrow/src/props.rs) (4 randomised properties) · SDK: `soroban-sdk 29.0.1`
+Source: [`contracts/escrow/src/lib.rs`](../../contracts/escrow/src/lib.rs) · Tests: [`test.rs`](../../contracts/escrow/src/test.rs) (58 tests) and [`props.rs`](../../contracts/escrow/src/props.rs) (4 randomised properties) · SDK: `soroban-sdk 29.0.1`
 
 The contract holds one client bounty per task id and releases it only through the paths below. It never judges whether work is correct: approval is an authorized signature, not a proof of quality. Work verification happens off-chain (see [architecture](../architecture/overview.md)).
 
@@ -12,6 +12,7 @@ The contract holds one client bounty per task id and releases it only through th
 stateDiagram-v2
   [*] --> Funded: fund (client)
   Funded --> Refunded: refund (client)
+  Funded --> Funded: top_up(amount) (client, before deadline)
   Funded --> Assigned: assign(payee) (client, before deadline)
   Assigned --> Funded: abandon (payee)
   Assigned --> Submitted: submit(evidence) (payee, ≤ deadline)
@@ -34,6 +35,7 @@ stateDiagram-v2
 |---|---|---|
 | `__constructor(admin, arbiter, review_window, tokens)` | deployer (at deploy time) | Configuration; cannot be front-run |
 | `fund(task_id, client, token, amount, deadline)` | client | Transfers `amount` into escrow; `task_id` can be funded once ever |
+| `top_up(task_id, amount)` | client | Funded tasks only, before the deadline: transfers `amount` more of the task's token into escrow and raises the reward; every later payout uses the new total |
 | `assign(task_id, payee)` | client | Names the account to be paid |
 | `submit(task_id, evidence)` | payee | Records the 32-byte submission digest; starts the review window |
 | `reject(task_id)` | client | Back to Assigned; counts rejections |
@@ -58,6 +60,7 @@ Limits: deadline within 90 days of funding; review window between 60 seconds and
 ## Safety properties (each covered by tests)
 
 - **No double payment:** a payout moves the task to a terminal state before the token transfer; any second approve/claim/refund/resolve/timeout settlement fails with `InvalidState`.
+- **Top-ups are paid out in full:** a top-up only works while the task is Funded (nobody assigned) and before its deadline, needs a positive amount, and rejects a total that would overflow. Refund, approve, claim, resolve and the timeout settlement all pay the raised total, and the property test checks after every random call that the contract holds exactly the sum of open tasks' amounts.
 - **No replay:** a task id can only ever be funded once, even after it is refunded.
 - **No unauthorized movement:** tests sign with every wrong party for each signature-gated money-moving function and assert failure with balances unchanged. The timeout settlement is the exception by design: it needs no signature, but only ever pays the fixed 50/50 split to the task's own client and payee.
 - **Exact splits:** `resolve` sends the remainder to the client, so no stroop is lost to rounding (tested with an odd amount and 33.33%). The timeout settlement uses the same rule at 5000 bps, so an odd amount gives the extra stroop to the client and a 1-stroop escrow pays the payee nothing.
@@ -71,7 +74,7 @@ Limits: deadline within 90 days of funding; review window between 60 seconds and
 
 ## Events
 
-All events have the event name as the first topic and the task id as the second: `funded`, `assigned`, `submitted`, `rejected`, `abandoned`, `released` (with `by_timeout`), `refunded`, `disputed`, `resolved` (with both amounts, `payee_bps`, and `by_timeout` — `true` with `payee_bps` 5000 for a timeout settlement, `false` for an arbiter ruling). The API's worker indexes them.
+All events have the event name as the first topic and the task id as the second: `funded`, `reward_increased` (the `amount` added and the new `total`), `assigned`, `submitted`, `rejected`, `abandoned`, `released` (with `by_timeout`), `refunded`, `disputed`, `resolved` (with both amounts, `payee_bps`, and `by_timeout` — `true` with `payee_bps` 5000 for a timeout settlement, `false` for an arbiter ruling). The API's worker indexes them.
 
 ## Trust assumptions and known limitations
 
