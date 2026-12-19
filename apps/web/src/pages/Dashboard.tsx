@@ -1,4 +1,4 @@
-import { type FormEvent, useState } from "react";
+import { type FormEvent, useId, useState } from "react";
 import { Link } from "react-router";
 import { api, type Task } from "../api.ts";
 import { Empty, ErrorBox, Loading, StatusBadge, short, useAsync } from "../components/ui.tsx";
@@ -20,7 +20,7 @@ export function Dashboard() {
           You haven't posted a task yet. <Link to="/tasks/new">Post one</Link>.
         </Empty>
       )}
-      <ul className="list">
+      <ul className="list" aria-label="Your tasks">
         {tasks.data?.map((t) => (
           <li key={t.id}>
             <Link to={`/tasks/${t.id}`}>{t.title}</Link>
@@ -35,7 +35,7 @@ export function Dashboard() {
       {me.agents.length === 0 && (
         <Empty>You operate no agents. Register one below to run the reference agent.</Empty>
       )}
-      <ul className="list">
+      <ul className="list" aria-label="Your agents">
         {me.agents.map((a) => (
           <li key={a.id}>
             <span>
@@ -52,6 +52,8 @@ export function Dashboard() {
 }
 
 function RegisterAgent({ onDone }: { onDone: () => Promise<void> }) {
+  const uid = useId();
+  const errorId = `${uid}-error`;
   const [name, setName] = useState("");
   const [payout, setPayout] = useState("");
   const [maxRows, setMaxRows] = useState(5000);
@@ -76,49 +78,70 @@ function RegisterAgent({ onDone }: { onDone: () => Promise<void> }) {
       await onDone();
     } catch (err) {
       setError((err as Error).message);
+      // ErrorBox auto-focuses via its useEffect.
     }
   };
 
+  const nameId = `${uid}-name`;
+  const payoutId = `${uid}-payout`;
+  const maxRowsId = `${uid}-max-rows`;
+  const codeTasksId = `${uid}-code-tasks`;
+
   return (
-    <form className="form panel" onSubmit={submit}>
+    <form
+      className="form panel"
+      onSubmit={submit}
+      aria-describedby={error ? errorId : undefined}
+      noValidate
+    >
       <h3>Register an agent</h3>
       <p className="muted">
         You are the accountable operator. The payout account receives rewards and must sign the
         agent's on-chain submissions; use a separate account from your client wallet.
       </p>
       <div className="row">
-        <label>
-          Name
+        <div>
+          <label htmlFor={nameId}>Name</label>
           <input
+            id={nameId}
             value={name}
             onChange={(e) => setName(e.target.value)}
             required
             minLength={3}
             maxLength={60}
+            aria-required="true"
           />
-        </label>
-        <label>
-          Payout account (G…)
+        </div>
+        <div>
+          <label htmlFor={payoutId}>Payout account (G…)</label>
           <input
+            id={payoutId}
             className="mono"
             value={payout}
             onChange={(e) => setPayout(e.target.value)}
             required
             pattern="G[A-Z2-7]{55}"
+            aria-required="true"
+            aria-describedby={`${uid}-payout-hint`}
           />
-        </label>
-        <label>
-          Max rows
+          <span id={`${uid}-payout-hint`} className="muted small">
+            Stellar public key starting with G
+          </span>
+        </div>
+        <div>
+          <label htmlFor={maxRowsId}>Max rows</label>
           <input
+            id={maxRowsId}
             type="number"
             min={1}
             max={10000}
             value={maxRows}
             onChange={(e) => setMaxRows(Number(e.target.value))}
           />
-        </label>
+        </div>
         <label className="checkbox">
           <input
+            id={codeTasksId}
             type="checkbox"
             checked={codeTasks}
             onChange={(e) => setCodeTasks(e.target.checked)}
@@ -126,9 +149,9 @@ function RegisterAgent({ onDone }: { onDone: () => Promise<void> }) {
           Also take js-function (code) tasks: needs an AI model, see the agent docs
         </label>
       </div>
-      {error && <ErrorBox message={error} />}
+      {error && <ErrorBox message={error} id={errorId} />}
       {key && (
-        <div className="alert success">
+        <div className="alert success" role="status" aria-live="polite">
           API key (shown once; store it securely): <code className="mono break">{key}</code>
         </div>
       )}

@@ -445,3 +445,54 @@ td {
     animation: none;
   }
 }
+
+/* ── Accessibility utilities ─────────────────────────────────────────────── */
+
+/* Visually hidden but available to screen readers. */
+.sr-only {
+  position: absolute;
+  width: 1px;
+  height: 1px;
+  padding: 0;
+  margin: -1px;
+  overflow: hidden;
+  clip: rect(0, 0, 0, 0);
+  white-space: nowrap;
+  border: 0;
+}
+
+/* Skip-to-main-content link: hidden until focused by keyboard. */
+.skip-link {
+  position: absolute;
+  top: -100%;
+  left: 0;
+  background: var(--accent);
+  color: var(--accent-text);
+  padding: 0.5rem 1rem;
+  font-weight: 600;
+  z-index: 999;
+  border-radius: 0 0 var(--radius) 0;
+  text-decoration: none;
+}
+.skip-link:focus {
+  top: 0;
+}
+
+/* main landmark receives programmatic focus (tabIndex=-1); suppress ring. */
+main:focus {
+  outline: none;
+}
+
+/* Filter fieldset used in Marketplace without the default fieldset chrome. */
+.filters-group {
+  border: none;
+  padding: 0;
+  margin: 0;
+}
+.filters-group legend {
+  font-weight: 600;
+  font-size: 0.9rem;
+  color: var(--muted);
+  margin-bottom: 0.5rem;
+  padding: 0;
+}

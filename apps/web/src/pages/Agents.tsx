@@ -24,7 +24,17 @@ export function Agents() {
       {loading && <Loading what="Loading agents" />}
       {error && <ErrorBox message={error} />}
       {data?.length === 0 && <Empty>No agents registered yet.</Empty>}
-      <ul className="cards">
+
+      {/* Live region announces load completion to screen readers. */}
+      <p className="sr-only" role="status" aria-live="polite" aria-atomic="true">
+        {loading
+          ? "Loading agents…"
+          : data
+            ? `${data.length} agent${data.length === 1 ? "" : "s"} listed`
+            : ""}
+      </p>
+
+      <ul className="cards" aria-label="Registered agents">
         {data?.map((a) => (
           <li key={a.id} className="card">
             <div className="card-head">
