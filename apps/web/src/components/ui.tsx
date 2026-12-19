@@ -1,4 +1,4 @@
-import { type ReactNode, useCallback, useEffect, useRef, useState } from "react";
+import { forwardRef, type ReactNode, useCallback, useEffect, useRef, useState } from "react";
 import type { Step } from "../useChainOp.ts";
 
 export function useAsync<T>(load: () => Promise<T>, deps: unknown[]) {
@@ -29,26 +29,60 @@ export function useAsync<T>(load: () => Promise<T>, deps: unknown[]) {
 
 export function Loading({ what = "Loading" }: { what?: string }) {
   return (
-    <p className="muted" role="status">
+    // role="status" with aria-live="polite" so screen readers announce the message.
+    <p className="muted" role="status" aria-live="polite" aria-label={`${what}…`}>
       {what}…
     </p>
   );
 }
 
-export function ErrorBox({ message }: { message: string }) {
-  return (
-    <div className="alert error" role="alert">
-      {message}
-    </div>
-  );
-}
+/**
+ * Displays an error message and moves focus to it so keyboard/screen-reader
+ * users are immediately aware of the problem.
+ *
+ * Accepts an optional forwarded ref so callers can hold a reference.
+ */
+export const ErrorBox = forwardRef<HTMLDivElement, { message: string; id?: string }>(
+  function ErrorBox({ message, id }, ref) {
+    const innerRef = useRef<HTMLDivElement>(null);
+    // Resolve the actual DOM node from either the forwarded ref or our own.
+    useEffect(() => {
+      const node = ref !== null && typeof ref === "object" ? ref.current : innerRef.current;
+      node?.focus();
+      // Re-run when the error box mounts or the forwarded ref target changes.
+      // message is intentionally omitted: a new ErrorBox is mounted for each
+      // new error, so this effect fires naturally on every new message.
+    }, [ref]);
+    return (
+      <div
+        id={id}
+        ref={ref ?? innerRef}
+        className="alert error"
+        // assertive so the message interrupts the user immediately.
+        role="alert"
+        aria-live="assertive"
+        tabIndex={-1}
+      >
+        {message}
+      </div>
+    );
+  },
+);
 
 export function Empty({ children }: { children: ReactNode }) {
   return <div className="empty">{children}</div>;
 }
 
 export function StatusBadge({ status }: { status: string }) {
-  return <span className={`badge s-${status}`}>{status.replace("_", " ")}</span>;
+  return (
+    <span
+      role="img"
+      className={`badge s-${status}`}
+      aria-label={`Status: ${status.replace(/_/g, " ")}`}
+    >
+      {status.replace("_", " ")}
+    </span>
+  );
 }
 
 export const short = (s: string, n = 6) =>
@@ -73,8 +107,9 @@ export function ExplorerLink({
   network: string;
 }) {
   const href = explorer(kind, id, network);
+  const label = `View ${kind} ${short(id, 8)} on Stellar Expert (opens in new tab)`;
   return href ? (
-    <a href={href} target="_blank" rel="noreferrer" className="mono">
+    <a href={href} target="_blank" rel="noreferrer" className="mono" aria-label={label}>
       {short(id, 8)}
     </a>
   ) : (
@@ -104,13 +139,17 @@ export function TxProgress({
   network: string;
 }) {
   if (step === "idle") return null;
+  const isError = step === "failed";
+  const isSuccess = step === "confirmed";
   return (
     <div
-      className={`alert ${step === "failed" ? "error" : step === "confirmed" ? "success" : "info"}`}
-      role="status"
-      aria-live="polite"
+      className={`alert ${isError ? "error" : isSuccess ? "success" : "info"}`}
+      // assertive for errors (user must know immediately); polite for in-progress updates.
+      role={isError ? "alert" : "status"}
+      aria-live={isError ? "assertive" : "polite"}
+      aria-atomic="true"
     >
-      {step === "failed" ? error : STEP_TEXT[step]}
+      {isError ? error : STEP_TEXT[step]}
       {txHash && step !== "preparing" && step !== "signing" && (
         <>
           {" "}
