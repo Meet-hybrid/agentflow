@@ -17,6 +17,10 @@ bash scripts/db.sh up        # Postgres 16 on 127.0.0.1:55432 (databases: agentf
 | `pnpm contract:build` | WASM build |
 | `pnpm db:migrate` | apply SQL migrations (the API also migrates on start) |
 
+## Configuration
+
+Copy `.env.example` to `.env`. The API, worker and reconcile command validate their configuration at startup and fail before connecting to Postgres or Stellar if anything is missing or invalid. Errors name each failing field, including nested fields in `ASSETS` (for example `ASSETS.0.contractId`). Required settings are `DATABASE_URL`, `ESCROW_CONTRACT_ID`, `ARBITER_ADDRESS`, `ASSETS` and `SEP10_SERVER_SECRET` (or `SEP10_SERVER_SECRET_FILE`, which must be chmod 600). Optional settings such as `PORT`, `LOG_LEVEL`, `RUN_WORKER` and the `ARTIFACT_*` limits are validated too.
+
 Database migrations live in `apps/api/src/db/migrations/` and are applied in filename order inside an advisory lock. Add a new numbered file; never edit an applied one.
 
 Adding a task type touches the shared package, the API and the reference agent: run `pnpm new-task-type <name>` for the scaffold, then follow [adding-a-task-type.md](adding-a-task-type.md).
