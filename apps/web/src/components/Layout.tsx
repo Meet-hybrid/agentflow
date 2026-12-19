@@ -45,7 +45,7 @@ export function Layout() {
             </>
           ) : (
             <button type="button" onClick={connect} disabled={busy || !config}>
-              {busy ? "Check your wallet…" : "Connect Freighter"}
+              {busy ? "Check your wallet…" : "Connect wallet"}
             </button>
           )}
         </div>
