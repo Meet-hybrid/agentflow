@@ -30,11 +30,15 @@ import {
   type TxOutcome,
   verifySigned,
 } from "@agentflow/stellar";
+import { Keypair } from "@stellar/stellar-sdk";
 import type { Principal } from "../auth.ts";
 import type { Config } from "../config.ts";
 import { type Db, isUniqueViolation, type Tx, withTx } from "../db/pool.ts";
 import { ApiError, badRequest, conflict, forbidden, notFound, unavailable } from "../errors.ts";
 import { getTask, lockTask, recordEvent, roleOn, type TaskRow } from "./tasks.ts";
+
+/** Convert Uint8Array to hex string. */
+const hex = (bytes: Uint8Array) => Buffer.from(bytes).toString("hex");
 
 /** What the API needs from the network; implemented by EscrowClient. */
 export interface ChainGateway {
@@ -196,14 +200,22 @@ async function plan(
         call: { fn: "dispute", taskId, by },
       };
     }
-    case "resolve":
+    case "resolve": {
+      const arbiterAddresses = config.ARBITER_ADDRESSES;
+      const threshold = config.ARBITER_THRESHOLD as number;
       return {
         action,
         role,
-        signer: config.ARBITER_ADDRESS,
-        params: { payeeBps: req.payeeBps, reason: req.reason },
+        signer: config.ARBITER_ADDRESSES[0] as string,
+        params: {
+          payeeBps: req.payeeBps,
+          reason: req.reason,
+          threshold,
+          arbiterAddresses,
+        },
         call: { fn: "resolve", taskId, payeeBps: req.payeeBps },
       };
+    }
   }
 }
 
@@ -327,11 +339,50 @@ export async function submitSigned(
       throw conflict("TX_EXPIRED", "the prepared transaction expired; prepare it again");
     }
     try {
-      verifySigned(
+      const stellarTx = verifySigned(
         signedXdr,
         { hash: op.tx_hash, signer: op.signer },
         config.STELLAR_NETWORK_PASSPHRASE,
       );
+      // Multisig: validate that the threshold of arbiter signatures is met.
+      const threshold = (op.params as { threshold?: number; arbiterAddresses?: string[] }).threshold
+        ? Number((op.params as { threshold?: number; arbiterAddresses?: string[] }).threshold)
+        : 1;
+      const arbiterAddresses = (op.params as { threshold?: number; arbiterAddresses?: string[] })
+        .arbiterAddresses;
+      if (threshold > 1 && arbiterAddresses && arbiterAddresses.length > 0) {
+        // Count signatures from configured arbiter addresses.
+        const kps = arbiterAddresses
+          .map((addr) => {
+            try {
+              return Keypair.fromPublicKey(addr);
+            } catch {
+              return null;
+            }
+          })
+          .filter((kp): kp is Keypair => kp !== null);
+        let validSignatureCount = 0;
+        for (const kp of kps) {
+          const hint = hex(kp.signatureHint());
+          if (
+            stellarTx.signatures.some(
+              (s) => hex(s.hint.value) === hint && kp.verify(stellarTx.hash(), s.signature),
+            )
+          ) {
+            validSignatureCount++;
+          }
+        }
+        if (validSignatureCount < threshold) {
+          await tx.query(
+            "update chain_ops set status = 'failed', error = $2, updated_at = now() where id = $1",
+            [op.id, `Insufficient signatures: got ${validSignatureCount}, need ${threshold}`],
+          );
+          throw conflict(
+            "INSUFFICIENT_SIGNATURES",
+            `require ${threshold} arbiter signature(s), got ${validSignatureCount}`,
+          );
+        }
+      }
     } catch (e) {
       throw badRequest((e as Error).message);
     }
