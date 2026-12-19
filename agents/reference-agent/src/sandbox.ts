@@ -210,13 +210,13 @@ function runProcessSandboxed(
   });
 }
 
-function forceRemoveContainer(runtime: string, name: string): Promise<void> {
+function runContainerCommand(runtime: string, args: string[], timeoutMs: number): Promise<void> {
   return new Promise((resolve) => {
-    const child = spawn(runtime, ["rm", "-f", name], { stdio: "ignore" });
+    const child = spawn(runtime, args, { stdio: "ignore" });
     const timer = setTimeout(() => {
       child.kill("SIGKILL");
       resolve();
-    }, 5_000);
+    }, timeoutMs);
     const done = () => {
       clearTimeout(timer);
       resolve();
@@ -224,6 +224,14 @@ function forceRemoveContainer(runtime: string, name: string): Promise<void> {
     child.on("error", done);
     child.on("close", done);
   });
+}
+
+async function forceRemoveContainer(runtime: string, name: string): Promise<void> {
+  // Send SIGKILL to container PID 1 first. `rm -f` may otherwise wait out a
+  // stop timeout when PID 1 does not handle SIGTERM (for example a blocked
+  // Node event loop), and killing `rm` midway can leave the container behind.
+  await runContainerCommand(runtime, ["kill", name], 3_000);
+  await runContainerCommand(runtime, ["rm", "-f", name], 8_000);
 }
 
 function runContainerSandboxed(
