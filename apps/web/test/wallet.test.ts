@@ -13,7 +13,7 @@ import {
 import { build } from "vite";
 import { describe, expect, it } from "vitest";
 import { TEST_SIGNER_MARKER, testSignerAddress } from "../src/wallet.test-mode.ts";
-import { connectWallet, signXdr, WalletError } from "../src/wallet.ts";
+import { assertWalletSignature, connectWallet, signXdr, WalletError } from "../src/wallet.ts";
 
 describe("in-memory test signer", () => {
   it("signs a Testnet transaction with the ephemeral test key", async () => {
@@ -38,6 +38,12 @@ describe("in-memory test signer", () => {
 
     expect(address).toBe(testSignerAddress());
     expect(signed.signatures).toHaveLength(1);
+    await expect(
+      assertWalletSignature(signedXdr, Networks.TESTNET, address),
+    ).resolves.toBeUndefined();
+    await expect(assertWalletSignature(signedXdr, Networks.PUBLIC, address)).rejects.toThrow(
+      /configured Stellar network/,
+    );
   });
 
   it("rejects a wrong network and an address that is not the test signer", async () => {

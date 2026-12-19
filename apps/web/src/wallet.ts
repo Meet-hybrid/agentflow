@@ -102,6 +102,32 @@ async function assertNetwork(expected: string): Promise<void> {
   }
 }
 
+function bytesMatch(left: Uint8Array, right: Uint8Array): boolean {
+  return left.length === right.length && left.every((byte, index) => byte === right[index]);
+}
+
+export async function assertWalletSignature(
+  signedXdr: string,
+  networkPassphrase: string,
+  address: string,
+): Promise<void> {
+  const { Keypair, TransactionBuilder } = await import("@stellar/stellar-sdk/base");
+  const transaction = TransactionBuilder.fromXDR(signedXdr, networkPassphrase);
+  const signer = Keypair.fromPublicKey(address);
+  const signerHint = signer.signatureHint();
+  const hasExpectedSignature = transaction.signatures.some(
+    ({ hint, signature }) =>
+      bytesMatch(hint.toBytes(), signerHint) &&
+      signer.verify(transaction.hash(), signature.toBytes()),
+  );
+
+  if (!hasExpectedSignature) {
+    throw new WalletError(
+      `The wallet did not sign for ${address} on the configured Stellar network. Check the wallet network and try again.`,
+    );
+  }
+}
+
 export async function connectWallet(expectedNetwork: string): Promise<string> {
   if (testMode) {
     const testWallet = await import("./wallet.test-mode.ts");
@@ -152,6 +178,7 @@ export async function signXdr(
     if (result.signerAddress && result.signerAddress !== address) {
       throw new WalletError(`signed with ${result.signerAddress}, expected ${address}`);
     }
+    await assertWalletSignature(result.signedTxXdr, networkPassphrase, address);
     return result.signedTxXdr;
   } catch (error) {
     if (error instanceof WalletError) throw error;
