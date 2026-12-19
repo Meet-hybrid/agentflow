@@ -24,11 +24,14 @@ describe("marketplace filters (#86)", () => {
   it("defaults to open and round-trips through the URL query", () => {
     expect(parseMarketplaceFilters(new URLSearchParams()).status).toEqual(["open"]);
     const f = parseMarketplaceFilters(
-      new URLSearchParams("status=open&status=paid&taskType=js-function&minReward=2&maxReward=9"),
+      new URLSearchParams(
+        "status=open&status=paid&taskType=js-function&category=data&minReward=2&maxReward=9",
+      ),
     );
     expect(f).toEqual({
       status: ["open", "paid"],
       taskType: "js-function",
+      category: "data",
       minReward: "2",
       maxReward: "9",
     });
@@ -38,6 +41,20 @@ describe("marketplace filters (#86)", () => {
     const f = parseMarketplaceFilters(new URLSearchParams("status=bogus&taskType=nope"));
     expect(f.status).toEqual([]);
     expect(f.taskType).toBe("");
+    expect(f.category).toBe("");
+  });
+  it("keeps custom task categories so filters combine across facets (#161)", () => {
+    const f = parseMarketplaceFilters(
+      new URLSearchParams("status=open&category=machine-learning&minReward=5&maxReward=20"),
+    );
+    expect(f).toEqual({
+      status: ["open"],
+      taskType: "",
+      category: "machine-learning",
+      minReward: "5",
+      maxReward: "20",
+    });
+    expect(parseMarketplaceFilters(marketplaceQuery(f))).toEqual(f);
   });
 });
 
@@ -70,6 +87,7 @@ describe("loading a template into the form (#92)", () => {
         title: "Weekly",
         description: "d",
         acceptanceCriteria: "c",
+        category: "data",
         taskType: "csv-aggregate",
         spec: {
           type: "csv-aggregate",
@@ -87,6 +105,7 @@ describe("loading a template into the form (#92)", () => {
       now,
     );
     expect(f.title).toBe("Weekly");
+    expect(f.category).toBe("data");
     expect(f.csv).toContain("eu,1");
     expect(f.metrics).toEqual([{ id: "m1", column: "amount", op: "sum" }]);
     expect(f.amount).toBe("12.5");

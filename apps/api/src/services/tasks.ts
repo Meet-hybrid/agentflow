@@ -32,6 +32,7 @@ export interface TaskRow {
   title: string;
   description: string;
   acceptance_criteria: string;
+  category: string;
   task_type: string;
   spec: unknown;
   /** Client-only js-function tests; never exposed except to the client. */
@@ -84,6 +85,7 @@ export function taskView(
     title: row.title,
     description: row.description,
     acceptanceCriteria: row.acceptance_criteria,
+    category: row.category,
     taskType: row.task_type,
     ...(opts.includeSpec ? { spec: row.spec } : {}),
     ...(opts.includeSpec && isClient && hiddenTests.success && hiddenTests.data.length
@@ -197,16 +199,17 @@ export async function createTask(
   const specSha256 = await hashJson(req.spec);
   return withTx(db, async (tx) => {
     const { rows } = await tx.query<{ id: string }>(
-      `insert into tasks (onchain_id, client_id, title, description, acceptance_criteria, task_type,
-         spec, hidden_tests, spec_sha256, asset_code, asset_contract, amount, deadline,
+      `insert into tasks (onchain_id, client_id, title, description, acceptance_criteria, category,
+         task_type, spec, hidden_tests, spec_sha256, asset_code, asset_contract, amount, deadline,
          max_duration_seconds, status)
-       values ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,'draft') returning id`,
+       values ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,$15,'draft') returning id`,
       [
         onchainId,
         user.id,
         req.title,
         req.description,
         req.acceptanceCriteria,
+        req.category,
         req.spec.type,
         req.spec,
         // Stringified: node-pg would otherwise send a JS array as a
@@ -257,6 +260,7 @@ export async function listTasks(
   }
   if (q.status?.length) where.push(`t.status = any(${arg(q.status)})`);
   if (q.taskType) where.push(`t.task_type = ${arg(q.taskType)}`);
+  if (q.category?.length) where.push(`t.category = any(${arg(q.category)})`);
   if (q.asset) where.push(`t.asset_code = ${arg(q.asset)}`);
   if (q.minReward || q.maxReward) {
     const asset = assetFor(config, q.asset ?? config.ASSETS[0]?.code ?? "XLM");

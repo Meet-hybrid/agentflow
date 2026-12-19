@@ -55,6 +55,7 @@ export interface Task {
   title: string;
   description: string;
   acceptanceCriteria: string;
+  category: string;
   taskType: string;
   spec?: TaskSpec;
   /** js-function hidden tests; the API only returns these to the client. */
@@ -235,6 +236,7 @@ export interface TaskTemplate {
   title: string;
   description: string;
   acceptanceCriteria: string;
+  category: string;
   taskType: string;
   spec: TaskSpec;
   reward: { asset: string; amount: string };

@@ -13,6 +13,7 @@ interface TemplateRow {
   title: string;
   description: string;
   acceptance_criteria: string;
+  category: string;
   task_type: string;
   spec: unknown;
   reward_asset: string;
@@ -28,6 +29,7 @@ export function templateView(row: TemplateRow) {
     title: row.title,
     description: row.description,
     acceptanceCriteria: row.acceptance_criteria,
+    category: row.category,
     taskType: row.task_type,
     spec: row.spec,
     reward: { asset: row.reward_asset, amount: row.reward_amount },
@@ -56,14 +58,15 @@ export async function createTemplate(
 ) {
   validate(config, req);
   const { rows } = await db.query<TemplateRow>(
-    `insert into task_templates (owner_id, title, description, acceptance_criteria, task_type,
-       spec, reward_asset, reward_amount, deadline_length_seconds)
-     values ($1,$2,$3,$4,$5,$6,$7,$8,$9) returning *`,
+    `insert into task_templates (owner_id, title, description, acceptance_criteria, category,
+       task_type, spec, reward_asset, reward_amount, deadline_length_seconds)
+     values ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10) returning *`,
     [
       user.id,
       req.title,
       req.description,
       req.acceptanceCriteria,
+      req.category,
       req.spec.type,
       req.spec,
       req.reward.asset,
@@ -109,13 +112,15 @@ export async function updateTemplate(
     title: req.title ?? current.title,
     description: req.description ?? current.description,
     acceptanceCriteria: req.acceptanceCriteria ?? current.acceptance_criteria,
+    category: req.category ?? current.category,
     spec: req.spec ?? (current.spec as TaskTemplateRequest["spec"]),
     reward: req.reward ?? { asset: current.reward_asset, amount: current.reward_amount },
     deadlineLengthSeconds: req.deadlineLengthSeconds ?? current.deadline_length_seconds,
   };
   const { rows } = await db.query<TemplateRow>(
-    `update task_templates set title=$3, description=$4, acceptance_criteria=$5, task_type=$6,
-       spec=$7, reward_asset=$8, reward_amount=$9, deadline_length_seconds=$10, updated_at=now()
+    `update task_templates set title=$3, description=$4, acceptance_criteria=$5, category=$6,
+       task_type=$7, spec=$8, reward_asset=$9, reward_amount=$10,
+       deadline_length_seconds=$11, updated_at=now()
      where id=$1 and owner_id=$2 returning *`,
     [
       id,
@@ -123,6 +128,7 @@ export async function updateTemplate(
       merged.title,
       merged.description,
       merged.acceptanceCriteria,
+      merged.category,
       merged.spec.type,
       merged.spec,
       merged.reward.asset,

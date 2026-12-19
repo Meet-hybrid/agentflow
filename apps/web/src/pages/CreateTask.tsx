@@ -1,5 +1,6 @@
 import {
   CSV_AGGREGATE,
+  DEFAULT_TASK_CATEGORY,
   JS_FUNCTION,
   type JsFunctionSpec,
   type JsTestCase,
@@ -10,6 +11,7 @@ import {
   MAX_JS_TESTS,
   parseCsv,
   runCsvAggregate,
+  TASK_CATEGORIES,
 } from "@agentflow/shared";
 import { type FormEvent, useEffect, useMemo, useState } from "react";
 import { useNavigate } from "react-router";
@@ -236,6 +238,7 @@ export function templateToForm(t: TaskTemplate, now = Date.now()) {
     title: t.title,
     description: t.description,
     criteria: t.acceptanceCriteria,
+    category: t.category ?? DEFAULT_TASK_CATEGORY,
     csv: spec?.csv ?? "",
     groupBy: spec?.groupBy ?? "",
     metrics: (spec?.metrics ?? []).map((m, i) => ({ id: `m${i + 1}`, column: m.column, op: m.op })),
@@ -253,6 +256,7 @@ export function CreateTask() {
   const [title, setTitle] = useState(CSV_DEFAULTS.title);
   const [description, setDescription] = useState(CSV_DEFAULTS.description);
   const [criteria, setCriteria] = useState(CSV_DEFAULTS.criteria);
+  const [category, setCategory] = useState(DEFAULT_TASK_CATEGORY);
   const [functionName, setFunctionName] = useState("solve");
   const [prompt, setPrompt] = useState(
     "Return the sum of the numbers in the array. An empty array sums to 0.",
@@ -351,6 +355,7 @@ export function CreateTask() {
     setTitle(f.title);
     setDescription(f.description);
     setCriteria(f.criteria);
+    setCategory(f.category);
     setCsv(f.csv);
     setGroupBy(f.groupBy);
     setMetrics(f.metrics.length ? f.metrics : metrics);
@@ -374,6 +379,7 @@ export function CreateTask() {
         title,
         description,
         acceptanceCriteria: criteria,
+        category,
         spec,
         reward: { asset, amount },
         deadlineLengthSeconds: length,
@@ -404,6 +410,7 @@ export function CreateTask() {
               title,
               description,
               acceptanceCriteria: criteria,
+              category,
               ...(jsBuild.ok
                 ? jsBuild.value
                 : buildJsFunctionTask({ functionName, prompt, publicTests, hiddenTests })),
@@ -416,6 +423,7 @@ export function CreateTask() {
               title,
               description,
               acceptanceCriteria: criteria,
+              category,
               spec,
               reward: { asset, amount },
               deadline: new Date(deadline).toISOString(),
@@ -494,6 +502,22 @@ export function CreateTask() {
             maxLength={4000}
             rows={2}
           />
+        </label>
+        <label>
+          Category
+          <input
+            list="task-categories"
+            value={category}
+            onChange={(e) => setCategory(e.target.value)}
+            required
+            maxLength={50}
+            placeholder={DEFAULT_TASK_CATEGORY}
+          />
+          <datalist id="task-categories">
+            {TASK_CATEGORIES.map((c) => (
+              <option key={c} value={c} />
+            ))}
+          </datalist>
         </label>
         <fieldset>
           <legend>Task: {taskType}</legend>

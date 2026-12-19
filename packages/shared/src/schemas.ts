@@ -30,6 +30,20 @@ export const tokenRequest = z.object({ transaction: z.string().min(1).max(10_000
 export const TASK_TYPES = ["csv-aggregate", "js-function"] as const;
 export type TaskType = (typeof TASK_TYPES)[number];
 
+/** Suggested marketplace categories; task creators may also use their own. */
+export const TASK_CATEGORIES = [
+  "general",
+  "data",
+  "coding",
+  "research",
+  "writing",
+  "design",
+  "automation",
+  "other",
+] as const;
+export const DEFAULT_TASK_CATEGORY = "general";
+export const taskCategorySchema = z.string().trim().min(1).max(50);
+
 export const capabilitySchema = z.discriminatedUnion("taskType", [
   z.object({
     taskType: z.literal("csv-aggregate"),
@@ -74,6 +88,7 @@ const createTaskFields = z.object({
   title: z.string().trim().min(3).max(120),
   description: z.string().trim().min(1).max(4000),
   acceptanceCriteria: z.string().trim().min(1).max(4000),
+  category: taskCategorySchema.optional(),
   spec: taskSpecSchema,
   /**
    * js-function only: extra tests the platform runs at verification time
@@ -95,13 +110,12 @@ const createTaskFields = z.object({
     .default({ maxDurationSeconds: 60 }),
 });
 
-export const createTaskRequest = createTaskFields.refine(
-  (req) => !req.hiddenTests?.length || req.spec.type === "js-function",
-  {
+export const createTaskRequest = createTaskFields
+  .extend({ category: taskCategorySchema.default(DEFAULT_TASK_CATEGORY) })
+  .refine((req) => !req.hiddenTests?.length || req.spec.type === "js-function", {
     message: "hiddenTests are only supported for js-function tasks",
     path: ["hiddenTests"],
-  },
-);
+  });
 export type CreateTaskRequest = z.infer<typeof createTaskRequest>;
 
 /**
@@ -109,8 +123,16 @@ export type CreateTaskRequest = z.infer<typeof createTaskRequest>;
  * same schemas, with the deadline stored as a length from creation time.
  */
 export const taskTemplateRequest = createTaskFields
-  .pick({ title: true, description: true, acceptanceCriteria: true, spec: true, reward: true })
+  .pick({
+    title: true,
+    description: true,
+    acceptanceCriteria: true,
+    category: true,
+    spec: true,
+    reward: true,
+  })
   .extend({
+    category: taskCategorySchema.default(DEFAULT_TASK_CATEGORY),
     deadlineLengthSeconds: z
       .number()
       .int()
@@ -119,7 +141,9 @@ export const taskTemplateRequest = createTaskFields
   });
 export type TaskTemplateRequest = z.infer<typeof taskTemplateRequest>;
 
-export const updateTaskTemplateRequest = taskTemplateRequest.partial();
+export const updateTaskTemplateRequest = taskTemplateRequest
+  .partial()
+  .extend({ category: taskCategorySchema.optional() });
 
 const scaledDecimal = (s: string) => {
   const [whole, frac = ""] = s.split(".");
@@ -132,10 +156,25 @@ const statusFilter = z
   .transform((v) => (Array.isArray(v) ? v : v.split(",")).map((x) => x.trim()).filter(Boolean))
   .pipe(z.array(z.enum(TASK_STATUSES)).min(1).max(TASK_STATUSES.length));
 
+/** One category, a comma-separated list, or repeated `category` parameters. */
+const categoryFilter = z
+  .union([z.string(), z.array(z.string())])
+  .optional()
+  .transform((v) => {
+    const raw = v === undefined ? [] : Array.isArray(v) ? v : [v];
+    return raw
+      .flatMap((s) => s.split(","))
+      .map((s) => s.trim())
+      .filter(Boolean);
+  })
+  .pipe(z.array(taskCategorySchema).max(20))
+  .transform((v) => (v.length ? v : undefined));
+
 export const taskListQuery = z
   .object({
     status: statusFilter.optional(),
     taskType: z.enum(TASK_TYPES).optional(),
+    category: categoryFilter,
     asset: z.string().max(12).optional(),
     minReward: decimalAmount.optional(),
     maxReward: decimalAmount.optional(),
