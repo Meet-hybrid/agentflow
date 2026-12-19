@@ -1,5 +1,7 @@
 import {
   DEFAULT_ARTIFACT_CONTENT_TYPES,
+  isCsvAggregateSpec,
+  isJsFunctionSpec,
   type JsFunctionSpec,
   type JsTestCase,
 } from "@agentflow/shared";
@@ -154,7 +156,7 @@ export function TaskDetail() {
           <p className="prewrap">{task.description}</p>
           <h3>Acceptance criteria</h3>
           <p className="prewrap">{task.acceptanceCriteria}</p>
-          {task.spec?.type === "csv-aggregate" && (
+          {isCsvAggregateSpec(task.spec) && (
             <>
               <h3>Specification ({task.taskType})</h3>
               <p className="muted">
@@ -168,7 +170,7 @@ export function TaskDetail() {
               </details>
             </>
           )}
-          {task.spec?.type === "js-function" && (
+          {isJsFunctionSpec(task.spec) && (
             <JsFunctionSpecView spec={task.spec} hiddenTests={task.hiddenTests} />
           )}
         </div>

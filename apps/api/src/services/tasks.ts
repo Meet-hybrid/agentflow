@@ -2,21 +2,16 @@ import { randomBytes } from "node:crypto";
 import {
   applyOffchain,
   type CreateTaskRequest,
-  type CsvAggregateSpec,
   checkAction,
   hashJson,
-  type JsFunctionSpec,
   jsHiddenTestsSchema,
-  OUTPUT_SCHEMAS,
   type Role,
-  runCsvAggregate,
   submissionDigest,
   type submissionRequest,
   type TaskStatus,
-  type TaskType,
   type taskListQuery,
+  taskTypeRegistry,
 } from "@agentflow/shared";
-import { runJsFunctionTestsIsolated } from "@agentflow/shared/js-function-runner";
 import { fromBaseUnits, toBaseUnits } from "@agentflow/stellar";
 import type { z } from "zod";
 import type { AgentPrincipal, Principal, UserPrincipal } from "../auth.ts";
@@ -33,6 +28,7 @@ export interface TaskRow {
   description: string;
   acceptance_criteria: string;
   task_type: string;
+  task_type_version?: number;
   spec: unknown;
   /** Client-only js-function tests; never exposed except to the client. */
   hidden_tests: unknown;
@@ -85,6 +81,7 @@ export function taskView(
     description: row.description,
     acceptanceCriteria: row.acceptance_criteria,
     taskType: row.task_type,
+    taskTypeVersion: row.task_type_version ?? 1,
     ...(opts.includeSpec ? { spec: row.spec } : {}),
     ...(opts.includeSpec && isClient && hiddenTests.success && hiddenTests.data.length
       ? { hiddenTests: hiddenTests.data }
@@ -182,33 +179,48 @@ export async function createTask(
   if (deadline.getTime() > now + 89 * 86_400_000)
     throw badRequest("deadline must be within 89 days");
 
-  // Validate that the task can actually be executed before accepting it.
-  // (js-function specs are fully checked by their schema; whether a solution
-  // exists is up to the client.)
-  if (req.spec.type === "csv-aggregate") {
+  // Resolve the registered (type, version) definition and validate executability.
+  const def = taskTypeRegistry.get(req.spec.type, req.spec.version);
+  if (!def) {
+    const known = taskTypeRegistry.has(req.spec.type);
+    throw badRequest(
+      known
+        ? `unsupported version ${req.spec.version} for task type "${req.spec.type}"`
+        : `unknown task type "${req.spec.type}"`,
+    );
+  }
+  const parsedSpec = def.specSchema.safeParse(req.spec);
+  if (!parsedSpec.success) {
+    throw badRequest(
+      `invalid ${def.name} v${def.version} specification`,
+      parsedSpec.error.issues.map((i) => ({ path: i.path.join("."), message: i.message })),
+    );
+  }
+  if (def.validateExecutable) {
     try {
-      runCsvAggregate(req.spec);
+      def.validateExecutable(parsedSpec.data);
     } catch (e) {
       throw badRequest(`task input is not executable: ${(e as Error).message}`);
     }
   }
 
   const onchainId = randomBytes(32).toString("hex");
-  const specSha256 = await hashJson(req.spec);
+  const specSha256 = await hashJson(parsedSpec.data);
   return withTx(db, async (tx) => {
     const { rows } = await tx.query<{ id: string }>(
       `insert into tasks (onchain_id, client_id, title, description, acceptance_criteria, task_type,
-         spec, hidden_tests, spec_sha256, asset_code, asset_contract, amount, deadline,
-         max_duration_seconds, status)
-       values ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,'draft') returning id`,
+         task_type_version, spec, hidden_tests, spec_sha256, asset_code, asset_contract, amount,
+         deadline, max_duration_seconds, status)
+       values ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,$15,'draft') returning id`,
       [
         onchainId,
         user.id,
         req.title,
         req.description,
         req.acceptanceCriteria,
-        req.spec.type,
-        req.spec,
+        def.name,
+        def.version,
+        parsedSpec.data,
         // Stringified: node-pg would otherwise send a JS array as a
         // Postgres array literal, not JSON. Null when there are none.
         req.hiddenTests?.length ? JSON.stringify(req.hiddenTests) : null,
@@ -435,9 +447,12 @@ export async function createSubmission(
     throw badRequest("evidence.specSha256 does not match the task specification");
   }
 
-  const schema = OUTPUT_SCHEMAS[current.task_type as TaskType];
-  if (!schema) throw badRequest(`unsupported task type ${current.task_type}`);
-  const parsedOutput = schema.safeParse(req.output);
+  const version = current.task_type_version ?? 1;
+  const def = taskTypeRegistry.get(current.task_type, version);
+  if (!def) {
+    throw badRequest(`unsupported task type ${current.task_type} v${version}`);
+  }
+  const parsedOutput = def.outputSchema.safeParse(req.output);
   if (!parsedOutput.success) {
     throw badRequest(
       `output does not match the ${current.task_type} output format`,
@@ -563,63 +578,29 @@ function checkEvidenceArtifactHashes(
   }
 }
 
-/** Hard limit for running a js-function submission's tests. */
+/** Hard limit for running isolated verification tests. */
 const VERIFY_TIMEOUT_MS = 30_000;
 
 /**
- * Independent check of a submission, by task type:
- * - csv-aggregate: deterministic re-execution, compared by output hash;
- * - js-function: the client's tests, run in an isolated interpreter.
+ * Independent check of a submission, dispatched via `taskTypeRegistry` using
+ * the task's stored `(task_type, task_type_version)` (defaulting legacy rows
+ * without a stored version to version 1).
  */
 async function verify(task: TaskRow, output: unknown, outputSha256: string) {
-  if (task.task_type === "js-function") {
-    const spec = task.spec as JsFunctionSpec;
-    const code = (output as { code: string }).code;
-    const report = await runJsFunctionTestsIsolated(spec, code, {
-      timeoutMs: VERIFY_TIMEOUT_MS,
-    });
-    if (task.hidden_tests == null) return { ...report, outputSha256 };
-    const hidden = jsHiddenTestsSchema.safeParse(task.hidden_tests);
-    if (!hidden.success) {
-      // Stored hidden tests that no longer parse must fail closed, not be
-      // silently skipped.
-      return { ...report, matches: false, hiddenTestsPassed: false, outputSha256 };
-    }
-    if (!hidden.data.length) return { ...report, outputSha256 };
-    // Run the hidden set as its own suite and keep only the verdict: the
-    // stored report is shown to the agent, so it must not carry hidden
-    // inputs, expected values, counts or per-test failures.
-    const hiddenReport = await runJsFunctionTestsIsolated({ ...spec, tests: hidden.data }, code, {
-      timeoutMs: VERIFY_TIMEOUT_MS,
-    });
-    return {
-      ...report,
-      matches: report.matches && hiddenReport.matches,
-      hiddenTestsPassed: hiddenReport.matches,
-      durationMs: report.durationMs + hiddenReport.durationMs,
-      outputSha256,
-    };
+  const version = task.task_type_version ?? 1;
+  const def = taskTypeRegistry.get(task.task_type, version);
+  if (!def) {
+    throw badRequest(`unsupported task type ${task.task_type} v${version}`);
   }
-  const started = Date.now();
-  try {
-    const expected = runCsvAggregate(task.spec as CsvAggregateSpec);
-    const expectedOutputSha256 = await hashJson(expected);
-    return {
-      method: "deterministic-recompute",
-      matches: expectedOutputSha256 === outputSha256,
-      expectedOutputSha256,
-      outputSha256,
-      durationMs: Date.now() - started,
-    };
-  } catch (e) {
-    return {
-      method: "deterministic-recompute",
-      matches: false,
-      error: (e as Error).message,
-      outputSha256,
-      durationMs: Date.now() - started,
-    };
-  }
+  return def.verify({
+    spec: task.spec as { type: string; version: number },
+    output,
+    outputSha256,
+    options: {
+      timeoutMs: VERIFY_TIMEOUT_MS,
+      hiddenTests: task.hidden_tests,
+    },
+  });
 }
 
 // ----- History ----------------------------------------------------------------

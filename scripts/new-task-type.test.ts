@@ -88,6 +88,7 @@ describe("pnpm new-task-type", () => {
 
     const shared = await readFile(join(root, "packages/shared/src/text-stats.ts"), "utf8");
     expect(shared).toContain("textStatsSpecSchema");
+    expect(shared).toContain("textStatsTaskTypeV1");
     expect(shared).toContain("runTextStats");
     expect(shared).toContain("TODO");
     const executor = await readFile(
@@ -98,11 +99,15 @@ describe("pnpm new-task-type", () => {
     expect(executor).toContain("TODO");
     const index = await readFile(join(root, "packages/shared/src/index.ts"), "utf8");
     expect(index).toContain('export * from "./text-stats.ts";');
+    const registry = await readFile(join(root, "packages/shared/src/registry.ts"), "utf8");
+    expect(registry).toContain('import { textStatsTaskTypeV1 } from "./text-stats.ts";');
+    expect(registry).toContain("taskTypeRegistry.register(textStatsTaskTypeV1);");
 
-    // The generated files type-check in their packages (shared includes the
-    // generated test; the agent includes the generated executor).
+    // The generated files type-check across shared, API, and reference-agent
+    // without editing any switch statements.
     const tsc = join(root, "node_modules/.bin/tsc");
     await exec(tsc, ["-p", "packages/shared/tsconfig.json"], { cwd: root });
+    await exec(tsc, ["-p", "apps/api/tsconfig.json"], { cwd: root });
     await exec(tsc, ["-p", "agents/reference-agent/tsconfig.json"], { cwd: root });
 
     // And the generated placeholder test passes.
@@ -110,7 +115,7 @@ describe("pnpm new-task-type", () => {
     const { stdout } = await exec(vitest, ["run", "test/text-stats.test.ts"], {
       cwd: join(root, "packages/shared"),
     });
-    expect(stdout).toContain("2 passed");
+    expect(stdout).toContain("3 passed");
   }, 120_000);
 
   it("refuses a name that already exists", async () => {

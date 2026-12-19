@@ -1,5 +1,6 @@
 import {
   CSV_AGGREGATE,
+  isCsvAggregateSpec,
   JS_FUNCTION,
   type JsFunctionSpec,
   type JsTestCase,
@@ -231,7 +232,7 @@ function defaultDeadline() {
 
 /** Form values a loaded template fills in; deadline is now + its length. */
 export function templateToForm(t: TaskTemplate, now = Date.now()) {
-  const spec = t.spec.type === "csv-aggregate" ? t.spec : null;
+  const spec = isCsvAggregateSpec(t.spec) ? t.spec : null;
   return {
     title: t.title,
     description: t.description,

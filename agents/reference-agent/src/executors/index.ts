@@ -5,7 +5,13 @@
  * the REST API directly; see docs/agents/README.md).
  */
 import { fileURLToPath } from "node:url";
-import { type CsvAggregateSpec, csvAggregateSpecSchema, hashJson } from "@agentflow/shared";
+import {
+  type CsvAggregateSpec,
+  csvAggregateSpecSchema,
+  hashJson,
+  type TaskTypeRegistry,
+  taskTypeRegistry,
+} from "@agentflow/shared";
 import { runSandboxed } from "../sandbox.ts";
 import { type CodeWriter, jsFunctionExecutor } from "./js-function.ts";
 
@@ -94,17 +100,49 @@ export const csvAggregateExecutor: TaskExecutor = {
   },
 };
 
+export interface CreateExecutorsOptions {
+  writer?: CodeWriter;
+  /** Additional executors keyed by `executorKey` (matching registry definitions). */
+  extraExecutors?: Record<string, TaskExecutor>;
+  /** Override the task-type registry (defaults to shared `taskTypeRegistry`). */
+  registry?: TaskTypeRegistry;
+}
+
 /**
- * The executors an agent runs. With a `writer` (an AI model) the agent can
- * also take js-function tasks.
+ * The executors an agent runs, resolved from the shared `taskTypeRegistry`
+ * using each registered task type's `executorKey`. Adding a new task type to
+ * the registry (along with a matching executor in `extraExecutors`) makes it
+ * discoverable here without editing switch statements.
  */
-export function createExecutors(opts: { writer?: CodeWriter } = {}): Record<string, TaskExecutor> {
-  const executors: Record<string, TaskExecutor> = {
-    [csvAggregateExecutor.taskType]: csvAggregateExecutor,
+export function createExecutors(opts: CreateExecutorsOptions = {}): Record<string, TaskExecutor> {
+  const registry = opts.registry ?? taskTypeRegistry;
+  const byKey: Record<string, TaskExecutor> = {
+    "csv-aggregate": csvAggregateExecutor,
+    ...(opts.writer ? { "js-function": jsFunctionExecutor({ writer: opts.writer }) } : {}),
+    ...(opts.extraExecutors ?? {}),
   };
-  if (opts.writer) {
-    const js = jsFunctionExecutor({ writer: opts.writer });
-    executors[js.taskType] = js;
+
+  const executors: Record<string, TaskExecutor> = {};
+  for (const def of registry.list()) {
+    const impl = byKey[def.executorKey];
+    if (impl && !Object.hasOwn(executors, def.name)) {
+      executors[def.name] = impl;
+    }
   }
   return executors;
+}
+
+/**
+ * Looks up the executor for `(taskType, version)` by reading the task type's
+ * `executorKey` from `taskTypeRegistry`.
+ */
+export function resolveExecutor(
+  executors: Record<string, TaskExecutor>,
+  taskType: string,
+  version = 1,
+  registry: TaskTypeRegistry = taskTypeRegistry,
+): TaskExecutor | undefined {
+  const def = registry.get(taskType, version);
+  if (!def) return undefined;
+  return executors[def.name] ?? executors[def.executorKey];
 }

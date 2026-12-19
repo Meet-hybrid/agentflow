@@ -1,12 +1,13 @@
 /** Request/response schemas shared by the API, web app and agents. */
 import { z } from "zod";
-import { csvAggregateOutputSchema, csvAggregateSpecSchema } from "./csv-aggregate.ts";
-import {
-  jsFunctionOutputSchema,
-  jsFunctionSpecSchema,
-  jsHiddenTestsSchema,
-} from "./js-function.ts";
+import type { CsvAggregateSpec } from "./csv-aggregate.ts";
+import { type JsFunctionSpec, jsHiddenTestsSchema } from "./js-function.ts";
 import { TASK_STATUSES } from "./lifecycle.ts";
+import {
+  csvAggregateSubmissionOutputSchema,
+  jsFunctionTaskTypeV1,
+  taskTypeRegistry,
+} from "./registry.ts";
 
 export const stellarAddress = z
   .string()
@@ -30,31 +31,91 @@ export const tokenRequest = z.object({ transaction: z.string().min(1).max(10_000
 export const TASK_TYPES = ["csv-aggregate", "js-function"] as const;
 export type TaskType = (typeof TASK_TYPES)[number];
 
-export const capabilitySchema = z.discriminatedUnion("taskType", [
-  z.object({
-    taskType: z.literal("csv-aggregate"),
-    maxRows: z.number().int().positive().max(10_000).optional(),
-  }),
-  z.object({ taskType: z.literal("js-function") }),
-]);
+/**
+ * Capability schema backed by `taskTypeRegistry`. Any task type registered in
+ * the registry is accepted automatically without editing this file.
+ */
+export const capabilitySchema = z
+  .looseObject({
+    taskType: z.string().min(1),
+  })
+  .superRefine((val, ctx) => {
+    const defs = taskTypeRegistry.allForName(val.taskType);
+    if (defs.length === 0) {
+      ctx.addIssue({
+        code: "custom",
+        path: ["taskType"],
+        message: `unknown task type "${val.taskType}"`,
+      });
+      return;
+    }
+    const latest = defs[defs.length - 1];
+    if (!latest) return;
+    const parsed = latest.capabilitySchema.safeParse(val);
+    if (!parsed.success) {
+      for (const issue of parsed.error.issues) {
+        ctx.addIssue({
+          code: "custom",
+          path: issue.path,
+          message: issue.message,
+        });
+      }
+    }
+  });
 
-/** A task's input, by task type. */
-export const taskSpecSchema = z.discriminatedUnion("type", [
-  csvAggregateSpecSchema,
-  jsFunctionSpecSchema,
-]);
-export type TaskSpec = z.infer<typeof taskSpecSchema>;
+/**
+ * A task's input, validated dynamically against `(spec.type, spec.version)` in
+ * `taskTypeRegistry`. Rejects unknown task types or unsupported versions.
+ */
+export const taskSpecSchema = z
+  .looseObject({
+    type: z.string().min(1),
+    version: z.number().int().positive(),
+  })
+  .superRefine((val, ctx) => {
+    const def = taskTypeRegistry.get(val.type, val.version);
+    if (!def) {
+      const knownType = taskTypeRegistry.has(val.type);
+      ctx.addIssue({
+        code: "custom",
+        path: knownType ? ["version"] : ["type"],
+        message: knownType
+          ? `unsupported version ${val.version} for task type "${val.type}"`
+          : `unknown task type "${val.type}"`,
+      });
+      return;
+    }
+    const parsed = def.specSchema.safeParse(val);
+    if (!parsed.success) {
+      for (const issue of parsed.error.issues) {
+        ctx.addIssue({
+          code: "custom",
+          path: issue.path,
+          message: issue.message,
+        });
+      }
+    }
+  });
+export type BuiltinTaskSpec = CsvAggregateSpec | JsFunctionSpec;
+export type CustomTaskSpec = {
+  type: string;
+  version: number;
+  [key: string]: unknown;
+};
+export type TaskSpec = BuiltinTaskSpec | CustomTaskSpec;
 
-/** Submitted csv-aggregate output, with size limits. */
-const csvAggregateSubmissionOutput = csvAggregateOutputSchema.extend({
-  columns: z.array(z.string().max(200)).max(20),
-  rows: z.array(z.array(z.string().max(200)).max(20)).max(10_000),
-});
+export function isCsvAggregateSpec(spec: TaskSpec | null | undefined): spec is CsvAggregateSpec {
+  return spec?.type === "csv-aggregate" && spec.version === 1;
+}
 
-/** Output schema for each task type. */
+export function isJsFunctionSpec(spec: TaskSpec | null | undefined): spec is JsFunctionSpec {
+  return spec?.type === "js-function" && spec.version === 1;
+}
+
+/** Backwards-compatible map of built-in v1 output schemas; prefer `taskTypeRegistry.get(name, version)?.outputSchema`. */
 export const OUTPUT_SCHEMAS = {
-  "csv-aggregate": csvAggregateSubmissionOutput,
-  "js-function": jsFunctionOutputSchema,
+  "csv-aggregate": csvAggregateSubmissionOutputSchema,
+  "js-function": jsFunctionTaskTypeV1.outputSchema,
 } as const;
 
 export const registerAgentRequest = z.object({
@@ -96,7 +157,9 @@ const createTaskFields = z.object({
 });
 
 export const createTaskRequest = createTaskFields.refine(
-  (req) => !req.hiddenTests?.length || req.spec.type === "js-function",
+  (req) =>
+    !req.hiddenTests?.length ||
+    Boolean(taskTypeRegistry.get(req.spec.type, req.spec.version)?.supportsHiddenTests),
   {
     message: "hiddenTests are only supported for js-function tasks",
     path: ["hiddenTests"],
@@ -135,7 +198,10 @@ const statusFilter = z
 export const taskListQuery = z
   .object({
     status: statusFilter.optional(),
-    taskType: z.enum(TASK_TYPES).optional(),
+    taskType: z
+      .string()
+      .refine((name) => taskTypeRegistry.has(name), "unknown task type")
+      .optional(),
     asset: z.string().max(12).optional(),
     minReward: decimalAmount.optional(),
     maxReward: decimalAmount.optional(),

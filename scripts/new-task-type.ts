@@ -4,13 +4,13 @@
  *
  *   pnpm new-task-type <name>          # e.g. pnpm new-task-type text-stats
  *
- * Generates the shared spec/output schemas and checker stub, its test, and
- * the reference-agent executor stub, each with TODOs where the real logic
- * goes, and exports the new module from @agentflow/shared. It deliberately
- * does not wire the type into the API or the agent: follow
- * docs/development/adding-a-task-type.md for the registration steps (the
- * command prints them too). Refuses a name that already exists.
+ * Generates the shared spec/output/capability schemas, checker stub, and
+ * versioned `TaskTypeDefinition` (`v1`), registers it in the shared task-type
+ * registry, exports the module from `@agentflow/shared`, and generates the
+ * shared test and reference-agent executor stub. Refuses a name that already
+ * exists.
  */
+import { realpathSync } from "node:fs";
 import { access, mkdir, readFile, writeFile } from "node:fs/promises";
 import { dirname, join, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
@@ -59,6 +59,8 @@ function sharedModule(name: string): string {
  */
 import { z } from "zod";
 import { TaskInputError } from "./csv-aggregate.ts";
+import { hashJson } from "./digest.ts";
+import type { TaskTypeDefinition } from "./registry.ts";
 
 export const ${NAME} = "${name}" as const;
 // TODO set a spec size cap that keeps checking fast and memory small.
@@ -85,6 +87,11 @@ export const ${nameCamel}OutputSchema = z.object({
 });
 export type ${Name}Output = z.infer<typeof ${nameCamel}OutputSchema>;
 
+export const ${nameCamel}CapabilitySchema = z.object({
+  taskType: z.literal(${NAME}),
+});
+export type ${Name}Capability = z.infer<typeof ${nameCamel}CapabilitySchema>;
+
 /**
  * Deterministic checker: computes the expected output for a spec.
  * TODO implement it. Throw TaskInputError for input that can never
@@ -95,6 +102,45 @@ export function run${Name}(spec: ${Name}Spec): ${Name}Output {
   void spec;
   throw new TaskInputError("TODO: implement the ${name} checker");
 }
+
+/** Registered v1 task-type definition for \`${name}\`. */
+export const ${nameCamel}TaskTypeV1: TaskTypeDefinition<
+  ${Name}Spec,
+  ${Name}Output,
+  ${Name}Capability
+> = {
+  name: ${NAME},
+  version: 1,
+  specSchema: ${nameCamel}SpecSchema,
+  outputSchema: ${nameCamel}OutputSchema,
+  capabilitySchema: ${nameCamel}CapabilitySchema,
+  executorKey: ${NAME},
+  validateExecutable(spec) {
+    run${Name}(spec);
+  },
+  async verify({ spec, outputSha256 }) {
+    const started = Date.now();
+    try {
+      const expected = run${Name}(spec);
+      const expectedOutputSha256 = await hashJson(expected);
+      return {
+        method: "deterministic-recompute",
+        matches: expectedOutputSha256 === outputSha256,
+        expectedOutputSha256,
+        outputSha256,
+        durationMs: Date.now() - started,
+      };
+    } catch (e) {
+      return {
+        method: "deterministic-recompute",
+        matches: false,
+        error: (e as Error).message,
+        outputSha256,
+        durationMs: Date.now() - started,
+      };
+    }
+  },
+};
 `;
 }
 
@@ -102,6 +148,7 @@ function sharedTest(name: string): string {
   const Name = pascal(name);
   const nameCamel = camel(name);
   return `import { describe, expect, it } from "vitest";
+import { getTaskType } from "../src/registry.ts";
 import { run${Name}, ${nameCamel}SpecSchema } from "../src/${name}.ts";
 
 // TODO replace these placeholders with real cases: a worked example with
@@ -115,6 +162,13 @@ describe("${name}", () => {
     expect(() =>
       ${nameCamel}SpecSchema.parse({ type: "other", version: 1, input: "x" }),
     ).toThrow();
+  });
+
+  it("is registered in the versioned task-type registry", () => {
+    const def = getTaskType("${name}", 1);
+    expect(def?.name).toBe("${name}");
+    expect(def?.version).toBe(1);
+    expect(def?.executorKey).toBe("${name}");
   });
 
   it("checker is not implemented yet", () => {
@@ -206,14 +260,21 @@ export async function scaffoldTaskType(name: string, root: string): Promise<Scaf
     },
   ];
   const indexPath = "packages/shared/src/index.ts";
-  const schemasPath = "packages/shared/src/schemas.ts";
+  const registryPath = "packages/shared/src/registry.ts";
+  const nameCamel = camel(name);
+  const definitionSymbol = `${nameCamel}TaskTypeV1`;
 
   // Refuse a name that already exists, before writing anything: a
   // registered type, a module/test/executor file, or an export.
-  const schemas = await readFile(join(root, schemasPath), "utf8").catch(() => "");
-  const taskTypes = /TASK_TYPES = \[([^\]]*)\]/.exec(schemas)?.[1] ?? "";
-  if (taskTypes.includes(`"${name}"`)) {
-    throw new Error(`task type ${name} already exists in TASK_TYPES (${schemasPath})`);
+  const registry = await readFile(join(root, registryPath), "utf8");
+  const importLine = `import { ${definitionSymbol} } from "./${name}.ts";`;
+  const registerLine = `taskTypeRegistry.register(${definitionSymbol});`;
+  if (
+    registry.includes(`name: "${name}"`) ||
+    registry.includes(importLine) ||
+    registry.includes(registerLine)
+  ) {
+    throw new Error(`task type ${name} already exists in ${registryPath}`);
   }
   for (const target of targets) {
     if (await exists(join(root, target.path))) {
@@ -236,14 +297,38 @@ export async function scaffoldTaskType(name: string, root: string): Promise<Scaf
   lines.splice(at === -1 ? lines.length : at, 0, exportLine);
   await writeFile(join(root, indexPath), `${lines.join("\n")}\n`);
 
+  // Register the v1 TaskTypeDefinition in packages/shared/src/registry.ts so
+  // shared schemas, API validation/verification, OpenAPI discovery, and
+  // reference-agent executor lookup pick it up automatically.
+  const registryLines = registry.trimEnd().split("\n");
+  const patternLine = registryLines.findIndex((line) =>
+    line.startsWith("export const TASK_TYPE_NAME_PATTERN"),
+  );
+  if (patternLine === -1) {
+    throw new Error(`could not find import insertion point in ${registryPath}`);
+  }
+  const importAt =
+    patternLine > 0 && registryLines[patternLine - 1] === "" ? patternLine - 1 : patternLine;
+  registryLines.splice(importAt, 0, importLine);
+
+  let lastRegisterLine = -1;
+  for (let i = 0; i < registryLines.length; i++) {
+    if (registryLines[i].startsWith("taskTypeRegistry.register(")) {
+      lastRegisterLine = i;
+    }
+  }
+  if (lastRegisterLine === -1) {
+    throw new Error(`could not find taskTypeRegistry.register() calls in ${registryPath}`);
+  }
+  registryLines.splice(lastRegisterLine + 1, 0, registerLine);
+  await writeFile(join(root, registryPath), `${registryLines.join("\n")}\n`);
+
   return {
-    files: [...targets.map((t) => t.path), indexPath],
+    files: [...targets.map((t) => t.path), indexPath, registryPath],
     nextSteps: [
-      `Implement the spec/output schemas and run${pascal(name)} in packages/shared/src/${name}.ts, with real tests in packages/shared/test/${name}.test.ts.`,
-      `Register the type in packages/shared/src/schemas.ts: TASK_TYPES, capabilitySchema, taskSpecSchema and OUTPUT_SCHEMAS.`,
-      "Teach the API in apps/api/src/services/tasks.ts: validate the spec is executable in createTask, and add a verify() branch for the type.",
-      `Register ${camel(name)}Executor in createExecutors (agents/reference-agent/src/executors/index.ts) and add the capability to the agent's registration.`,
-      "Follow docs/development/adding-a-task-type.md for the full checklist, including what makes a checker safe.",
+      `Implement the spec/output/capability schemas and run${pascal(name)} (or custom verify) in packages/shared/src/${name}.ts, with real tests in packages/shared/test/${name}.test.ts.`,
+      `Register ${nameCamel}Executor in createExecutors (agents/reference-agent/src/executors/index.ts) under executorKey "${name}" and add the capability to the agent's registration.`,
+      "Run the shared conformance suite (pnpm --filter @agentflow/shared test) and follow docs/development/adding-a-task-type.md for the full checklist, including what makes a checker safe.",
     ],
   };
 }
@@ -281,6 +366,9 @@ async function main(argv: string[]): Promise<number> {
   }
 }
 
-if (process.argv[1] && resolve(process.argv[1]) === fileURLToPath(import.meta.url)) {
+if (
+  process.argv[1] &&
+  realpathSync(process.argv[1]) === realpathSync(fileURLToPath(import.meta.url))
+) {
   process.exitCode = await main(process.argv.slice(2));
 }

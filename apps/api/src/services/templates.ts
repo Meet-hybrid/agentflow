@@ -1,5 +1,5 @@
 import type { TaskTemplateRequest, updateTaskTemplateRequest } from "@agentflow/shared";
-import { runCsvAggregate } from "@agentflow/shared";
+import { taskTypeRegistry } from "@agentflow/shared";
 import type { z } from "zod";
 import type { UserPrincipal } from "../auth.ts";
 import type { Config } from "../config.ts";
@@ -39,11 +39,17 @@ export function templateView(row: TemplateRow) {
 
 function validate(config: Config, req: Partial<TaskTemplateRequest>) {
   if (req.reward) assetFor(config, req.reward.asset);
-  if (req.spec?.type === "csv-aggregate") {
-    try {
-      runCsvAggregate(req.spec);
-    } catch (e) {
-      throw badRequest(`task input is not executable: ${(e as Error).message}`);
+  if (req.spec) {
+    const def = taskTypeRegistry.get(req.spec.type, req.spec.version);
+    if (!def) {
+      throw badRequest(`unsupported task type "${req.spec.type}" version ${req.spec.version}`);
+    }
+    if (def.validateExecutable) {
+      try {
+        def.validateExecutable(req.spec);
+      } catch (e) {
+        throw badRequest(`task input is not executable: ${(e as Error).message}`);
+      }
     }
   }
 }

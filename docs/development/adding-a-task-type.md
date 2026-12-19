@@ -1,10 +1,11 @@
 # Adding a task type
 
-A task type is a contract between four places: the shared package defines
-the input, the output and the checker; the API registers the type and
-verifies submissions with the checker; the reference agent executes it; and
-tests prove all three agree. This guide walks through each step, using
-`csv-aggregate` — the reference task type — as the worked example.
+A task type is registered once as a versioned `TaskTypeDefinition` in the
+shared task-type registry (`packages/shared/src/registry.ts`). Shared
+schemas, API validation and verification, OpenAPI discovery, and
+reference-agent executor lookup all read from this registry — no hardcoded
+switch statements need to be edited when adding a new task type or a new
+version of an existing one.
 
 Start with the scaffold, then work through the steps it prints:
 
@@ -12,12 +13,12 @@ Start with the scaffold, then work through the steps it prints:
 pnpm new-task-type text-stats
 ```
 
-That generates `packages/shared/src/text-stats.ts` (spec/output schemas and
-a checker stub), `packages/shared/test/text-stats.test.ts`, and
-`agents/reference-agent/src/executors/text-stats.ts`, exports the new module
-from `@agentflow/shared`, and refuses a name that already exists. Everything
-below is the wiring it deliberately leaves to you, because each step needs a
-decision, not boilerplate.
+That generates `packages/shared/src/text-stats.ts` (spec/output/capability
+schemas, checker stub, and `textStatsTaskTypeV1`),
+`packages/shared/test/text-stats.test.ts`, and
+`agents/reference-agent/src/executors/text-stats.ts`, exports the module
+from `@agentflow/shared`, registers `textStatsTaskTypeV1` in
+`packages/shared/src/registry.ts`, and refuses a name that already exists.
 
 ## 0. First decide how a submission is checked
 
@@ -81,44 +82,63 @@ Keep this module free of Node-only imports if the web app needs it —
 `js-function.ts` holds only schemas for exactly that reason, with the
 runner in a separate module.
 
-## 2. Shared package: registration
+## 2. Shared package: versioned registry (`TaskTypeDefinition`)
 
-In `packages/shared/src/schemas.ts`, register the type in four places —
-`csv-aggregate` appears in each:
+Each `(name, version)` pair is registered in
+`packages/shared/src/registry.ts` via `taskTypeRegistry.register(def)`.
+`pnpm new-task-type` already creates `<name>TaskTypeV1` and registers it in
+`registry.ts`.
 
-1. `TASK_TYPES` — the list the API validates `taskType` queries against.
-2. `capabilitySchema` — what an agent declares when registering. Add
-   per-agent limits here if the type has a natural one (`csv-aggregate`
-   has `maxRows`); the agent's `evaluate` receives them.
-3. `taskSpecSchema` — the discriminated union of specs, keyed on `type`.
-   This is what makes `POST /tasks` accept the new spec.
-4. `OUTPUT_SCHEMAS` — the output schema the API checks submissions
-   against, keyed by task type. Add submission-specific size limits here
-   if the stored output needs tighter bounds than the checker's output
-   (`csvAggregateSubmissionOutput` caps columns, rows and cell length).
+A `TaskTypeDefinition` declares:
 
-## 3. API: creation validation and verification
+- `name` — kebab-case task type name (e.g. `"text-stats"`).
+- `version` — positive integer (`1`, `2`, ...). Duplicate `(name, version)`
+  registrations throw `DuplicateTaskTypeError`.
+- `specSchema` — validates specs for `(name, version)`.
+- `outputSchema` — validates submitted outputs (with submission size caps).
+- `capabilitySchema` — validates agent capability entries for this type.
+- `executorKey` — key used by the reference agent to locate an executor.
+- `validateExecutable(spec)` (optional) — pre-creation check run when
+  creating a draft task so unexecutable specs fail fast with `400`.
+- `verify({ spec, output, outputSha256, options })` — pure, deterministic
+  verifier returning a `VerificationReport` (`{ method, matches, ... }`).
 
-In `apps/api/src/services/tasks.ts`:
+Because `packages/shared/src/schemas.ts`, `apps/api/src/services/tasks.ts`,
+`apps/api/src/openapi.ts`, and `agents/reference-agent/src/executors/index.ts`
+all read from `taskTypeRegistry`, registering a new definition automatically
+wires it through:
 
-- **`createTask`**: prove the spec is executable before accepting it, the
-  way `csv-aggregate` specs are run through `runCsvAggregate` and rejected
-  with `task input is not executable: …`. If your checker is expensive,
-  this is where its caps earn their keep. (`js-function` is the exception:
-  its schema fully checks the spec, and whether a solution exists is the
-  client's problem.)
-- **`verify`**: add an explicit branch for the new type. Do not rely on
-  the current fallthrough — it assumes `csv-aggregate`. Return
-  `{ method, matches, … }`: `deterministic-recompute` with the expected
-  and actual output hashes, or your own method name with enough detail
-  for the agent and client to see why it failed. Verification runs outside
-  the database transaction, after the cheap checks (assigned agent, task
-  state, spec hash, output schema, output hash), so keep it that way: an
-  expensive checker must never be reachable by unauthenticated or
-  unassigned callers.
+1. `taskSpecSchema`, `capabilitySchema`, and `taskListQuery` validation.
+2. `POST /tasks` creation (`task_type` and `task_type_version` are stored on
+   the task row, and `validateExecutable` runs before saving).
+3. `POST /tasks/:id/submissions` output validation and verification using
+   the exact `(task_type, task_type_version)` stored on the task.
+4. `GET /openapi.json` task-type enum discovery.
 
-No database migration is needed: the task type and spec are stored as
-text/JSON, and the escrow contract never sees them.
+### Versioning an existing task type (`v2`, `v3`, ...)
+
+Never mutate an existing version's schema or verification semantics in place
+when existing tasks may still be open or disputed. Instead:
+
+1. Define a new `TaskTypeDefinition` with the same `name` and `version: 2`.
+2. Register it alongside `v1` in `packages/shared/src/registry.ts`.
+3. Existing tasks stored with `task_type_version = 1` (including legacy rows
+   that default to `1`) continue verifying against `v1`, while new tasks can
+   submit `version: 2`.
+
+## 3. API behavior (automatic via registry)
+
+`apps/api/src/services/tasks.ts` requires no edits for new task types:
+
+- **`createTask`** looks up `(spec.type, spec.version)` in `taskTypeRegistry`,
+  rejects unknown types or unsupported versions with `400`, calls
+  `def.validateExecutable?.(spec)`, and persists `task_type_version`.
+- **`createSubmission`** looks up `(task.task_type, task.task_type_version)`,
+  validates the submitted output with `def.outputSchema`, and runs
+  `def.verify(...)` outside the database transaction after cheap checks
+  (assigned agent, task state, spec hash, output schema, output hash).
+
+No database migration is needed when adding a new task type or version.
 
 ## 4. Reference agent: executor
 
@@ -178,13 +198,12 @@ Mirror the existing layers; each one catches a different class of mistake:
 
 - [ ] Checker is deterministic, bounded, total, and isolated if it runs
       untrusted code
-- [ ] Spec/output schemas with caps, checker, limits exported from
-      `@agentflow/shared`
-- [ ] `TASK_TYPES`, `capabilitySchema`, `taskSpecSchema`, `OUTPUT_SCHEMAS`
-- [ ] `createTask` rejects unexecutable specs; `verify` has an explicit
-      branch for the type
-- [ ] Executor implemented, registered in `createExecutors`, capability
-      added to the agent registration
-- [ ] Shared, API and agent tests, including the failure paths
+- [ ] Spec/output/capability schemas, checker, and `TaskTypeDefinition`
+      exported from `@agentflow/shared` and registered in `registry.ts`
+- [ ] Shared conformance tests (`packages/shared/test/conformance.test.ts`)
+      and type-specific unit tests pass
+- [ ] Executor implemented, registered in `createExecutors` under the
+      matching `executorKey`, and capability added to the agent registration
+- [ ] API and agent tests cover valid, invalid, and mismatched submissions
 - [ ] `docs/agents/README.md` updated
 - [ ] `pnpm lint`, `pnpm typecheck`, `pnpm test` pass
