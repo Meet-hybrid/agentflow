@@ -89,7 +89,8 @@ pub enum Error {
     InvalidConfig = 13,
     ReviewWindowClosed = 14,
     DisputeTimeoutNotPassed = 15,
-    Paused = 16,
+    // 16 is BatchTooLarge, added by the batch task lookup (#81).
+    Paused = 17,
 }
 
 #[contracttype]
