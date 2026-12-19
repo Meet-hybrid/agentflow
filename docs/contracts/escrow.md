@@ -1,6 +1,6 @@
 # Escrow contract
 
-Source: [`contracts/escrow/src/lib.rs`](../../contracts/escrow/src/lib.rs) · Tests: [`test.rs`](../../contracts/escrow/src/test.rs) (51 tests) and [`props.rs`](../../contracts/escrow/src/props.rs) (4 randomised properties) · SDK: `soroban-sdk 29.0.1`
+Source: [`contracts/escrow/src/lib.rs`](../../contracts/escrow/src/lib.rs) · Tests: [`test.rs`](../../contracts/escrow/src/test.rs) (57 tests) and [`props.rs`](../../contracts/escrow/src/props.rs) (4 randomised properties) · SDK: `soroban-sdk 29.0.1`
 
 The contract holds one client bounty per task id and releases it only through the paths below. It never judges whether work is correct: approval is an authorized signature, not a proof of quality. Work verification happens off-chain (see [architecture](../architecture/overview.md)).
 
@@ -45,7 +45,8 @@ stateDiagram-v2
 | `resolve(task_id, payee_bps)` | task's arbiter | Splits funds: `amount × bps / 10000` to payee, exact remainder to client |
 | `settle_dispute_after_timeout(task_id)` | anyone (no signature) | Once the task's dispute timeout has passed since `dispute`, splits funds 50/50: `amount × 5000 / 10000` to payee, exact remainder to client |
 | `set_arbiter`, `set_review_window`, `set_dispute_timeout`, `set_token_allowed` | admin | Affect **future** tasks only |
-| `get_task`, `get_config`, `is_token_allowed`, `get_dispute_timeout`, `get_task_dispute_timeout`, `get_disputed_at`, `bump` | anyone | Views; `bump` extends a task's storage TTL |
+| `pause()`, `unpause()` | admin | Stop or resume new work: while paused, `fund`, `assign` and `submit` fail with `Paused`; every other call keeps working (see below) |
+| `get_task`, `get_config` (includes `paused`), `is_token_allowed`, `get_dispute_timeout`, `get_task_dispute_timeout`, `get_disputed_at`, `bump` | anyone | Views; `bump` extends a task's storage TTL |
 
 Limits: deadline within 90 days of funding; review window between 60 seconds and 30 days; dispute timeout between 1 and 90 days (in seconds), defaulting to 30 days when the admin has never set it.
 
@@ -62,16 +63,17 @@ Limits: deadline within 90 days of funding; review window between 60 seconds and
 - **No unauthorized movement:** tests sign with every wrong party for each signature-gated money-moving function and assert failure with balances unchanged. The timeout settlement is the exception by design: it needs no signature, but only ever pays the fixed 50/50 split to the task's own client and payee.
 - **Exact splits:** `resolve` sends the remainder to the client, so no stroop is lost to rounding (tested with an odd amount and 33.33%). The timeout settlement uses the same rule at 5000 bps, so an odd amount gives the extra stroop to the client and a 1-stroop escrow pays the payee nothing.
 - **Re-entrancy:** Soroban forbids re-entering a contract during its own execution; the contract also updates state before transferring.
+- **Pause never traps funds:** while the admin has paused the contract, only `fund`, `assign` and `submit` are blocked, so no new work starts. `refund`, `approve`, `claim`, `reject`, `abandon`, `dispute`, `resolve`, `settle_dispute_after_timeout`, `bump` and the admin setters all keep working, so every escrowed task can still be paid out or returned. The pause flag lives under its own storage key rather than as a stored `Config` field, so configuration stored before the pause existed keeps loading; `get_config` adds it to the configuration it reports.
 - **Frozen disputes:** while Disputed, approve, claim, refund and abandon all fail.
 - **Dispute timeout:** the arbiter may resolve at any point until the task is settled, including after the timeout if nobody has settled yet; from exactly `disputed_at + dispute_timeout` anyone may settle 50/50 instead. One second earlier the settlement fails with `DisputeTimeoutNotPassed`.
 
 ## Errors
 
-`1 TaskExists · 2 TaskNotFound · 3 InvalidAmount · 4 TokenNotAllowed · 5 InvalidDeadline · 6 InvalidState · 7 DeadlinePassed · 8 DeadlineNotPassed · 9 ReviewWindowOpen · 10 InvalidBps · 11 NotParty · 12 InvalidPayee · 13 InvalidConfig · 14 ReviewWindowClosed`
+`1 TaskExists · 2 TaskNotFound · 3 InvalidAmount · 4 TokenNotAllowed · 5 InvalidDeadline · 6 InvalidState · 7 DeadlinePassed · 8 DeadlineNotPassed · 9 ReviewWindowOpen · 10 InvalidBps · 11 NotParty · 12 InvalidPayee · 13 InvalidConfig · 14 ReviewWindowClosed · 15 DisputeTimeoutNotPassed · 16 Paused`
 
 ## Events
 
-All events have the event name as the first topic and the task id as the second: `funded`, `assigned`, `submitted`, `rejected`, `abandoned`, `released` (with `by_timeout`), `refunded`, `disputed`, `resolved` (with both amounts, `payee_bps`, and `by_timeout` — `true` with `payee_bps` 5000 for a timeout settlement, `false` for an arbiter ruling). The API's worker indexes them.
+All events have the event name as the first topic and the task id as the second: `funded`, `assigned`, `submitted`, `rejected`, `abandoned`, `released` (with `by_timeout`), `refunded`, `disputed`, `resolved` (with both amounts, `payee_bps`, and `by_timeout` — `true` with `payee_bps` 5000 for a timeout settlement, `false` for an arbiter ruling). The API's worker indexes them. The admin events `contract_paused` and `contract_unpaused` carry only the admin's address, with no task id.
 
 ## Trust assumptions and known limitations
 

@@ -1077,3 +1077,219 @@ fn dispute_without_a_recorded_time_stays_with_the_arbiter() {
     s.escrow.resolve(&id, &0);
     assert_eq!(s.state(&id), TaskState::Resolved);
 }
+
+// ----- Admin pause -------------------------------------------------------------
+
+impl Setup {
+    /// Asserts the last invocation published exactly one escrow event: the
+    /// admin event `name` (no task id) carrying the admin's address.
+    fn assert_admin_event(&self, name: &str) {
+        let data: Map<Symbol, Val> = Map::from_array(
+            &self.env,
+            [(
+                Symbol::new(&self.env, "admin"),
+                self.admin.clone().into_val(&self.env),
+            )],
+        );
+        assert_eq!(
+            self.env
+                .events()
+                .all()
+                .filter_by_contract(&self.escrow.address),
+            vec![
+                &self.env,
+                (
+                    self.escrow.address.clone(),
+                    vec![&self.env, Symbol::new(&self.env, name).into_val(&self.env)],
+                    data.into_val(&self.env),
+                ),
+            ]
+        );
+    }
+}
+
+#[test]
+fn pause_and_unpause_require_the_admin_and_emit_events() {
+    let s = setup();
+    for signer in [&s.client, &s.agent, &s.arbiter, &s.stranger] {
+        s.only_signer(signer, "pause", ().into_val(&s.env));
+        assert!(s.escrow.try_pause().is_err());
+    }
+    s.env.mock_all_auths();
+    assert!(!s.escrow.get_config().paused);
+
+    s.escrow.pause();
+    s.assert_signed_by(&s.admin, "pause");
+    s.assert_admin_event("contract_paused");
+    assert!(s.escrow.get_config().paused);
+
+    for signer in [&s.client, &s.agent, &s.arbiter, &s.stranger] {
+        s.only_signer(signer, "unpause", ().into_val(&s.env));
+        assert!(s.escrow.try_unpause().is_err());
+    }
+    s.env.mock_all_auths();
+    assert!(s.escrow.get_config().paused);
+
+    s.escrow.unpause();
+    s.assert_signed_by(&s.admin, "unpause");
+    s.assert_admin_event("contract_unpaused");
+    assert!(!s.escrow.get_config().paused);
+}
+
+#[test]
+fn get_config_reports_the_paused_flag_and_keeps_the_rest() {
+    let s = setup();
+    let expected = Config {
+        admin: s.admin.clone(),
+        arbiter: s.arbiter.clone(),
+        review_window: REVIEW,
+        paused: false,
+    };
+    assert_eq!(s.escrow.get_config(), expected);
+    s.escrow.pause();
+    // Pausing twice is harmless.
+    s.escrow.pause();
+    assert_eq!(
+        s.escrow.get_config(),
+        Config {
+            paused: true,
+            ..expected.clone()
+        }
+    );
+    s.escrow.unpause();
+    assert_eq!(s.escrow.get_config(), expected);
+}
+
+#[test]
+fn pause_blocks_fund_assign_and_submit() {
+    let s = setup();
+    let funded = s.fund(1);
+    let assigned = s.assigned(2);
+    s.escrow.pause();
+    let held = s.balance(&s.escrow.address);
+    let client_before = s.balance(&s.client);
+
+    assert_eq!(
+        s.escrow.try_fund(
+            &tid(&s.env, 3),
+            &s.client,
+            &s.token.address,
+            &AMOUNT,
+            &DEADLINE
+        ),
+        Err(Ok(Error::Paused))
+    );
+    assert_eq!(
+        s.escrow.try_assign(&funded, &s.agent),
+        Err(Ok(Error::Paused))
+    );
+    assert_eq!(
+        s.escrow.try_submit(&assigned, &evidence(&s.env)),
+        Err(Ok(Error::Paused))
+    );
+
+    assert_eq!(
+        s.escrow.try_get_task(&tid(&s.env, 3)),
+        Err(Ok(Error::TaskNotFound))
+    );
+    assert_eq!(s.state(&funded), TaskState::Funded);
+    assert_eq!(s.state(&assigned), TaskState::Assigned);
+    assert_eq!(s.balance(&s.escrow.address), held);
+    assert_eq!(s.balance(&s.client), client_before);
+}
+
+#[test]
+fn pause_still_checks_the_signer_first() {
+    let s = setup();
+    let funded = s.fund(1);
+    s.escrow.pause();
+    s.only_signer(
+        &s.stranger,
+        "assign",
+        (funded.clone(), s.agent.clone()).into_val(&s.env),
+    );
+    // A wrong signer fails on authorization, not with Paused.
+    assert!(matches!(
+        s.escrow.try_assign(&funded, &s.agent),
+        Err(Err(_))
+    ));
+}
+
+#[test]
+fn pause_never_traps_funds() {
+    let s = setup();
+    let to_refund = s.fund(1);
+    let to_refund_late = s.assigned(2);
+    let to_approve = s.submitted(3);
+    let to_claim = s.submitted(4);
+    let to_reject = s.submitted(5);
+    let to_abandon = s.assigned(6);
+    let to_resolve = s.assigned(7);
+    let to_settle = s.submitted(8);
+    s.escrow.pause();
+
+    // At once: refund, approve, reject, abandon, dispute and resolve.
+    let client_before = s.balance(&s.client);
+    s.escrow.refund(&to_refund);
+    assert_eq!(s.balance(&s.client), client_before + AMOUNT);
+
+    s.escrow.approve(&to_approve);
+    assert_eq!(s.state(&to_approve), TaskState::Released);
+    assert_eq!(s.balance(&s.agent), AMOUNT);
+
+    s.escrow.reject(&to_reject);
+    assert_eq!(s.state(&to_reject), TaskState::Assigned);
+
+    s.escrow.abandon(&to_abandon);
+    assert_eq!(s.state(&to_abandon), TaskState::Funded);
+
+    s.escrow.dispute(&to_resolve, &s.client);
+    s.escrow.resolve(&to_resolve, &BPS_DENOMINATOR);
+    assert_eq!(s.state(&to_resolve), TaskState::Resolved);
+    assert_eq!(s.balance(&s.agent), 2 * AMOUNT);
+
+    s.escrow.dispute(&to_settle, &s.agent);
+    assert_eq!(s.state(&to_settle), TaskState::Disputed);
+
+    // After the review window: claim.
+    s.set_time(START + REVIEW);
+    s.escrow.claim(&to_claim);
+    assert_eq!(s.balance(&s.agent), 3 * AMOUNT);
+
+    // After the deadline: refund an assigned task, and the abandoned one.
+    s.set_time(DEADLINE + 1);
+    let client_before = s.balance(&s.client);
+    s.escrow.refund(&to_refund_late);
+    s.escrow.refund(&to_abandon);
+    assert_eq!(s.balance(&s.client), client_before + 2 * AMOUNT);
+
+    // After the dispute timeout: anyone settles 50/50.
+    s.set_time(START + DEFAULT_DISPUTE_TIMEOUT_SECS);
+    s.escrow.settle_dispute_after_timeout(&to_settle);
+    assert_eq!(s.state(&to_settle), TaskState::Resolved);
+
+    // Housekeeping and admin setters still work too.
+    s.escrow.bump(&to_reject);
+    s.escrow.set_review_window(&(2 * REVIEW));
+    s.escrow.set_arbiter(&s.stranger);
+    s.escrow.set_token_allowed(&s.other_token, &true);
+    s.escrow.set_dispute_timeout(&DAY);
+
+    // Only the rejected task, still assigned and paused, holds funds.
+    assert!(s.escrow.get_config().paused);
+    assert_eq!(s.balance(&s.escrow.address), AMOUNT);
+    s.escrow.refund(&to_reject);
+    assert_eq!(s.balance(&s.escrow.address), 0);
+}
+
+#[test]
+fn unpause_resumes_new_work() {
+    let s = setup();
+    s.escrow.pause();
+    s.escrow.unpause();
+    let id = s.fund(1);
+    s.escrow.assign(&id, &s.agent);
+    s.escrow.submit(&id, &evidence(&s.env));
+    s.escrow.approve(&id);
+    assert_eq!(s.balance(&s.agent), AMOUNT);
+}
