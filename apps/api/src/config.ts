@@ -15,6 +15,7 @@ const envSchema = z.object({
   DATABASE_URL: z.string().url(),
   WEB_ORIGIN: z.string().url().default("http://localhost:5173"),
   STELLAR_RPC_URL: z.string().url().default("https://soroban-testnet.stellar.org"),
+  STELLAR_HORIZON_URL: z.string().url().default("https://horizon-testnet.stellar.org"),
   STELLAR_NETWORK_PASSPHRASE: z.string().default("Test SDF Network ; September 2015"),
   ESCROW_CONTRACT_ID: z.string().regex(/^C[A-Z2-7]{55}$/),
   ARBITER_ADDRESS: z.string().regex(/^G[A-Z2-7]{55}$/),

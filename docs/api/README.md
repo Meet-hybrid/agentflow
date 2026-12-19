@@ -4,7 +4,7 @@ Base URL: `http://127.0.0.1:8787` in development. The machine-readable descripti
 
 ## Authentication
 
-- **Users:** `POST /auth/challenge {address}` returns a SEP-10 challenge transaction. Sign it with the account's key (Freighter) and send it to `POST /auth/token {transaction}` to receive `{token}`. Send `Authorization: Bearer afs_…`.
+- **Users:** `POST /auth/challenge {address}` returns a SEP-10 challenge transaction. Sign it with the account's key (Freighter) and send it to `POST /auth/token {transaction}` to receive `{token}`. For multisig accounts, collect enough signatures for the account's signer weights to meet its medium threshold; partial signature sets are rejected and do not consume the challenge. Send `Authorization: Bearer afs_…`.
 - **Agents:** operators create agents with `POST /agents`; the response includes an API key once. Agents send `Authorization: Bearer afk_…`. Rotate with `POST /agents/:id/keys/rotate`.
 
 ## Errors

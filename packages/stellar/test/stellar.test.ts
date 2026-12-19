@@ -11,7 +11,7 @@ import {
   TransactionBuilder,
   xdr,
 } from "@stellar/stellar-sdk";
-import { describe, expect, it } from "vitest";
+import { describe, expect, it, vi } from "vitest";
 import {
   bytes32,
   contractErrorFrom,
@@ -19,8 +19,10 @@ import {
   decodeTask,
   encodeArgs,
   fromBaseUnits,
+  loadSep10Account,
   toBaseUnits,
   verifyChallenge,
+  verifyChallengeWithAccountLookup,
   verifySigned,
 } from "../src/index.ts";
 
@@ -204,6 +206,88 @@ describe("SEP-10", () => {
     const tx = TransactionBuilder.fromXDR(forged, PASS);
     tx.sign(user);
     expect(() => verifyChallenge(config, tx.toXdr())).toThrow();
+  });
+
+  it("verifies multisig challenges against signer weights and the medium threshold", () => {
+    const account = Keypair.random();
+    const signerA = Keypair.random();
+    const signerB = Keypair.random();
+    const multisig = {
+      threshold: 3,
+      signers: [
+        { key: account.publicKey(), weight: 1, type: "ed25519_public_key" },
+        { key: signerA.publicKey(), weight: 1, type: "ed25519_public_key" },
+        { key: signerB.publicKey(), weight: 2, type: "ed25519_public_key" },
+      ],
+    };
+    const challenge = TransactionBuilder.fromXDR(
+      createChallenge(config, account.publicKey()),
+      PASS,
+    );
+    challenge.sign(signerA);
+    expect(() => verifyChallenge(config, challenge.toXdr(), multisig)).toThrow(/threshold/);
+    challenge.sign(signerB);
+    expect(verifyChallenge(config, challenge.toXdr(), multisig)).toBe(account.publicKey());
+  });
+
+  it("loads account signers and threshold through the configured account lookup", async () => {
+    const account = Keypair.random();
+    const signer = Keypair.random();
+    const loaderConfig = {
+      ...config,
+      loadAccount: async (id: string) =>
+        id === account.publicKey()
+          ? {
+              threshold: 2,
+              signers: [{ key: signer.publicKey(), weight: 2, type: "ed25519_public_key" }],
+            }
+          : null,
+    };
+    const challenge = TransactionBuilder.fromXDR(
+      createChallenge(config, account.publicKey()),
+      PASS,
+    );
+    challenge.sign(signer);
+    await expect(verifyChallengeWithAccountLookup(loaderConfig, challenge.toXdr())).resolves.toBe(
+      account.publicKey(),
+    );
+  });
+
+  it("parses Horizon account thresholds and signers, treating 404 as unknown", async () => {
+    const account = Keypair.random();
+    const signer = Keypair.random();
+    const record = (medThreshold: number, signers: unknown[]) => ({
+      account_id: account.publicKey(),
+      thresholds: { low_threshold: 0, med_threshold: medThreshold, high_threshold: 0 },
+      signers,
+    });
+    const fetcher = vi.fn(async (url: string | URL | Request) => {
+      if (String(url).endsWith(account.publicKey())) {
+        return new Response(
+          JSON.stringify(
+            record(2, [{ key: signer.publicKey(), weight: 2, type: "ed25519_public_key" }]),
+          ),
+          { status: 200 },
+        );
+      }
+      return new Response("{}", { status: 404 });
+    });
+    vi.stubGlobal("fetch", fetcher);
+    try {
+      const loaded = await loadSep10Account("https://horizon.example.test", account.publicKey());
+      expect(loaded).toEqual({
+        threshold: 2,
+        signers: [
+          { key: signer.publicKey(), weight: 2, type: "ed25519_public_key" },
+          { key: account.publicKey(), weight: 1, type: "ed25519_public_key" },
+        ],
+      });
+      await expect(
+        loadSep10Account("https://horizon.example.test", Keypair.random().publicKey()),
+      ).resolves.toBeNull();
+    } finally {
+      vi.unstubAllGlobals();
+    }
   });
 });
 

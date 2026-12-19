@@ -119,6 +119,66 @@ describe("auth", () => {
     expect(res.status).toBe(401);
   });
 
+  it("signs in a multisig account only after the signer weights meet the threshold", async () => {
+    const account = Keypair.random();
+    const signerA = Keypair.random();
+    const signerB = Keypair.random();
+    h.sep10Accounts.set(account.publicKey(), {
+      threshold: 3,
+      signers: [
+        { key: account.publicKey(), weight: 1, type: "ed25519_public_key" },
+        { key: signerA.publicKey(), weight: 1, type: "ed25519_public_key" },
+        { key: signerB.publicKey(), weight: 2, type: "ed25519_public_key" },
+      ],
+    });
+    const ch = await call(h, "POST", "/auth/challenge", null, { address: account.publicKey() });
+    const tx = TransactionBuilder.fromXDR(ch.body.transaction, PASS);
+
+    tx.sign(signerA);
+    const partial = await call(h, "POST", "/auth/token", null, { transaction: tx.toXdr() });
+    expect(partial.status).toBe(401);
+    expect(
+      (await h.db.query("select 1 from users where stellar_address = $1", [account.publicKey()]))
+        .rowCount,
+    ).toBe(0);
+    expect(
+      (
+        await h.db.query(
+          `select count(*)::int as n from sessions s
+           join users u on u.id = s.user_id where u.stellar_address = $1`,
+          [account.publicKey()],
+        )
+      ).rows[0],
+    ).toEqual({ n: 0 });
+
+    // A failed attempt does not consume the challenge; the second signature completes it.
+    tx.sign(signerB);
+    const full = await call(h, "POST", "/auth/token", null, { transaction: tx.toXdr() });
+    expect(full.status).toBe(200);
+    expect(full.body.user.address).toBe(account.publicKey());
+    expect((await call(h, "GET", "/me", full.body.token)).body.user.address).toBe(
+      account.publicKey(),
+    );
+    expect((await call(h, "POST", "/auth/token", null, { transaction: tx.toXdr() })).status).toBe(
+      401,
+    );
+  });
+
+  it("accepts one multisig signer whose weight alone meets the threshold", async () => {
+    const account = Keypair.random();
+    const signer = Keypair.random();
+    h.sep10Accounts.set(account.publicKey(), {
+      threshold: 2,
+      signers: [{ key: signer.publicKey(), weight: 2, type: "ed25519_public_key" }],
+    });
+    const ch = await call(h, "POST", "/auth/challenge", null, { address: account.publicKey() });
+    const res = await call(h, "POST", "/auth/token", null, {
+      transaction: sign(ch.body.transaction, signer),
+    });
+    expect(res.status).toBe(200);
+    expect(res.body.user.address).toBe(account.publicKey());
+  });
+
   it("rejects bad tokens and rotated agent keys", async () => {
     expect((await call(h, "GET", "/me", "afs_nope")).status).toBe(401);
     const agent = await registerAgent();
