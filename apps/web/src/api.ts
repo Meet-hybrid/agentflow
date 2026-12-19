@@ -229,3 +229,16 @@ export async function downloadArtifact(taskId: string, artifact: Artifact): Prom
   link.remove();
   setTimeout(() => URL.revokeObjectURL(url), 1000);
 }
+
+export interface TaskTemplate {
+  id: string;
+  title: string;
+  description: string;
+  acceptanceCriteria: string;
+  taskType: string;
+  spec: TaskSpec;
+  reward: { asset: string; amount: string };
+  deadlineLengthSeconds: number;
+  createdAt: string;
+  updatedAt: string;
+}

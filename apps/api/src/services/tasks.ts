@@ -255,12 +255,15 @@ export async function listTasks(
       `(t.status <> 'draft' ${who?.kind === "user" ? `or t.client_id = ${arg(who.id)}` : ""})`,
     );
   }
-  if (q.status) where.push(`t.status = ${arg(q.status)}`);
+  if (q.status?.length) where.push(`t.status = any(${arg(q.status)})`);
   if (q.taskType) where.push(`t.task_type = ${arg(q.taskType)}`);
   if (q.asset) where.push(`t.asset_code = ${arg(q.asset)}`);
-  if (q.minReward) {
+  if (q.minReward || q.maxReward) {
     const asset = assetFor(config, q.asset ?? config.ASSETS[0]?.code ?? "XLM");
-    where.push(`t.amount >= ${arg(toBaseUnits(q.minReward, asset.decimals).toString())}`);
+    if (q.minReward)
+      where.push(`t.amount >= ${arg(toBaseUnits(q.minReward, asset.decimals).toString())}`);
+    if (q.maxReward)
+      where.push(`t.amount <= ${arg(toBaseUnits(q.maxReward, asset.decimals).toString())}`);
   }
   const { rows } = await db.query<TaskRow>(
     `${TASK_SELECT} where ${where.join(" and ")} order by t.created_at desc limit ${arg(q.limit)}`,

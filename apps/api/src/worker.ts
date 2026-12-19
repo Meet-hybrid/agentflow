@@ -8,12 +8,16 @@
 import type { EscrowClient } from "@agentflow/stellar";
 import type { FastifyBaseLogger } from "fastify";
 import { type Db, withTx } from "./db/pool.ts";
+import type { Db } from "./db/pool.ts";
+import { recordArbiterDecision } from "./services/arbiter.ts";
 import { type ChainGateway, type ChainOpRow, pollOp, syncTask } from "./services/chain.ts";
 
 export interface WorkerDeps {
   db: Db;
   chain: ChainGateway;
   events?: Pick<EscrowClient, "events" | "latestLedger">;
+  /** Configured arbiter; Resolved events are recorded against this address. */
+  arbiterAddress?: string;
   log: Pick<FastifyBaseLogger, "info" | "warn" | "error">;
 }
 
@@ -57,7 +61,7 @@ export async function reconcileTasks({ db, chain, log }: WorkerDeps, staleSecond
   return rows.length;
 }
 
-export async function indexEvents({ db, chain, events, log }: WorkerDeps) {
+export async function indexEvents({ db, chain, events, log, arbiterAddress }: WorkerDeps) {
   if (!events) return 0;
   const { rows } = await db.query<{ cursor: string | null; ledger: number | null }>(
     "select cursor, ledger from indexer_state where key = 'escrow'",
@@ -94,6 +98,14 @@ export async function indexEvents({ db, chain, events, log }: WorkerDeps) {
       [page.cursor, page.latestLedger],
     );
   });
+    if (arbiterAddress) await recordArbiterDecision(db, e, arbiterAddress);
+    if (e.taskId) touched.add(e.taskId);
+  }
+  await db.query(
+    `insert into indexer_state (key, cursor, ledger, updated_at) values ('escrow', $1, $2, now())
+     on conflict (key) do update set cursor = excluded.cursor, ledger = excluded.ledger, updated_at = now()`,
+    [page.cursor, page.latestLedger],
+  );
   for (const onchainId of touched) {
     const { rows: tasks } = await db.query<{ id: string }>(
       "select id from tasks where onchain_id = $1",

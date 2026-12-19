@@ -1,6 +1,7 @@
 import { createReadStream } from "node:fs";
 import {
   applyRequest,
+  arbiterDecisionsQuery,
   challengeRequest,
   createTaskRequest,
   prepareChainOpRequest,
@@ -9,8 +10,10 @@ import {
   signedTxRequest,
   submissionRequest,
   taskListQuery,
+  taskTemplateRequest,
   tokenRequest,
   updateAgentRequest,
+  updateTaskTemplateRequest,
   uuid,
 } from "@agentflow/shared";
 import { createChallenge, type Sep10Config, verifyChallenge } from "@agentflow/stellar";
@@ -41,6 +44,8 @@ import {
   unsupportedMediaType,
 } from "./errors.ts";
 import { openApiDocument } from "./openapi.ts";
+import { agentStats } from "./services/agents.ts";
+import { listArbiterDecisions } from "./services/arbiter.ts";
 import {
   artifactForDownload,
   contentDisposition,
@@ -69,6 +74,13 @@ import {
   taskHistory,
   taskView,
 } from "./services/tasks.ts";
+import {
+  createTemplate,
+  deleteTemplate,
+  getTemplate,
+  listTemplates,
+  updateTemplate,
+} from "./services/templates.ts";
 
 declare module "fastify" {
   interface FastifyRequest {
@@ -344,6 +356,10 @@ export function buildApp({ config, db, chain }: AppDeps) {
 
   app.get("/agents/:id", async (req) => agentView(db, parse(idParams, req.params).id));
 
+  app.get("/agents/:id/stats", async (req) =>
+    agentStats(db, config, parse(idParams, req.params).id),
+  );
+
   app.patch("/agents/:id", async (req) => {
     const operator = user(req);
     const { id } = parse(idParams, req.params);
@@ -511,6 +527,34 @@ export function buildApp({ config, db, chain }: AppDeps) {
       .header("cache-control", "private, no-store");
     return reply.send(createReadStream(filePath));
   });
+  // ----- Task templates ---------------------------------------------------------
+
+  app.post("/templates", async (req, reply) => {
+    const template = await createTemplate(
+      db,
+      config,
+      user(req),
+      parse(taskTemplateRequest, req.body),
+    );
+    reply.status(201);
+    return template;
+  });
+  app.get("/templates", async (req) => listTemplates(db, user(req)));
+  app.get("/templates/:id", async (req) =>
+    getTemplate(db, user(req), parse(idParams, req.params).id),
+  );
+  app.patch("/templates/:id", async (req) =>
+    updateTemplate(
+      db,
+      config,
+      user(req),
+      parse(idParams, req.params).id,
+      parse(updateTaskTemplateRequest, req.body),
+    ),
+  );
+  app.delete("/templates/:id", async (req) =>
+    deleteTemplate(db, user(req), parse(idParams, req.params).id),
+  );
 
   // ----- Chain operations -------------------------------------------------------
 
@@ -535,6 +579,11 @@ export function buildApp({ config, db, chain }: AppDeps) {
     const { signedXdr } = parse(signedTxRequest, req.body);
     return submitSigned(db, config, chain, anyone(req), parse(idParams, req.params).id, signedXdr);
   });
+
+  // Public audit trail; rows are written only by the chain indexer.
+  app.get("/arbiter/decisions", async (req) =>
+    listArbiterDecisions(db, parse(arbiterDecisionsQuery, req.query)),
+  );
 
   app.get("/arbiter/disputes", async (req) => {
     const who = user(req);
