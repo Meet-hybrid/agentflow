@@ -4,7 +4,7 @@ import {
   type JsTestCase,
 } from "@agentflow/shared";
 import { useCallback, useEffect, useRef, useState } from "react";
-import { useParams } from "react-router";
+import { Link, useParams } from "react-router";
 import {
   type Artifact,
   type ArtifactLimits,
@@ -16,10 +16,6 @@ import {
   uploadArtifact,
   validateArtifactFile,
 } from "../api.ts";
-import type { JsFunctionSpec } from "@agentflow/shared";
-import { useCallback, useEffect, useState } from "react";
-import { Link, useParams } from "react-router";
-import { api, type Task } from "../api.ts";
 import {
   Empty,
   ErrorBox,

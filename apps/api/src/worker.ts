@@ -8,7 +8,6 @@
 import type { EscrowClient } from "@agentflow/stellar";
 import type { FastifyBaseLogger } from "fastify";
 import { type Db, withTx } from "./db/pool.ts";
-import type { Db } from "./db/pool.ts";
 import { recordArbiterDecision } from "./services/arbiter.ts";
 import { type ChainGateway, type ChainOpRow, pollOp, syncTask } from "./services/chain.ts";
 
@@ -90,6 +89,7 @@ export async function indexEvents({ db, chain, events, log, arbiterAddress }: Wo
          values ($1, $2, $3, $4, $5, $6) on conflict (id) do nothing`,
         [e.id, e.ledger, e.txHash, e.name, e.taskId, JSON.stringify(e.data)],
       );
+      if (arbiterAddress) await recordArbiterDecision(tx, e, arbiterAddress);
       if (e.taskId) touched.add(e.taskId);
     }
     await tx.query(
@@ -98,14 +98,6 @@ export async function indexEvents({ db, chain, events, log, arbiterAddress }: Wo
       [page.cursor, page.latestLedger],
     );
   });
-    if (arbiterAddress) await recordArbiterDecision(db, e, arbiterAddress);
-    if (e.taskId) touched.add(e.taskId);
-  }
-  await db.query(
-    `insert into indexer_state (key, cursor, ledger, updated_at) values ('escrow', $1, $2, now())
-     on conflict (key) do update set cursor = excluded.cursor, ledger = excluded.ledger, updated_at = now()`,
-    [page.cursor, page.latestLedger],
-  );
   for (const onchainId of touched) {
     const { rows: tasks } = await db.query<{ id: string }>(
       "select id from tasks where onchain_id = $1",

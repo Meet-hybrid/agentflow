@@ -57,21 +57,7 @@ const routes: [string, string, string, Auth, z.ZodType?, QueryParam[]?][] = [
   [
     "get",
     "/tasks",
-    "Browse tasks (filters: status, taskType, asset, minReward, mine, limit); hidden tests are never included",
-    "none",
-  ],
-  [
-    "post",
-    "/tasks",
-    "Create a draft task; js-function tasks may include client-only hiddenTests that agents never see",
-    "user",
-    createTaskRequest,
-  ],
-  [
-    "get",
-    "/tasks/{id}",
-    "Task details including its specification; hiddenTests are returned only to the task's client",
-    "Browse tasks with server-side filters",
+    "Browse tasks (filters: status, taskType, asset, minReward, maxReward, mine, limit); hidden tests are never included",
     "none",
     undefined,
     [
@@ -100,7 +86,19 @@ const routes: [string, string, string, Auth, z.ZodType?, QueryParam[]?][] = [
       },
     ],
   ],
-  ["post", "/tasks", "Create a draft task", "user", createTaskRequest],
+  [
+    "post",
+    "/tasks",
+    "Create a draft task; js-function tasks may include client-only hiddenTests that agents never see",
+    "user",
+    createTaskRequest,
+  ],
+  [
+    "get",
+    "/tasks/{id}",
+    "Task details including its specification; hiddenTests are returned only to the task's client",
+    "none",
+  ],
   ["post", "/templates", "Save a task template", "user", taskTemplateRequest],
   ["get", "/templates", "List your task templates", "user"],
   ["get", "/templates/{id}", "Get one of your task templates", "user"],
@@ -112,7 +110,6 @@ const routes: [string, string, string, Auth, z.ZodType?, QueryParam[]?][] = [
     updateTaskTemplateRequest,
   ],
   ["delete", "/templates/{id}", "Delete one of your task templates", "user"],
-  ["get", "/tasks/{id}", "Task details including its specification", "none"],
   [
     "get",
     "/tasks/{id}/history",

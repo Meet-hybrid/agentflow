@@ -70,42 +70,45 @@ export const updateAgentRequest = registerAgentRequest
 
 // ----- Tasks ------------------------------------------------------------------
 
-export const createTaskRequest = z
-  .object({
-    title: z.string().trim().min(3).max(120),
-    description: z.string().trim().min(1).max(4000),
-    acceptanceCriteria: z.string().trim().min(1).max(4000),
-    spec: taskSpecSchema,
-    /**
-     * js-function only: extra tests the platform runs at verification time
-     * but agents never see. Only the task's client can read them back; the
-     * verification report shows agents only whether the set passed.
-     */
-    hiddenTests: jsHiddenTestsSchema
-      .optional()
-      .describe(
-        "js-function only. Hidden tests run by the platform at verification time. " +
-          "Agents, other users and unauthenticated callers never see them; only the " +
-          "task's client can read them, and the verification report reveals only " +
-          "whether the hidden set passed as a whole.",
-      ),
-    reward: z.object({ asset: z.string().min(1).max(12), amount: decimalAmount }),
-    deadline: z.iso.datetime({ offset: true }),
-    constraints: z
-      .object({ maxDurationSeconds: z.number().int().min(1).max(600).default(60) })
-      .default({ maxDurationSeconds: 60 }),
-  })
-  .refine((req) => !req.hiddenTests?.length || req.spec.type === "js-function", {
+const createTaskFields = z.object({
+  title: z.string().trim().min(3).max(120),
+  description: z.string().trim().min(1).max(4000),
+  acceptanceCriteria: z.string().trim().min(1).max(4000),
+  spec: taskSpecSchema,
+  /**
+   * js-function only: extra tests the platform runs at verification time
+   * but agents never see. Only the task's client can read them back; the
+   * verification report shows agents only whether the set passed.
+   */
+  hiddenTests: jsHiddenTestsSchema
+    .optional()
+    .describe(
+      "js-function only. Hidden tests run by the platform at verification time. " +
+        "Agents, other users and unauthenticated callers never see them; only the " +
+        "task's client can read them, and the verification report reveals only " +
+        "whether the hidden set passed as a whole.",
+    ),
+  reward: z.object({ asset: z.string().min(1).max(12), amount: decimalAmount }),
+  deadline: z.iso.datetime({ offset: true }),
+  constraints: z
+    .object({ maxDurationSeconds: z.number().int().min(1).max(600).default(60) })
+    .default({ maxDurationSeconds: 60 }),
+});
+
+export const createTaskRequest = createTaskFields.refine(
+  (req) => !req.hiddenTests?.length || req.spec.type === "js-function",
+  {
     message: "hiddenTests are only supported for js-function tasks",
     path: ["hiddenTests"],
-  });
+  },
+);
 export type CreateTaskRequest = z.infer<typeof createTaskRequest>;
 
 /**
  * A reusable task template (#92): the task-creation fields, validated by the
  * same schemas, with the deadline stored as a length from creation time.
  */
-export const taskTemplateRequest = createTaskRequest
+export const taskTemplateRequest = createTaskFields
   .pick({ title: true, description: true, acceptanceCriteria: true, spec: true, reward: true })
   .extend({
     deadlineLengthSeconds: z

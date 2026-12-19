@@ -11,8 +11,6 @@ import {
   parseCsv,
   runCsvAggregate,
 } from "@agentflow/shared";
-import { type FormEvent, useMemo, useState } from "react";
-import { CSV_AGGREGATE, MAX_CSV_BYTES, parseCsv, runCsvAggregate } from "@agentflow/shared";
 import { type FormEvent, useEffect, useMemo, useState } from "react";
 import { useNavigate } from "react-router";
 import { ApiError, api, type Task, type TaskTemplate } from "../api.ts";
@@ -326,6 +324,10 @@ export function CreateTask() {
     }
   }, [functionName, prompt, publicTests, hiddenTests]);
 
+  useEffect(() => {
+    if (me) api<TaskTemplate[]>("GET", "/templates").then(setTemplates, () => {});
+  }, [me]);
+
   if (!me) return <p>Connect your wallet to post a task.</p>;
 
   const switchTaskType = (next: "csv-aggregate" | "js-function") => {
@@ -336,11 +338,7 @@ export function CreateTask() {
     if (title === from.title) setTitle(to.title);
     if (description === from.description) setDescription(to.description);
     if (criteria === from.criteria) setCriteria(to.criteria);
-  useEffect(() => {
-    if (me) api<TaskTemplate[]>("GET", "/templates").then(setTemplates, () => {});
-  }, [me]);
-
-  if (!me) return <p>Connect your wallet to post a task.</p>;
+  };
 
   const loadTemplate = () => {
     const t = templates.find((x) => x.id === templateId);

@@ -1,4 +1,4 @@
-import type { Db } from "../db/pool.ts";
+import type { Db, Tx } from "../db/pool.ts";
 
 export interface IndexedEvent {
   id: string;
@@ -23,7 +23,7 @@ function payeeBps(data: unknown): number | null {
  * same event is a no-op (unique chain_event_id).
  */
 export async function recordArbiterDecision(
-  db: Db,
+  db: Db | Tx,
   event: IndexedEvent,
   arbiterAddress: string,
 ): Promise<boolean> {
