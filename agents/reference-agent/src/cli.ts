@@ -4,6 +4,7 @@
  *
  *   node src/cli.ts run    # poll forever
  *   node src/cli.ts once   # a single discovery/work pass
+ *   node src/cli.ts status # print persisted runtime & checkpoint status JSON
  *
  * Configuration (environment):
  *   AGENTFLOW_API_URL          API base URL (default http://127.0.0.1:8787)
@@ -31,6 +32,7 @@ import { cliSigner, keypairSigner, resolveSecret, type Signer } from "@agentflow
 import { ReferenceAgent } from "./agent.ts";
 import { ClaudeCodeWriter } from "./executors/claude-writer.ts";
 import { createExecutors } from "./executors/index.ts";
+import { CLI_DEFAULT_RETRY_POLICY, readAgentStatus } from "./recovery.ts";
 import { loadTaskRulesFile, type TaskRules } from "./task-rules.ts";
 
 function payoutSigner(): Signer {
@@ -46,6 +48,16 @@ function payoutSigner(): Signer {
 }
 
 const command = process.argv[2] ?? "run";
+const stateDir = process.env.AGENT_STATE_DIR ?? ".agent-state";
+if (command === "status") {
+  const status = await readAgentStatus(stateDir);
+  if (!status) {
+    console.error(`no agent status snapshot found in ${stateDir}`);
+    process.exit(1);
+  }
+  process.stdout.write(`${JSON.stringify(status, null, 2)}\n`);
+  process.exit(0);
+}
 const key = process.env.AGENTFLOW_AGENT_KEY;
 if (!key) {
   console.error("AGENTFLOW_AGENT_KEY is required");
@@ -70,8 +82,17 @@ const agent = new ReferenceAgent({
   signer: payoutSigner(),
   minReward: process.env.AGENT_MIN_REWARD ?? "1",
   taskRules,
-  stateDir: process.env.AGENT_STATE_DIR ?? ".agent-state",
+  stateDir,
   maxExecutionAttempts: 3,
+  retryPolicy: {
+    ...CLI_DEFAULT_RETRY_POLICY,
+    ...(process.env.AGENT_RETRY_BASE_MS
+      ? { baseDelayMs: Number(process.env.AGENT_RETRY_BASE_MS) }
+      : {}),
+    ...(process.env.AGENT_RETRY_MAX_MS
+      ? { maxDelayMs: Number(process.env.AGENT_RETRY_MAX_MS) }
+      : {}),
+  },
   maxFeeStroops: BigInt(process.env.AGENT_MAX_FEE_STROOPS ?? "50000000"),
   executors: createExecutors({
     writer: new ClaudeCodeWriter({ model: process.env.AGENT_CODE_MODEL || undefined }),
@@ -86,6 +107,6 @@ if (command === "once") {
   process.on("SIGTERM", () => controller.abort());
   await agent.runForever(Number(process.env.AGENT_POLL_SECONDS ?? 15), controller.signal);
 } else {
-  console.error(`unknown command ${command}; use run or once`);
+  console.error(`unknown command ${command}; use run, once, or status`);
   process.exit(2);
 }
