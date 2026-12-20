@@ -10,6 +10,7 @@ import type { FastifyBaseLogger } from "fastify";
 import { type Db, withTx } from "./db/pool.ts";
 import { recordArbiterDecision } from "./services/arbiter.ts";
 import { type ChainGateway, type ChainOpRow, pollOp, syncTask } from "./services/chain.ts";
+import { recordEvent } from "./services/tasks.ts";
 
 export interface WorkerDeps {
   db: Db;
@@ -38,10 +39,28 @@ export async function pollSubmittedOps({ db, chain, log }: WorkerDeps) {
 }
 
 export async function expirePreparedOps({ db }: WorkerDeps) {
-  const { rowCount } = await db.query(
-    "update chain_ops set status = 'expired', finished_at = now(), updated_at = now() where status = 'prepared' and max_time < now()",
+  const { rows } = await db.query<ChainOpRow>(
+    "select * from chain_ops where status = 'prepared' and max_time < now()",
   );
-  return rowCount ?? 0;
+  let expired = 0;
+  for (const op of rows) {
+    await withTx(db, async (tx) => {
+      const { rowCount } = await tx.query(
+        "update chain_ops set status = 'expired', finished_at = now(), updated_at = now() where id = $1 and status = 'prepared'",
+        [op.id],
+      );
+      if (rowCount) {
+        await recordEvent(tx, {
+          taskId: op.task_id,
+          actor: { type: "chain" },
+          action: "prepared_expired",
+          detail: { opId: op.id, txHash: op.tx_hash },
+        });
+        expired++;
+      }
+    });
+  }
+  return expired;
 }
 
 export async function reconcileTasks({ db, chain, log }: WorkerDeps, staleSeconds = 60) {

@@ -36,9 +36,20 @@ it("enforces the scope matrix before body parsing and resource checks", async ()
       `${t}/artifacts`,
       `${t}/artifacts/${id}`,
       op,
+      "/chain-ops",
+      `${t}/events`,
+      `${t}/messages`,
+      `${t}/review`,
     ],
     "tasks:apply": [`${t}/applications`],
-    "tasks:work": [`${t}/start`, `${t}/runs`, `${t}/submissions`, `${t}/artifacts`],
+    "tasks:work": [
+      `${t}/review/reply`,
+      `${t}/messages`,
+      `${t}/start`,
+      `${t}/runs`,
+      `${t}/submissions`,
+      `${t}/artifacts`,
+    ],
     "chain_ops:write": [`${t}/chain-ops`, `${op}/signed`, `${t}/sync`],
   };
   for (const scope of agentScopes) {

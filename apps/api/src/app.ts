@@ -1,16 +1,22 @@
 import { createReadStream } from "node:fs";
 import {
+  agentReviewReplyRequest,
+  agentReviewRequest,
   applyRequest,
   arbiterDecisionsQuery,
+  chainOpListQuery,
   challengeRequest,
   createAgentKeyRequest,
   createTaskRequest,
   prepareChainOpRequest,
   registerAgentRequest,
+  reputationReviewsQuery,
   runEventRequest,
   signedTxRequest,
   submissionRequest,
   taskListQuery,
+  taskMessageRequest,
+  taskMessagesQuery,
   taskTemplateRequest,
   tokenRequest,
   updateAgentRequest,
@@ -23,6 +29,7 @@ import helmet from "@fastify/helmet";
 import rateLimit from "@fastify/rate-limit";
 import { TransactionBuilder } from "@stellar/stellar-sdk";
 import Fastify, { type FastifyReply, type FastifyRequest } from "fastify";
+import pg from "pg";
 import { z } from "zod";
 import {
   type AgentPrincipal,
@@ -58,20 +65,27 @@ import {
 import {
   type ChainGateway,
   getOp,
+  listOps,
   opView,
   prepareOp,
   submitSigned,
   syncTask,
 } from "./services/chain.ts";
 import {
+  agentReputation,
   apply,
   cancelDraft,
+  createOrEditAgentReview,
   createSubmission,
   createTask,
   getTask,
+  getTaskReview,
   listApplications,
+  listTaskMessages,
   listTasks,
+  postTaskMessage,
   recordRun,
+  replyToAgentReview,
   startTask,
   taskHistory,
   taskView,
@@ -357,7 +371,9 @@ export function buildApp({ config, db, chain }: AppDeps) {
   app.get("/agents", async () => {
     const { rows } = await db.query(
       `select a.id, a.name, a.description, a.payout_address, a.capabilities, a.status, u.stellar_address as operator,
-         (select count(*) from tasks t where t.assigned_agent_id = a.id and t.status = 'paid')::int as tasks_paid
+         (select count(*) from tasks t where t.assigned_agent_id = a.id and t.status = 'paid')::int as tasks_paid,
+         (select count(*) from agent_reviews r where r.agent_id = a.id)::int as rating_count,
+         coalesce((select round(avg(r.rating)::numeric, 1)::float8 from agent_reviews r where r.agent_id = a.id), 0)::float8 as average_rating
        from agents a join users u on u.id = a.operator_id order by a.created_at desc limit 200`,
     );
     return rows;
@@ -642,6 +658,16 @@ export function buildApp({ config, db, chain }: AppDeps) {
     return submitSigned(db, config, chain, anyone(req), parse(idParams, req.params).id, signedXdr);
   });
 
+  app.get("/chain-ops", async (req) => {
+    const q = parse(chainOpListQuery, req.query);
+    return listOps(db, anyone(req), {
+      taskId: q.taskId,
+      status: q.status,
+      cursor: q.cursor,
+      limit: q.limit,
+    });
+  });
+
   // Public audit trail; rows are written only by the chain indexer.
   app.get("/arbiter/decisions", async (req) =>
     listArbiterDecisions(db, parse(arbiterDecisionsQuery, req.query)),
@@ -657,6 +683,178 @@ export function buildApp({ config, db, chain }: AppDeps) {
     return rows;
   });
 
+  // ----- Task messages and reviews ------------------------------------------------
+
+  app.get("/tasks/:id/messages", async (req) => {
+    const q = parse(taskMessagesQuery, req.query);
+    return listTaskMessages(
+      db,
+      config,
+      anyone(req),
+      parse(idParams, req.params).id,
+      q.cursor,
+      q.limit,
+    );
+  });
+
+  app.post("/tasks/:id/messages", async (req, reply) => {
+    const { body } = parse(taskMessageRequest, req.body);
+    const message = await postTaskMessage(
+      db,
+      config,
+      anyone(req),
+      parse(idParams, req.params).id,
+      body,
+    );
+    reply.status(201);
+    return message;
+  });
+
+  app.get("/tasks/:id/review", async (req) => getTaskReview(db, parse(idParams, req.params).id));
+
+  app.post("/tasks/:id/review", async (req, reply) => {
+    const body = parse(agentReviewRequest, req.body);
+    const review = await createOrEditAgentReview(
+      db,
+      user(req),
+      parse(idParams, req.params).id,
+      body.rating,
+      body.feedback,
+      false,
+    );
+    reply.status(201);
+    return review;
+  });
+
+  app.patch("/tasks/:id/review", async (req) => {
+    const body = parse(agentReviewRequest, req.body);
+    return createOrEditAgentReview(
+      db,
+      user(req),
+      parse(idParams, req.params).id,
+      body.rating,
+      body.feedback,
+      true,
+    );
+  });
+
+  app.post("/tasks/:id/review/reply", async (req) => {
+    const body = parse(agentReviewReplyRequest, req.body);
+    return replyToAgentReview(db, config, anyone(req), parse(idParams, req.params).id, body.reply);
+  });
+
+  app.get("/agents/:id/reviews", async (req) => {
+    const q = parse(reputationReviewsQuery, req.query);
+    return agentReputation(db, parse(idParams, req.params).id, q.cursor, q.limit);
+  });
+
+  app.get("/tasks/:id/events", async (req, reply) => {
+    const who = anyone(req);
+    const taskId = parse(idParams, req.params).id;
+    const task = await getTask(db, taskId);
+    if (task.status === "draft" && !(who.kind === "user" && who.id === task.client_id)) {
+      throw notFound("task");
+    }
+
+    reply.raw.writeHead(200, {
+      "content-type": "text/event-stream",
+      "cache-control": "no-cache, no-transform",
+      connection: "keep-alive",
+      "x-accel-buffering": "no",
+    });
+    reply.hijack();
+    reply.raw.write(": connected\n\n");
+
+    const subscriber = { taskId, who, raw: reply.raw };
+    taskSubscribers.add(subscriber);
+
+    const sendEvent = async (eventId: string, action: string) => {
+      try {
+        const history = await taskHistory(db, config, who, taskId);
+        reply.raw.write(`id: ${eventId}\nevent: ${action}\ndata: ${JSON.stringify(history)}\n\n`);
+      } catch {
+        // The task may have been deleted or changed while the stream is open.
+      }
+    };
+
+    const lastEventId = String(req.headers["last-event-id"] ?? "").trim();
+    if (/^\d+$/.test(lastEventId)) {
+      const { rows } = await db.query<{ id: string; action: string }>(
+        `select id::text, action from task_events
+         where task_id=$1 and id>$2 order by id asc`,
+        [taskId, Number(lastEventId)],
+      );
+      for (const event of rows) await sendEvent(event.id, event.action);
+    }
+
+    const heartbeat = setInterval(() => {
+      if (!reply.raw.destroyed) reply.raw.write(": heartbeat\n\n");
+    }, 15_000);
+    req.raw.on("close", () => {
+      clearInterval(heartbeat);
+      taskSubscribers.delete(subscriber);
+    });
+  });
+
+  let listenerStopped = false;
+  let listenerReconnect: ReturnType<typeof setTimeout> | null = null;
+  let listenerDelay = 1000;
+
+  const connectTaskListener = async () => {
+    while (!listenerStopped) {
+      const client = new pg.Client({ connectionString: config.DATABASE_URL });
+      let reconnecting = false;
+      const reconnect = () => {
+        if (listenerStopped || reconnecting) return;
+        reconnecting = true;
+        void client.end().catch(() => {});
+        listenerReconnect = setTimeout(() => {
+          listenerDelay = Math.min(listenerDelay * 2, 30_000);
+          void connectTaskListener();
+        }, listenerDelay);
+      };
+      client.on("notification", (notification) => {
+        if (notification.channel !== "task_changes" || !notification.payload) return;
+        try {
+          const notice = JSON.parse(notification.payload) as {
+            taskId: string;
+            eventId: string;
+            action: string;
+          };
+          for (const subscriber of taskSubscribers) {
+            if (subscriber.taskId !== notice.taskId || subscriber.raw.destroyed) continue;
+            void taskHistory(db, config, subscriber.who, notice.taskId)
+              .then((history) => {
+                subscriber.raw.write(
+                  `id: ${notice.eventId}\nevent: ${notice.action}\ndata: ${JSON.stringify(history)}\n\n`,
+                );
+              })
+              .catch(() => {});
+          }
+        } catch {
+          // Ignore malformed notifications; task events remain replayable from Postgres.
+        }
+      });
+      client.on("error", reconnect);
+      client.on("end", reconnect);
+      try {
+        await client.connect();
+        await client.query("listen task_changes");
+        listenerDelay = 1000;
+        return;
+      } catch {
+        reconnect();
+        return;
+      }
+    }
+  };
+  void connectTaskListener();
+
+  app.addHook("onClose", async () => {
+    listenerStopped = true;
+    if (listenerReconnect) clearTimeout(listenerReconnect);
+  });
+
   return app;
 }
 
@@ -670,3 +868,10 @@ async function agentView(db: Db, id: string) {
   if (!rows[0]) throw notFound("agent");
   return rows[0];
 }
+
+type TaskSubscriber = {
+  taskId: string;
+  who: Principal;
+  raw: import("node:http").ServerResponse;
+};
+const taskSubscribers = new Set<TaskSubscriber>();

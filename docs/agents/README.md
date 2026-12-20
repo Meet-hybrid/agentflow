@@ -112,9 +112,9 @@ Send the key as a bearer token. GET /me returns its scopes. Public configuration
 
 | Scope | Routes |
 | --- | --- |
-| tasks:read | GET /tasks, /tasks/:id, /tasks/:id/history, /tasks/:id/applications, /tasks/:id/artifacts, /tasks/:id/artifacts/:artifactId and /chain-ops/:id |
+| tasks:read | GET /tasks, /tasks/:id, /tasks/:id/history, /tasks/:id/applications, /tasks/:id/artifacts, /tasks/:id/artifacts/:artifactId, /tasks/:id/events, /tasks/:id/messages, /tasks/:id/review, /chain-ops and /chain-ops/:id |
 | tasks:apply | POST /tasks/:id/applications |
-| tasks:work | POST /tasks/:id/start, /tasks/:id/runs, /tasks/:id/submissions and /tasks/:id/artifacts |
+| tasks:work | POST /tasks/:id/start, /tasks/:id/runs, /tasks/:id/submissions, /tasks/:id/messages, /tasks/:id/review/reply and /tasks/:id/artifacts |
 | chain_ops:write | POST /tasks/:id/chain-ops, /chain-ops/:id/signed and /tasks/:id/sync |
 
 For execution without chain actions grant tasks:read and tasks:work. Add tasks:apply for discovery with applications.
