@@ -62,6 +62,7 @@ export const registerAgentRequest = z.object({
   description: z.string().trim().max(1000).default(""),
   payoutAddress: stellarAddress,
   capabilities: z.array(capabilitySchema).min(1).max(10),
+  teamId: uuid.optional(),
 });
 
 export const updateAgentRequest = registerAgentRequest
@@ -93,6 +94,7 @@ const createTaskFields = z.object({
   constraints: z
     .object({ maxDurationSeconds: z.number().int().min(1).max(600).default(60) })
     .default({ maxDurationSeconds: 60 }),
+  teamId: uuid.optional(),
 });
 
 export const createTaskRequest = createTaskFields.refine(
@@ -132,8 +134,25 @@ const statusFilter = z
   .transform((v) => (Array.isArray(v) ? v : v.split(",")).map((x) => x.trim()).filter(Boolean))
   .pipe(z.array(z.enum(TASK_STATUSES)).min(1).max(TASK_STATUSES.length));
 
+export const TASK_SORTS = [
+  "newest",
+  "oldest",
+  "reward_desc",
+  "reward_asc",
+  "deadline_asc",
+  "deadline_desc",
+] as const;
+export type TaskSort = (typeof TASK_SORTS)[number];
+
+/** One sort key, or several (comma-separated or repeated) in priority order. */
+const sortFilter = z
+  .union([z.string(), z.array(z.string())])
+  .transform((v) => (Array.isArray(v) ? v : v.split(",")).map((x) => x.trim()).filter(Boolean))
+  .pipe(z.array(z.enum(TASK_SORTS)).min(1).max(TASK_SORTS.length));
+
 export const taskListQuery = z
   .object({
+    sort: sortFilter.optional(),
     status: statusFilter.optional(),
     taskType: z.enum(TASK_TYPES).optional(),
     asset: z.string().max(12).optional(),
@@ -282,4 +301,312 @@ export type ChainOpStatus = (typeof CHAIN_OP_STATUSES)[number];
 
 export interface ApiError {
   error: { code: string; message: string; details?: unknown };
+}
+
+// ----- Agent reviews ---------------------------------------------------------
+
+export const agentReviewRequest = z.object({
+  rating: z.number().int().min(1).max(5),
+  feedback: z.string().trim().max(2000).default(""),
+});
+
+export const agentReviewReplyRequest = z.object({
+  reply: z.string().trim().min(1).max(2000),
+});
+
+export const reputationReviewsQuery = z.object({
+  cursor: z.string().max(200).optional(),
+  limit: z.coerce.number().int().min(1).max(50).default(10),
+});
+
+// ----- Task messages ---------------------------------------------------------
+
+export const taskMessageRequest = z.object({
+  body: z
+    .string()
+    .trim()
+    .min(1, "message cannot be empty")
+    .max(4000, "message cannot exceed 4000 characters"),
+});
+
+export const taskMessagesQuery = z.object({
+  cursor: z.coerce.number().int().positive().optional(),
+  limit: z.coerce.number().int().min(1).max(50).default(50),
+});
+
+export const chainOpListQuery = z.object({
+  taskId: uuid.optional(),
+  status: z
+    .union([z.string(), z.array(z.string())])
+    .transform((v) => (Array.isArray(v) ? v : v.split(",")).map((x) => x.trim()).filter(Boolean))
+    .pipe(
+      z
+        .array(z.enum([...CHAIN_OP_STATUSES, "superseded"]))
+        .min(1)
+        .max(7),
+    )
+    .optional(),
+  cursor: z.string().max(300).optional(),
+  limit: z.coerce.number().int().min(1).max(100).default(50),
+});
+
+export const agentScopes = ["tasks:read", "tasks:apply", "tasks:work", "chain_ops:write"] as const;
+export type AgentScope = (typeof agentScopes)[number];
+export const createAgentKeyRequest = z
+  .object({
+    label: z.string().trim().min(1).max(80),
+    scopes: z
+      .array(z.enum(agentScopes))
+      .min(1)
+      .max(4)
+      .refine((values) => new Set(values).size === values.length, "duplicate scope"),
+  })
+  .strict();
+export const notificationTypes = [
+  "application",
+  "assignment",
+  "submission",
+  "rejection",
+  "payment",
+  "refund",
+  "dispute_opened",
+  "dispute_resolved",
+  "chain_failed",
+  "chain_expired",
+] as const;
+export type NotificationType = (typeof notificationTypes)[number];
+export const notificationId = z
+  .string()
+  .regex(/^[1-9][0-9]{0,18}$/)
+  .refine((id) => BigInt(id) <= 9223372036854775807n);
+export const notificationQuery = z.object({
+  cursor: notificationId.optional(),
+  limit: z.coerce.number().int().min(1).max(100).default(20),
+});
+export interface TaskNotification {
+  id: string;
+  taskId: string;
+  type: NotificationType;
+  title: string;
+  body: string;
+  createdAt: string;
+  readAt: string | null;
+}
+
+// ----- Dispute evidence cases (#135) -----------------------------------------
+
+function isPrivateIpv4(octets: number[]): boolean {
+  const [a = 0, b = 0] = octets;
+  if (a === 0 || a === 10 || a === 127) return true;
+  if (a === 100 && b >= 64 && b <= 127) return true; // CGNAT 100.64.0.0/10
+  if (a === 169 && b === 254) return true; // Link-local / cloud metadata
+  if (a === 172 && b >= 16 && b <= 31) return true; // RFC 1918
+  if (a === 192 && b === 168) return true; // RFC 1918
+  if (a === 198 && (b === 18 || b === 19)) return true; // Benchmarking
+  if (a >= 224) return true; // Multicast & reserved
+  return false;
+}
+
+function parseIpv4(host: string): number[] | null {
+  if (!/^\d{1,3}(\.\d{1,3}){3}$/.test(host)) return null;
+  const parts = host.split(".").map(Number);
+  return parts.every((n) => n >= 0 && n <= 255) ? parts : null;
+}
+
+function isPrivateIpv6(raw: string): boolean {
+  const addr = raw.toLowerCase();
+  if (addr === "::" || addr === "::1") return true;
+  // IPv4-mapped IPv6 (dotted or hex form normalized by URL parser)
+  if (addr.startsWith("::ffff:")) {
+    const tail = addr.slice(7);
+    const v4 = parseIpv4(tail);
+    if (v4) return isPrivateIpv4(v4);
+    const hexPair = tail.match(/^([0-9a-f]{1,4}):([0-9a-f]{1,4})$/);
+    if (hexPair) {
+      const hi = Number.parseInt(hexPair[1] as string, 16);
+      const lo = Number.parseInt(hexPair[2] as string, 16);
+      return isPrivateIpv4([(hi >> 8) & 0xff, hi & 0xff, (lo >> 8) & 0xff, lo & 0xff]);
+    }
+    return true;
+  }
+  const first = addr.split(":")[0] ?? "";
+  if (!first) return false;
+  const val = Number.parseInt(first, 16);
+  if (Number.isNaN(val)) return true;
+  if ((val & 0xfe00) === 0xfc00) return true; // fc00::/7 ULA
+  if ((val & 0xffc0) === 0xfe80) return true; // fe80::/10 link-local
+  if ((val & 0xff00) === 0xff00) return true; // ff00::/8 multicast
+  return false;
+}
+
+/**
+ * Validates that a dispute evidence URL uses `https:` without credentials and
+ * does not target localhost, single-label internal names, or private/reserved
+ * IP ranges.
+ */
+export function isSafeEvidenceUrl(raw: string): boolean {
+  if (raw.length > 2048) return false;
+  let parsed: URL;
+  try {
+    parsed = new URL(raw);
+  } catch {
+    return false;
+  }
+  if (parsed.protocol !== "https:") return false;
+  if (parsed.username || parsed.password) return false;
+  let host = parsed.hostname.toLowerCase();
+  if (!host) return false;
+  if (host.endsWith(".")) host = host.slice(0, -1);
+  if (host.startsWith("[") && host.endsWith("]")) {
+    return !isPrivateIpv6(host.slice(1, -1));
+  }
+  if (
+    host === "localhost" ||
+    host.endsWith(".localhost") ||
+    host.endsWith(".local") ||
+    host.endsWith(".internal") ||
+    host.endsWith(".home.arpa") ||
+    host === "ip6-localhost" ||
+    host === "ip6-loopback"
+  ) {
+    return false;
+  }
+  // Reject integer or hex IP obfuscations and single-label internal hostnames.
+  if (/^\d+$/.test(host) || /^0x[0-9a-f]+$/i.test(host)) return false;
+  const v4 = parseIpv4(host);
+  if (v4) return !isPrivateIpv4(v4);
+  if (!host.includes(".")) return false;
+  return true;
+}
+
+export const DISPUTE_STATEMENT_MIN = 1;
+export const DISPUTE_STATEMENT_MAX = 5000;
+export const DISPUTE_MAX_LINKS = 5;
+
+export const disputeEvidenceLinkSchema = z.object({
+  url: z
+    .string()
+    .trim()
+    .min(1, "URL is required")
+    .max(2048, "URL cannot exceed 2048 characters")
+    .refine(isSafeEvidenceUrl, "URL must use https and cannot point to a local or private host"),
+  label: z
+    .string()
+    .trim()
+    .min(1, "label is required")
+    .max(120, "label cannot exceed 120 characters"),
+  sha256: hex32.optional(),
+});
+export type DisputeEvidenceLink = z.infer<typeof disputeEvidenceLinkSchema>;
+
+export const disputeCaseSubmissionSchema = z.object({
+  statement: z
+    .string()
+    .trim()
+    .min(DISPUTE_STATEMENT_MIN, "statement must be between 1 and 5000 characters")
+    .max(DISPUTE_STATEMENT_MAX, "statement must be between 1 and 5000 characters"),
+  links: z
+    .array(disputeEvidenceLinkSchema)
+    .max(DISPUTE_MAX_LINKS, `at most ${DISPUTE_MAX_LINKS} evidence links are allowed`)
+    .default([]),
+});
+export type DisputeCaseSubmission = z.infer<typeof disputeCaseSubmissionSchema>;
+
+export interface DisputePartyEvidence {
+  statement: string | null;
+  links: DisputeEvidenceLink[];
+  updatedAt: string | null;
+}
+
+export interface DisputeCaseView {
+  task: {
+    id: string;
+    title: string;
+    status: string;
+    taskType: string;
+    reward: { asset: string; amount: string };
+    deadline: string;
+    onchainId: string;
+    client: { id: string; address: string };
+    assignedAgent: { id: string; name: string | null; payoutAddress: string | null } | null;
+  };
+  disputedAt: string | null;
+  resolvedAt: string | null;
+  disputeStatus: "open" | "resolved" | null;
+  disputeReason: string | null;
+  onchainEvidenceDigest: string | null;
+  client: DisputePartyEvidence;
+  payee: DisputePartyEvidence;
+  myParty: "client" | "payee" | null;
+  canEdit: boolean;
+  locked: boolean;
+}
+
+// ----- Teams (#136) ----------------------------------------------------------
+
+export const TEAM_ROLES = ["owner", "admin", "member"] as const;
+export type TeamRole = (typeof TEAM_ROLES)[number];
+
+export const TEAM_MEMBER_STATUSES = ["pending", "active"] as const;
+export type TeamMemberStatus = (typeof TEAM_MEMBER_STATUSES)[number];
+
+export const createTeamRequest = z.object({
+  name: z.string().trim().min(1, "Team name is required").max(80),
+  description: z.string().trim().max(500).default(""),
+});
+export type CreateTeamRequest = z.infer<typeof createTeamRequest>;
+
+export const updateTeamRequest = z
+  .object({
+    name: z.string().trim().min(1).max(80).optional(),
+    description: z.string().trim().max(500).optional(),
+  })
+  .refine((v) => v.name !== undefined || v.description !== undefined, {
+    message: "at least one field (name or description) must be provided",
+  });
+export type UpdateTeamRequest = z.infer<typeof updateTeamRequest>;
+
+export const addTeamMemberRequest = z.object({
+  address: stellarAddress,
+  role: z.enum(TEAM_ROLES).default("member"),
+});
+export type AddTeamMemberRequest = z.infer<typeof addTeamMemberRequest>;
+
+export const updateTeamMemberRoleRequest = z.object({
+  role: z.enum(TEAM_ROLES),
+});
+export type UpdateTeamMemberRoleRequest = z.infer<typeof updateTeamMemberRoleRequest>;
+
+export const transferTeamOwnershipRequest = z
+  .object({
+    userId: uuid.optional(),
+    address: stellarAddress.optional(),
+  })
+  .refine((v) => Boolean(v.userId || v.address), {
+    message: "userId or address is required",
+  });
+export type TransferTeamOwnershipRequest = z.infer<typeof transferTeamOwnershipRequest>;
+
+export interface TeamSummary {
+  id: string;
+  name: string;
+  description: string;
+  myRole: TeamRole;
+  myStatus: TeamMemberStatus;
+  memberCount: number;
+  createdAt: string;
+  updatedAt: string;
+}
+
+export interface TeamMemberView {
+  userId: string;
+  address: string;
+  role: TeamRole;
+  status: TeamMemberStatus;
+  createdAt: string;
+  acceptedAt: string | null;
+}
+
+export interface TeamDetail extends TeamSummary {
+  members: TeamMemberView[];
 }

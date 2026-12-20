@@ -106,16 +106,18 @@ impl Setup {
     }
 
     /// Asserts the last invocation published exactly one escrow event: the
-    /// `resolved` event for `id` with these fields.
+    /// `resolved` event for `id` with these fields. `amounts` is
+    /// `(payee_amount, client_amount, fee_amount)`.
     fn assert_resolved_event(
         &self,
         id: &BytesN<32>,
-        payee_amount: i128,
-        client_amount: i128,
+        amounts: (i128, i128, i128),
+        treasury: Option<&Address>,
         payee_bps: u32,
         by_timeout: bool,
     ) {
-        let data: Map<Symbol, Val> = Map::from_array(
+        let (payee_amount, client_amount, fee_amount) = amounts;
+        let mut data: Map<Symbol, Val> = Map::from_array(
             &self.env,
             [
                 (
@@ -127,6 +129,10 @@ impl Setup {
                     client_amount.into_val(&self.env),
                 ),
                 (
+                    Symbol::new(&self.env, "fee_amount"),
+                    fee_amount.into_val(&self.env),
+                ),
+                (
                     Symbol::new(&self.env, "payee_bps"),
                     payee_bps.into_val(&self.env),
                 ),
@@ -136,6 +142,10 @@ impl Setup {
                 ),
             ],
         );
+        // `#[contractevent]` omits `Option::None` fields from the event map.
+        if let Some(addr) = treasury {
+            data.set(Symbol::new(&self.env, "treasury"), addr.into_val(&self.env));
+        }
         assert_eq!(
             self.env
                 .events()
@@ -148,6 +158,95 @@ impl Setup {
                     vec![
                         &self.env,
                         Symbol::new(&self.env, "resolved").into_val(&self.env),
+                        id.clone().into_val(&self.env),
+                    ],
+                    data.into_val(&self.env),
+                ),
+            ]
+        );
+    }
+
+    fn assert_released_event(
+        &self,
+        id: &BytesN<32>,
+        payee: &Address,
+        amount: i128,
+        fee_amount: i128,
+        treasury: Option<&Address>,
+        by_timeout: bool,
+    ) {
+        let mut data: Map<Symbol, Val> = Map::from_array(
+            &self.env,
+            [
+                (Symbol::new(&self.env, "payee"), payee.into_val(&self.env)),
+                (Symbol::new(&self.env, "amount"), amount.into_val(&self.env)),
+                (
+                    Symbol::new(&self.env, "fee_amount"),
+                    fee_amount.into_val(&self.env),
+                ),
+                (
+                    Symbol::new(&self.env, "by_timeout"),
+                    by_timeout.into_val(&self.env),
+                ),
+            ],
+        );
+        if let Some(addr) = treasury {
+            data.set(Symbol::new(&self.env, "treasury"), addr.into_val(&self.env));
+        }
+        assert_eq!(
+            self.env
+                .events()
+                .all()
+                .filter_by_contract(&self.escrow.address),
+            vec![
+                &self.env,
+                (
+                    self.escrow.address.clone(),
+                    vec![
+                        &self.env,
+                        Symbol::new(&self.env, "released").into_val(&self.env),
+                        id.clone().into_val(&self.env),
+                    ],
+                    data.into_val(&self.env),
+                ),
+            ]
+        );
+    }
+
+    fn assert_refunded_event(
+        &self,
+        id: &BytesN<32>,
+        client: &Address,
+        amount: i128,
+        fee_amount: i128,
+        treasury: Option<&Address>,
+    ) {
+        let mut data: Map<Symbol, Val> = Map::from_array(
+            &self.env,
+            [
+                (Symbol::new(&self.env, "client"), client.into_val(&self.env)),
+                (Symbol::new(&self.env, "amount"), amount.into_val(&self.env)),
+                (
+                    Symbol::new(&self.env, "fee_amount"),
+                    fee_amount.into_val(&self.env),
+                ),
+            ],
+        );
+        if let Some(addr) = treasury {
+            data.set(Symbol::new(&self.env, "treasury"), addr.into_val(&self.env));
+        }
+        assert_eq!(
+            self.env
+                .events()
+                .all()
+                .filter_by_contract(&self.escrow.address),
+            vec![
+                &self.env,
+                (
+                    self.escrow.address.clone(),
+                    vec![
+                        &self.env,
+                        Symbol::new(&self.env, "refunded").into_val(&self.env),
                         id.clone().into_val(&self.env),
                     ],
                     data.into_val(&self.env),
@@ -1042,7 +1141,7 @@ fn anyone_settles_50_50_once_the_timeout_passes() {
     s.escrow.settle_dispute_after_timeout(&id);
     assert!(s.env.auths().is_empty());
     // Events are per-invocation, so check before any other contract call.
-    s.assert_resolved_event(&id, AMOUNT / 2, AMOUNT / 2, 5_000, true);
+    s.assert_resolved_event(&id, (AMOUNT / 2, AMOUNT / 2, 0), None, 5_000, true);
     s.env.mock_all_auths();
 
     assert_eq!(s.state(&id), TaskState::Resolved);
@@ -1080,7 +1179,7 @@ fn timeout_settlement_after_the_timeout_with_odd_and_tiny_amounts() {
     let client_before = s.balance(&s.client);
     s.set_time(START + DAY + 999);
     s.escrow.settle_dispute_after_timeout(&id);
-    s.assert_resolved_event(&id, 500_001, 500_002, 5_000, true);
+    s.assert_resolved_event(&id, (500_001, 500_002, 0), None, 5_000, true);
     assert_eq!(s.balance(&s.agent), 500_001);
     assert_eq!(s.balance(&s.client), client_before + 500_002);
 
@@ -1095,7 +1194,7 @@ fn timeout_settlement_after_the_timeout_with_odd_and_tiny_amounts() {
     let client_before = s.balance(&s.client);
     s.set_time(START + DAY);
     s.escrow.settle_dispute_after_timeout(&tiny);
-    s.assert_resolved_event(&tiny, 0, 1, 5_000, true);
+    s.assert_resolved_event(&tiny, (0, 1, 0), None, 5_000, true);
     assert_eq!(s.balance(&s.agent), 500_001);
     assert_eq!(s.balance(&s.client), client_before + 1);
     assert_eq!(s.balance(&s.escrow.address), 0);
@@ -1109,7 +1208,7 @@ fn arbiter_still_resolves_inside_the_timeout() {
     s.set_time(START + DAY - 1);
     s.escrow.resolve(&id, &10_000);
     s.assert_signed_by(&s.arbiter, "resolve");
-    s.assert_resolved_event(&id, AMOUNT, 0, 10_000, false);
+    s.assert_resolved_event(&id, (AMOUNT, 0, 0), None, 10_000, false);
     assert_eq!(s.balance(&s.agent), AMOUNT);
 
     // And the timeout path is then closed.
@@ -1221,4 +1320,928 @@ fn dispute_without_a_recorded_time_stays_with_the_arbiter() {
     // The arbiter can still rule.
     s.escrow.resolve(&id, &0);
     assert_eq!(s.state(&id), TaskState::Resolved);
+}
+
+// ----- Protocol fees & treasury ----------------------------------------------
+
+/// Minimal token contract used to verify atomic rollback when a transfer to a
+/// configured recipient fails (for example, a frozen trustline or failing SAC).
+#[contract]
+pub struct FailingToken;
+
+#[contracttype]
+enum FailKey {
+    Bal(Address),
+    FailTo,
+}
+
+#[contractimpl]
+impl FailingToken {
+    pub fn mint(env: Env, to: Address, amount: i128) {
+        let key = FailKey::Bal(to);
+        let cur: i128 = env.storage().persistent().get(&key).unwrap_or(0);
+        env.storage().persistent().set(&key, &(cur + amount));
+    }
+
+    pub fn set_fail_to(env: Env, who: Option<Address>) {
+        match who {
+            Some(addr) => env.storage().instance().set(&FailKey::FailTo, &addr),
+            None => env.storage().instance().remove(&FailKey::FailTo),
+        }
+    }
+
+    pub fn balance(env: Env, id: Address) -> i128 {
+        env.storage()
+            .persistent()
+            .get(&FailKey::Bal(id))
+            .unwrap_or(0)
+    }
+
+    pub fn transfer(env: Env, from: Address, to: Address, amount: i128) {
+        if amount == 0 {
+            panic!("zero transfer must never be called");
+        }
+        if let Some(blocked) = env.storage().instance().get::<_, Address>(&FailKey::FailTo) {
+            if to == blocked {
+                panic!("simulated transfer failure");
+            }
+        }
+        let from_key = FailKey::Bal(from);
+        let to_key = FailKey::Bal(to);
+        let from_bal: i128 = env.storage().persistent().get(&from_key).unwrap_or(0);
+        assert!(from_bal >= amount, "insufficient balance");
+        let to_bal: i128 = env.storage().persistent().get(&to_key).unwrap_or(0);
+        env.storage()
+            .persistent()
+            .set(&from_key, &(from_bal - amount));
+        env.storage().persistent().set(&to_key, &(to_bal + amount));
+    }
+}
+
+#[test]
+fn fee_defaults_to_zero_and_requires_treasury_before_enabling() {
+    let s = setup();
+    assert_eq!(s.escrow.get_fee_bps(), 0);
+    assert_eq!(s.escrow.get_treasury(), None);
+
+    // Disabling fees (0) is allowed before any treasury is set.
+    s.escrow.set_fee_bps(&0);
+    s.assert_signed_by(&s.admin, "set_fee_bps");
+
+    // Non-zero fee fails until a treasury is configured.
+    assert_eq!(s.escrow.try_set_fee_bps(&1), Err(Ok(Error::TreasuryNotSet)));
+    assert_eq!(
+        s.escrow.try_set_fee_bps(&MAX_FEE_BPS),
+        Err(Ok(Error::TreasuryNotSet))
+    );
+
+    let treasury = Address::generate(&s.env);
+    s.escrow.set_treasury(&treasury);
+    s.assert_signed_by(&s.admin, "set_treasury");
+    assert_eq!(s.escrow.get_treasury(), Some(treasury));
+
+    s.escrow.set_fee_bps(&250);
+    assert_eq!(s.escrow.get_fee_bps(), 250);
+}
+
+#[test]
+fn fee_bounds_and_admin_auth_are_enforced() {
+    let s = setup();
+    let treasury = Address::generate(&s.env);
+
+    // Setting the escrow contract itself as treasury is rejected.
+    assert_eq!(
+        s.escrow.try_set_treasury(&s.escrow.address),
+        Err(Ok(Error::InvalidConfig))
+    );
+    assert_eq!(s.escrow.get_treasury(), None);
+
+    // Bounds checked even before treasury is set.
+    for bad in [MAX_FEE_BPS + 1, 1_000, u32::MAX] {
+        assert_eq!(
+            s.escrow.try_set_fee_bps(&bad),
+            Err(Ok(Error::InvalidBps)),
+            "fee {bad}"
+        );
+    }
+
+    // Non-admin callers are rejected on both setters.
+    s.only_signer(
+        &s.stranger,
+        "set_treasury",
+        (treasury.clone(),).into_val(&s.env),
+    );
+    assert!(s.escrow.try_set_treasury(&treasury).is_err());
+    s.only_signer(&s.stranger, "set_fee_bps", (100u32,).into_val(&s.env));
+    assert!(s.escrow.try_set_fee_bps(&100).is_err());
+    s.env.mock_all_auths();
+    assert_eq!(s.escrow.get_treasury(), None);
+    assert_eq!(s.escrow.get_fee_bps(), 0);
+
+    // Exact bounds succeed once treasury is set.
+    s.escrow.set_treasury(&treasury);
+    s.escrow.set_fee_bps(&0);
+    s.escrow.set_fee_bps(&MAX_FEE_BPS);
+    assert_eq!(s.escrow.get_fee_bps(), MAX_FEE_BPS);
+}
+
+#[test]
+fn approve_applies_fee_emits_event_and_saves_payout() {
+    let s = setup();
+    let treasury = Address::generate(&s.env);
+    s.escrow.set_treasury(&treasury);
+    s.escrow.set_fee_bps(&250); // 2.5%
+
+    let id = s.submitted(1);
+    assert_eq!(
+        s.escrow.get_task_fee(&id),
+        FeeSnapshot {
+            fee_bps: 250,
+            treasury: Some(treasury.clone()),
+        }
+    );
+    assert_eq!(s.escrow.get_task_payout(&id), None);
+
+    let expected_fee = AMOUNT * 250 / 10_000;
+    let expected_payee = AMOUNT - expected_fee;
+    s.escrow.approve(&id);
+    s.assert_released_event(
+        &id,
+        &s.agent,
+        expected_payee,
+        expected_fee,
+        Some(&treasury),
+        false,
+    );
+
+    assert_eq!(s.balance(&s.agent), expected_payee);
+    assert_eq!(s.balance(&treasury), expected_fee);
+    assert_eq!(s.balance(&s.escrow.address), 0);
+    assert_eq!(
+        s.escrow.get_task_payout(&id),
+        Some(PayoutRecord {
+            payee_amount: expected_payee,
+            client_amount: 0,
+            fee_amount: expected_fee,
+            treasury: Some(treasury),
+        })
+    );
+}
+
+#[test]
+fn claim_applies_fee_emits_event_and_saves_payout() {
+    let s = setup();
+    let treasury = Address::generate(&s.env);
+    s.escrow.set_treasury(&treasury);
+    s.escrow.set_fee_bps(&300); // 3%
+
+    let id = s.submitted(1);
+    let expected_fee = AMOUNT * 300 / 10_000;
+    let expected_payee = AMOUNT - expected_fee;
+    s.set_time(START + REVIEW);
+    s.escrow.claim(&id);
+    s.assert_released_event(
+        &id,
+        &s.agent,
+        expected_payee,
+        expected_fee,
+        Some(&treasury),
+        true,
+    );
+
+    assert_eq!(s.balance(&s.agent), expected_payee);
+    assert_eq!(s.balance(&treasury), expected_fee);
+    assert_eq!(s.balance(&s.escrow.address), 0);
+    assert_eq!(
+        s.escrow.get_task_payout(&id),
+        Some(PayoutRecord {
+            payee_amount: expected_payee,
+            client_amount: 0,
+            fee_amount: expected_fee,
+            treasury: Some(treasury),
+        })
+    );
+}
+
+#[test]
+fn refund_unassigned_and_after_deadline_apply_fee() {
+    let s = setup();
+    let treasury = Address::generate(&s.env);
+    s.escrow.set_treasury(&treasury);
+    s.escrow.set_fee_bps(&200); // 2%
+
+    let expected_fee = AMOUNT * 200 / 10_000;
+    let expected_client = AMOUNT - expected_fee;
+
+    // Unassigned refund.
+    let client_before = s.balance(&s.client);
+    let a = s.fund(1);
+    s.escrow.refund(&a);
+    s.assert_refunded_event(
+        &a,
+        &s.client,
+        expected_client,
+        expected_fee,
+        Some(&treasury),
+    );
+    assert_eq!(s.balance(&s.client), client_before - expected_fee);
+    assert_eq!(s.balance(&treasury), expected_fee);
+    assert_eq!(
+        s.escrow.get_task_payout(&a),
+        Some(PayoutRecord {
+            payee_amount: 0,
+            client_amount: expected_client,
+            fee_amount: expected_fee,
+            treasury: Some(treasury.clone()),
+        })
+    );
+
+    // Assigned refund after deadline.
+    let client_before = s.balance(&s.client);
+    let b = s.assigned(2);
+    s.set_time(DEADLINE + 1);
+    s.escrow.refund(&b);
+    s.assert_refunded_event(
+        &b,
+        &s.client,
+        expected_client,
+        expected_fee,
+        Some(&treasury),
+    );
+    assert_eq!(s.balance(&s.client), client_before - expected_fee);
+    assert_eq!(s.balance(&treasury), expected_fee * 2);
+    assert_eq!(s.balance(&s.escrow.address), 0);
+}
+
+#[test]
+fn resolve_split_computes_fee_per_side_with_rounding() {
+    let s = setup();
+    let treasury = Address::generate(&s.env);
+    s.escrow.set_treasury(&treasury);
+    s.escrow.set_fee_bps(&250); // 2.5%
+
+    let odd: i128 = 1_000_003;
+    let id = tid(&s.env, 1);
+    s.escrow
+        .fund(&id, &s.client, &s.token.address, &odd, &DEADLINE);
+    s.escrow.assign(&id, &s.agent);
+    s.escrow.dispute(&id, &s.client);
+    let client_before = s.balance(&s.client);
+
+    s.escrow.resolve(&id, &3_333);
+    // Gross shares mirror `resolve`'s rounding rule.
+    let gross_payee = odd * 3_333 / 10_000;
+    let gross_client = odd - gross_payee;
+    // Fee is computed from each side's share independently and rounded down.
+    let payee_fee = gross_payee * 250 / 10_000;
+    let client_fee = gross_client * 250 / 10_000;
+    let payee_amount = gross_payee - payee_fee;
+    let client_amount = gross_client - client_fee;
+    let fee_amount = payee_fee + client_fee;
+    assert_eq!(payee_amount + client_amount + fee_amount, odd);
+    assert_eq!(fee_amount, 24_999);
+
+    s.assert_resolved_event(
+        &id,
+        (payee_amount, client_amount, fee_amount),
+        Some(&treasury),
+        3_333,
+        false,
+    );
+    assert_eq!(s.balance(&s.agent), payee_amount);
+    assert_eq!(s.balance(&s.client), client_before + client_amount);
+    assert_eq!(s.balance(&treasury), fee_amount);
+    assert_eq!(s.balance(&s.escrow.address), 0);
+    assert_eq!(
+        s.escrow.get_task_payout(&id),
+        Some(PayoutRecord {
+            payee_amount,
+            client_amount,
+            fee_amount,
+            treasury: Some(treasury),
+        })
+    );
+}
+
+#[test]
+fn resolve_extremes_and_timeout_settlement_apply_fee() {
+    let s = setup();
+    let treasury = Address::generate(&s.env);
+    s.escrow.set_treasury(&treasury);
+    s.escrow.set_fee_bps(&MAX_FEE_BPS); // 5%
+    s.escrow.set_dispute_timeout(&DAY);
+
+    let full_fee = AMOUNT * 500 / 10_000;
+    let full_net = AMOUNT - full_fee;
+
+    // 100% to payee.
+    let a = s.disputed(1);
+    s.escrow.resolve(&a, &10_000);
+    s.assert_resolved_event(&a, (full_net, 0, full_fee), Some(&treasury), 10_000, false);
+    assert_eq!(s.balance(&s.agent), full_net);
+    assert_eq!(s.balance(&treasury), full_fee);
+
+    // 0% to payee (100% to client).
+    let b = s.disputed(2);
+    let client_before = s.balance(&s.client);
+    s.escrow.resolve(&b, &0);
+    s.assert_resolved_event(&b, (0, full_net, full_fee), Some(&treasury), 0, false);
+    assert_eq!(s.balance(&s.client), client_before + full_net);
+    assert_eq!(s.balance(&treasury), full_fee * 2);
+
+    // Dispute timeout (50/50 split) on an odd amount.
+    let odd: i128 = 1_000_003;
+    let c = tid(&s.env, 3);
+    s.escrow
+        .fund(&c, &s.client, &s.token.address, &odd, &DEADLINE);
+    s.escrow.assign(&c, &s.agent);
+    s.escrow.dispute(&c, &s.client);
+    let client_before = s.balance(&s.client);
+    let agent_before = s.balance(&s.agent);
+    let treasury_before = s.balance(&treasury);
+
+    let gross_payee = odd * 5_000 / 10_000; // 500_001
+    let gross_client = odd - gross_payee; // 500_002
+    let payee_fee = gross_payee * 500 / 10_000; // 25_000
+    let client_fee = gross_client * 500 / 10_000; // 25_000
+    let payee_amount = gross_payee - payee_fee;
+    let client_amount = gross_client - client_fee;
+    let fee_amount = payee_fee + client_fee;
+
+    s.set_time(START + DAY);
+    s.escrow.settle_dispute_after_timeout(&c);
+    s.assert_resolved_event(
+        &c,
+        (payee_amount, client_amount, fee_amount),
+        Some(&treasury),
+        5_000,
+        true,
+    );
+    assert_eq!(s.balance(&s.agent), agent_before + payee_amount);
+    assert_eq!(s.balance(&s.client), client_before + client_amount);
+    assert_eq!(s.balance(&treasury), treasury_before + fee_amount);
+    assert_eq!(s.balance(&s.escrow.address), 0);
+}
+
+#[test]
+fn full_max_fee_five_percent_on_all_payout_paths() {
+    let s = setup();
+    let treasury = Address::generate(&s.env);
+    s.escrow.set_treasury(&treasury);
+    s.escrow.set_fee_bps(&MAX_FEE_BPS);
+
+    let fee = AMOUNT * 500 / 10_000;
+    let net = AMOUNT - fee;
+
+    // Approve.
+    let a = s.submitted(1);
+    s.escrow.approve(&a);
+    assert_eq!(s.balance(&s.agent), net);
+    assert_eq!(s.balance(&treasury), fee);
+
+    // Claim.
+    let b = s.submitted(2);
+    s.set_time(START + REVIEW);
+    s.escrow.claim(&b);
+    assert_eq!(s.balance(&s.agent), net * 2);
+    assert_eq!(s.balance(&treasury), fee * 2);
+
+    // Refund.
+    s.set_time(START);
+    let client_before = s.balance(&s.client);
+    let c = s.fund(3);
+    s.escrow.refund(&c);
+    assert_eq!(s.balance(&s.client), client_before - fee);
+    assert_eq!(s.balance(&treasury), fee * 3);
+
+    // Resolve.
+    let d = s.disputed(4);
+    s.escrow.resolve(&d, &4_000);
+    let gross_payee = AMOUNT * 4_000 / 10_000;
+    let gross_client = AMOUNT - gross_payee;
+    let p_fee = gross_payee * 500 / 10_000;
+    let c_fee = gross_client * 500 / 10_000;
+    assert_eq!(s.balance(&treasury), fee * 3 + p_fee + c_fee);
+    assert_eq!(s.balance(&s.escrow.address), 0);
+}
+
+#[test]
+fn zero_fee_with_treasury_set_pays_no_fee() {
+    let s = setup();
+    let treasury = Address::generate(&s.env);
+    s.escrow.set_treasury(&treasury);
+    s.escrow.set_fee_bps(&0);
+
+    let id = s.submitted(1);
+    assert_eq!(
+        s.escrow.get_task_fee(&id),
+        FeeSnapshot {
+            fee_bps: 0,
+            treasury: None,
+        }
+    );
+    s.escrow.approve(&id);
+    s.assert_released_event(&id, &s.agent, AMOUNT, 0, None, false);
+    assert_eq!(s.balance(&s.agent), AMOUNT);
+    assert_eq!(s.balance(&treasury), 0);
+}
+
+#[test]
+fn tiny_amounts_round_fee_to_zero_without_zero_transfers() {
+    let s = setup();
+    let treasury = Address::generate(&s.env);
+    s.escrow.set_treasury(&treasury);
+    s.escrow.set_fee_bps(&MAX_FEE_BPS); // 5%: first 1-stroop fee appears at amount = 20
+
+    // Amount = 1: fee is 0 on approve, refund, and resolve.
+    for (n, action) in [(1u8, "approve"), (2u8, "refund"), (3u8, "resolve")] {
+        let id = tid(&s.env, n);
+        s.escrow
+            .fund(&id, &s.client, &s.token.address, &1, &DEADLINE);
+        match action {
+            "approve" => {
+                s.escrow.assign(&id, &s.agent);
+                s.escrow.submit(&id, &evidence(&s.env));
+                s.escrow.approve(&id);
+                s.assert_released_event(&id, &s.agent, 1, 0, Some(&treasury), false);
+            }
+            "refund" => {
+                s.escrow.refund(&id);
+                s.assert_refunded_event(&id, &s.client, 1, 0, Some(&treasury));
+            }
+            _ => {
+                s.escrow.assign(&id, &s.agent);
+                s.escrow.dispute(&id, &s.client);
+                s.escrow.resolve(&id, &5_000);
+                s.assert_resolved_event(&id, (0, 1, 0), Some(&treasury), 5_000, false);
+            }
+        }
+        assert_eq!(s.balance(&treasury), 0, "action {action}");
+    }
+
+    // Amount = 19 at 5%: floor(19 * 500 / 10_000) == 0.
+    let id19 = tid(&s.env, 19);
+    s.escrow
+        .fund(&id19, &s.client, &s.token.address, &19, &DEADLINE);
+    s.escrow.assign(&id19, &s.agent);
+    s.escrow.submit(&id19, &evidence(&s.env));
+    s.escrow.approve(&id19);
+    assert_eq!(s.balance(&treasury), 0);
+    assert_eq!(s.balance(&s.agent), 20);
+
+    // Amount = 20 at 5%: floor(20 * 500 / 10_000) == 1.
+    let id20 = tid(&s.env, 20);
+    s.escrow
+        .fund(&id20, &s.client, &s.token.address, &20, &DEADLINE);
+    s.escrow.assign(&id20, &s.agent);
+    s.escrow.submit(&id20, &evidence(&s.env));
+    s.escrow.approve(&id20);
+    assert_eq!(s.balance(&treasury), 1);
+    assert_eq!(s.balance(&s.agent), 39);
+}
+
+#[test]
+fn changing_fee_treasury_or_both_does_not_affect_funded_tasks() {
+    let s = setup();
+    let t1 = Address::generate(&s.env);
+    let t2 = Address::generate(&s.env);
+    let t3 = Address::generate(&s.env);
+
+    // Task 1 funded with fee=200, treasury=t1.
+    s.escrow.set_treasury(&t1);
+    s.escrow.set_fee_bps(&200);
+    let id1 = s.submitted(1);
+
+    // Change fee only -> task 2 snapshots fee=500, treasury=t1.
+    s.escrow.set_fee_bps(&500);
+    let id2 = s.submitted(2);
+
+    // Change treasury only -> task 3 snapshots fee=500, treasury=t2.
+    s.escrow.set_treasury(&t2);
+    let id3 = s.submitted(3);
+
+    // Change both and disable fee -> task 4 snapshots fee=0, treasury=None.
+    s.escrow.set_treasury(&t3);
+    s.escrow.set_fee_bps(&0);
+    let id4 = s.submitted(4);
+
+    // Verify all snapshots stayed intact.
+    assert_eq!(
+        s.escrow.get_task_fee(&id1),
+        FeeSnapshot {
+            fee_bps: 200,
+            treasury: Some(t1.clone()),
+        }
+    );
+    assert_eq!(
+        s.escrow.get_task_fee(&id2),
+        FeeSnapshot {
+            fee_bps: 500,
+            treasury: Some(t1.clone()),
+        }
+    );
+    assert_eq!(
+        s.escrow.get_task_fee(&id3),
+        FeeSnapshot {
+            fee_bps: 500,
+            treasury: Some(t2.clone()),
+        }
+    );
+    assert_eq!(
+        s.escrow.get_task_fee(&id4),
+        FeeSnapshot {
+            fee_bps: 0,
+            treasury: None,
+        }
+    );
+
+    // Payouts honor each task's own snapshot.
+    s.escrow.approve(&id1);
+    s.escrow.approve(&id2);
+    s.escrow.approve(&id3);
+    s.escrow.approve(&id4);
+    assert_eq!(s.balance(&t1), AMOUNT * 700 / 10_000);
+    assert_eq!(s.balance(&t2), AMOUNT * 500 / 10_000);
+    assert_eq!(s.balance(&t3), 0);
+    assert_eq!(s.balance(&s.escrow.address), 0);
+}
+
+#[test]
+fn task_without_fee_snapshot_defaults_to_zero() {
+    let s = setup();
+    let treasury = Address::generate(&s.env);
+    s.escrow.set_treasury(&treasury);
+    s.escrow.set_fee_bps(&MAX_FEE_BPS);
+
+    let id = s.submitted(1);
+    // Simulate a task funded before protocol fees existed by deleting its snapshot.
+    let env = s.env.clone();
+    let remove_id = id.clone();
+    env.as_contract(&s.escrow.address, || {
+        env.storage()
+            .persistent()
+            .remove(&DataKey::TaskFee(remove_id));
+    });
+
+    assert_eq!(
+        s.escrow.get_task_fee(&id),
+        FeeSnapshot {
+            fee_bps: 0,
+            treasury: None,
+        }
+    );
+    s.escrow.approve(&id);
+    s.assert_released_event(&id, &s.agent, AMOUNT, 0, None, false);
+    assert_eq!(s.balance(&s.agent), AMOUNT);
+    assert_eq!(s.balance(&treasury), 0);
+}
+
+#[test]
+fn failing_token_transfer_rolls_back_state_and_payout_record() {
+    let s = setup();
+    let fail_token_id = s.env.register(FailingToken, ());
+    let fail_token = FailingTokenClient::new(&s.env, &fail_token_id);
+    let treasury = Address::generate(&s.env);
+
+    s.escrow.set_token_allowed(&fail_token_id, &true);
+    s.escrow.set_treasury(&treasury);
+    s.escrow.set_fee_bps(&500);
+    fail_token.mint(&s.client, &(AMOUNT * 3));
+
+    // Case 1: transfer to treasury fails on approve.
+    let a = tid(&s.env, 1);
+    s.escrow
+        .fund(&a, &s.client, &fail_token_id, &AMOUNT, &DEADLINE);
+    s.escrow.assign(&a, &s.agent);
+    s.escrow.submit(&a, &evidence(&s.env));
+    fail_token.set_fail_to(&Some(treasury.clone()));
+    assert!(s.escrow.try_approve(&a).is_err());
+    assert_eq!(s.state(&a), TaskState::Submitted);
+    assert_eq!(s.escrow.get_task_payout(&a), None);
+    assert_eq!(fail_token.balance(&s.escrow.address), AMOUNT);
+    assert_eq!(fail_token.balance(&s.agent), 0);
+    assert_eq!(fail_token.balance(&treasury), 0);
+
+    // Case 2: transfer to payee fails on approve.
+    fail_token.set_fail_to(&Some(s.agent.clone()));
+    assert!(s.escrow.try_approve(&a).is_err());
+    assert_eq!(s.state(&a), TaskState::Submitted);
+    assert_eq!(s.escrow.get_task_payout(&a), None);
+    assert_eq!(fail_token.balance(&s.escrow.address), AMOUNT);
+
+    // Case 3: transfer to treasury fails on refund.
+    let b = tid(&s.env, 2);
+    s.escrow
+        .fund(&b, &s.client, &fail_token_id, &AMOUNT, &DEADLINE);
+    fail_token.set_fail_to(&Some(treasury.clone()));
+    assert!(s.escrow.try_refund(&b).is_err());
+    assert_eq!(s.state(&b), TaskState::Funded);
+    assert_eq!(s.escrow.get_task_payout(&b), None);
+
+    // Case 4: transfer to treasury fails on resolve.
+    let c = tid(&s.env, 3);
+    s.escrow
+        .fund(&c, &s.client, &fail_token_id, &AMOUNT, &DEADLINE);
+    s.escrow.assign(&c, &s.agent);
+    s.escrow.dispute(&c, &s.client);
+    assert!(s.escrow.try_resolve(&c, &5_000).is_err());
+    assert_eq!(s.state(&c), TaskState::Disputed);
+    assert_eq!(s.escrow.get_task_payout(&c), None);
+
+    // Clearing the failure allows payout to succeed cleanly.
+    fail_token.set_fail_to(&None);
+    s.escrow.approve(&a);
+    let fee = AMOUNT * 500 / 10_000;
+    assert_eq!(s.state(&a), TaskState::Released);
+    assert_eq!(fail_token.balance(&s.agent), AMOUNT - fee);
+    assert_eq!(fail_token.balance(&treasury), fee);
+}
+
+#[test]
+fn bump_extends_fee_and_payout_and_views_reject_unknown_task() {
+    let s = setup();
+    let unknown = tid(&s.env, 99);
+    assert_eq!(
+        s.escrow.try_get_task_fee(&unknown),
+        Err(Ok(Error::TaskNotFound))
+    );
+    assert_eq!(
+        s.escrow.try_get_task_payout(&unknown),
+        Err(Ok(Error::TaskNotFound))
+    );
+
+    let treasury = Address::generate(&s.env);
+    s.escrow.set_treasury(&treasury);
+    s.escrow.set_fee_bps(&100);
+    let id = s.submitted(1);
+    s.escrow.bump(&id);
+    s.escrow.approve(&id);
+    s.escrow.bump(&id);
+    assert!(s.escrow.get_task_payout(&id).is_some());
+}
+
+#[test]
+fn bps_of_avoids_overflow_and_matches_direct_formula() {
+    assert_eq!(bps_of(0, MAX_FEE_BPS), 0);
+    assert_eq!(bps_of(-100, MAX_FEE_BPS), 0);
+    assert_eq!(bps_of(1_000_003, 0), 0);
+    assert_eq!(bps_of(1_000_003, 3_333), 1_000_003 * 3_333 / 10_000);
+    assert_eq!(bps_of(i128::MAX, 10_000), i128::MAX);
+    assert_eq!(bps_of(i128::MAX, MAX_FEE_BPS), i128::MAX / 20);
+}
+
+// ----- Storage schema versioning & migration ---------------------------------
+
+#[test]
+fn fresh_contract_and_new_tasks_start_at_current_schema_version() {
+    let s = setup();
+    assert_eq!(s.escrow.get_schema_version(), CURRENT_SCHEMA_VERSION);
+    let id = s.fund(1);
+    assert_eq!(s.escrow.get_task_version(&id), CURRENT_SCHEMA_VERSION);
+}
+
+#[test]
+fn legacy_unversioned_tasks_read_as_v1_and_migrate_atomically() {
+    let s = setup();
+    let a = s.fund(1);
+    let b = s.assigned(2);
+    let c = s.submitted(3);
+
+    // Strip TaskVersion keys (and instance SchemaVersion) to simulate records
+    // written in the legacy unversioned v1 layout.
+    let env = s.env.clone();
+    let ids = [a.clone(), b.clone(), c.clone()];
+    env.as_contract(&s.escrow.address, || {
+        env.storage().instance().remove(&DataKey::SchemaVersion);
+        for id in &ids {
+            env.storage()
+                .persistent()
+                .remove(&DataKey::TaskVersion(id.clone()));
+        }
+    });
+
+    assert_eq!(s.escrow.get_schema_version(), LEGACY_SCHEMA_VERSION);
+    for id in &ids {
+        assert_eq!(s.escrow.get_task_version(id), LEGACY_SCHEMA_VERSION);
+    }
+
+    // Snapshot every field and balance before migration.
+    let before_tasks = [
+        s.escrow.get_task(&a),
+        s.escrow.get_task(&b),
+        s.escrow.get_task(&c),
+    ];
+    let before_escrow_bal = s.balance(&s.escrow.address);
+
+    // Migrate in multiple batches (batch 1: [a], batch 2: [b, c]).
+    let r1 = s.escrow.migrate_tasks(&vec![&s.env, a.clone()]);
+    s.assert_signed_by(&s.admin, "migrate_tasks");
+    assert_eq!(
+        r1,
+        MigrationReport {
+            migrated: 1,
+            skipped: 0,
+        }
+    );
+    // Verify 1 TaskMigrated + 1 TasksMigrated summary event.
+    let events = s.env.events().all().filter_by_contract(&s.escrow.address);
+    assert_eq!(events.events().len(), 2);
+
+    let r2 = s.escrow.migrate_tasks(&vec![&s.env, b.clone(), c.clone()]);
+    assert_eq!(
+        r2,
+        MigrationReport {
+            migrated: 2,
+            skipped: 0,
+        }
+    );
+    let events = s.env.events().all().filter_by_contract(&s.escrow.address);
+    assert_eq!(events.events().len(), 3);
+
+    // Verify schema versions upgraded and every single field/balance unchanged.
+    assert_eq!(s.escrow.get_schema_version(), CURRENT_SCHEMA_VERSION);
+    assert_eq!(s.balance(&s.escrow.address), before_escrow_bal);
+    for (id, before) in ids.iter().zip(before_tasks.iter()) {
+        assert_eq!(s.escrow.get_task_version(id), CURRENT_SCHEMA_VERSION);
+        assert_eq!(&s.escrow.get_task(id), before);
+    }
+
+    // Running again is idempotent: all skipped, only summary event emitted.
+    let r3 = s
+        .escrow
+        .migrate_tasks(&vec![&s.env, a.clone(), b.clone(), c.clone()]);
+    assert_eq!(
+        r3,
+        MigrationReport {
+            migrated: 0,
+            skipped: 3,
+        }
+    );
+    let events = s.env.events().all().filter_by_contract(&s.escrow.address);
+    assert_eq!(events.events().len(), 1);
+}
+
+#[test]
+fn migrate_mixed_and_duplicate_batches_in_one_call() {
+    let s = setup();
+    let legacy = s.fund(1);
+    let current = s.fund(2);
+
+    let env = s.env.clone();
+    let legacy_id = legacy.clone();
+    env.as_contract(&s.escrow.address, || {
+        env.storage()
+            .persistent()
+            .remove(&DataKey::TaskVersion(legacy_id));
+    });
+
+    // Include duplicate legacy id in the same batch: first migrates, second skips.
+    let report = s.escrow.migrate_tasks(&vec![
+        &s.env,
+        current.clone(),
+        legacy.clone(),
+        legacy.clone(),
+    ]);
+    assert_eq!(
+        report,
+        MigrationReport {
+            migrated: 1,
+            skipped: 2,
+        }
+    );
+    assert_eq!(s.escrow.get_task_version(&legacy), CURRENT_SCHEMA_VERSION);
+    assert_eq!(s.escrow.get_task_version(&current), CURRENT_SCHEMA_VERSION);
+}
+
+#[test]
+fn migrate_rejects_wrong_signer_and_oversized_batch() {
+    let s = setup();
+    let id = s.fund(1);
+    let env = s.env.clone();
+    let raw_id = id.clone();
+    env.as_contract(&s.escrow.address, || {
+        env.storage()
+            .persistent()
+            .remove(&DataKey::TaskVersion(raw_id));
+    });
+
+    // Wrong signer fails and leaves record at v1.
+    let args = (vec![&s.env, id.clone()],).into_val(&s.env);
+    s.only_signer(&s.stranger, "migrate_tasks", args);
+    assert!(s
+        .escrow
+        .try_migrate_tasks(&vec![&s.env, id.clone()])
+        .is_err());
+    s.env.mock_all_auths();
+    assert_eq!(s.escrow.get_task_version(&id), LEGACY_SCHEMA_VERSION);
+
+    // Oversized batch (> MAX_MIGRATION_BATCH) fails with InvalidConfig.
+    let mut big = Vec::new(&s.env);
+    for i in 0..=MAX_MIGRATION_BATCH {
+        big.push_back(tid(&s.env, i as u8));
+    }
+    assert_eq!(
+        s.escrow.try_migrate_tasks(&big),
+        Err(Ok(Error::InvalidConfig))
+    );
+}
+
+#[test]
+fn newer_unknown_version_is_rejected_by_entrypoints_and_migration() {
+    let s = setup();
+    let good = s.fund(1);
+    let future = s.fund(2);
+
+    let env = s.env.clone();
+    let good_id = good.clone();
+    let future_id = future.clone();
+    env.as_contract(&s.escrow.address, || {
+        env.storage()
+            .persistent()
+            .remove(&DataKey::TaskVersion(good_id));
+        env.storage().persistent().set(
+            &DataKey::TaskVersion(future_id),
+            &(CURRENT_SCHEMA_VERSION + 1),
+        );
+    });
+
+    // All task entrypoints reject the future-version record.
+    assert_eq!(
+        s.escrow.try_get_task(&future),
+        Err(Ok(Error::UnsupportedSchemaVersion))
+    );
+    assert_eq!(
+        s.escrow.try_get_task_version(&future),
+        Err(Ok(Error::UnsupportedSchemaVersion))
+    );
+    assert_eq!(
+        s.escrow
+            .try_fund(&future, &s.client, &s.token.address, &AMOUNT, &DEADLINE),
+        Err(Ok(Error::UnsupportedSchemaVersion))
+    );
+    assert_eq!(
+        s.escrow.try_assign(&future, &s.agent),
+        Err(Ok(Error::UnsupportedSchemaVersion))
+    );
+    assert_eq!(
+        s.escrow.try_submit(&future, &evidence(&s.env)),
+        Err(Ok(Error::UnsupportedSchemaVersion))
+    );
+    assert_eq!(
+        s.escrow.try_approve(&future),
+        Err(Ok(Error::UnsupportedSchemaVersion))
+    );
+    assert_eq!(
+        s.escrow.try_refund(&future),
+        Err(Ok(Error::UnsupportedSchemaVersion))
+    );
+    assert_eq!(
+        s.escrow.try_bump(&future),
+        Err(Ok(Error::UnsupportedSchemaVersion))
+    );
+
+    // Mixed batch fails without migrating `good`.
+    assert_eq!(
+        s.escrow
+            .try_migrate_tasks(&vec![&s.env, good.clone(), future]),
+        Err(Ok(Error::UnsupportedSchemaVersion))
+    );
+    assert_eq!(s.escrow.get_task_version(&good), LEGACY_SCHEMA_VERSION);
+}
+
+#[test]
+fn invalid_record_fails_batch_without_partial_migration() {
+    let s = setup();
+    let good = s.fund(1);
+    let corrupt = s.fund(2);
+
+    let env = s.env.clone();
+    let good_id = good.clone();
+    let corrupt_id = corrupt.clone();
+    env.as_contract(&s.escrow.address, || {
+        env.storage()
+            .persistent()
+            .remove(&DataKey::TaskVersion(good_id));
+        env.storage()
+            .persistent()
+            .remove(&DataKey::TaskVersion(corrupt_id.clone()));
+        let mut t: Task = env
+            .storage()
+            .persistent()
+            .get(&DataKey::Task(corrupt_id.clone()))
+            .unwrap();
+        // Corrupt task: Submitted state with no evidence or payee.
+        t.state = TaskState::Submitted;
+        env.storage()
+            .persistent()
+            .set(&DataKey::Task(corrupt_id), &t);
+    });
+
+    assert_eq!(
+        s.escrow
+            .try_migrate_tasks(&vec![&s.env, good.clone(), corrupt]),
+        Err(Ok(Error::InvalidTaskRecord))
+    );
+    // `good` was NOT migrated because pass 1 rejected the batch.
+    assert_eq!(s.escrow.get_task_version(&good), LEGACY_SCHEMA_VERSION);
 }

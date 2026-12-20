@@ -11,6 +11,8 @@ interface AgentRow {
   status: string;
   operator: string;
   tasks_paid: number;
+  rating_count: number;
+  average_rating: number;
 }
 
 export function Agents() {
@@ -49,6 +51,14 @@ export function Agents() {
               <div>
                 <dt>Paid tasks</dt>
                 <dd>{a.tasks_paid}</dd>
+              </div>
+              <div>
+                <dt>Reputation</dt>
+                <dd>
+                  {a.rating_count
+                    ? `${a.average_rating.toFixed(1)} / 5 (${a.rating_count} reviews)`
+                    : "No reviews yet"}
+                </dd>
               </div>
             </dl>
           </li>
