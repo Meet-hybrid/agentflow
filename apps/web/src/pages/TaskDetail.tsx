@@ -9,9 +9,17 @@ import {
   type Artifact,
   type ArtifactLimits,
   api,
+  type ChainOp,
+  createTaskReview,
   downloadArtifact,
+  editTaskReview,
   formatBytes,
+  getTaskReview,
   listArtifacts,
+  listTaskMessages,
+  openTaskStream,
+  postTaskMessage,
+  replyTaskReview,
   type Task,
   uploadArtifact,
   validateArtifactFile,
@@ -28,7 +36,7 @@ import {
   useAsync,
 } from "../components/ui.tsx";
 import { useSession } from "../session.tsx";
-import { useChainOp } from "../useChainOp.ts";
+import { type Step, useChainOp } from "../useChainOp.ts";
 import { ResultTable } from "./CreateTask.tsx";
 
 interface History {
@@ -98,18 +106,6 @@ interface Application {
   status: string;
 }
 
-const LIVE = new Set([
-  "draft",
-  "open",
-  "assigned",
-  "in_progress",
-  "submitted",
-  "under_review",
-  "approved",
-  "rejected",
-  "disputed",
-]);
-
 export function TaskDetail() {
   const { id = "" } = useParams();
   const { config, me } = useSession();
@@ -118,10 +114,35 @@ export function TaskDetail() {
 
   // Keep the page current while the task is active (agents work asynchronously).
   useEffect(() => {
-    if (!status || !LIVE.has(status)) return;
-    const t = setInterval(() => void history.reload(), 8000);
-    return () => clearInterval(t);
-  }, [status, history.reload]);
+    if (!status || ["paid", "resolved", "refunded", "cancelled"].includes(status)) return;
+    let closed = false;
+    let fallback: ReturnType<typeof setInterval> | null = null;
+    let closeStream: (() => void) | null = null;
+    let lastEventId: string | undefined;
+    const start = async () => {
+      closeStream = await openTaskStream(
+        id,
+        {
+          onEvent: (frame) => {
+            if (frame.id) lastEventId = frame.id;
+            void history.reload();
+          },
+          onError: () => {
+            if (closed) return;
+            if (!fallback) fallback = setInterval(() => void history.reload(), 8000);
+            window.setTimeout(() => void start(), 3000);
+          },
+        },
+        lastEventId,
+      );
+    };
+    void start();
+    return () => {
+      closed = true;
+      closeStream?.();
+      if (fallback) clearInterval(fallback);
+    };
+  }, [id, status, history.reload]);
 
   if (history.loading && !history.data) return <Loading what="Loading task" />;
   if (history.error && !history.data) return <ErrorBox message={history.error} />;
@@ -240,7 +261,61 @@ export function TaskDetail() {
 
       <Submissions history={history.data} />
       <Timeline history={history.data} network={network} />
+      {(role === "client" ||
+        role === "agent" ||
+        (role === "arbiter" && task.status === "disputed")) && <TaskDiscussion task={task} />}
+      {(role === "client" || role === "agent") && task.status === "paid" && (
+        <TaskReviewSection task={task} role={role} />
+      )}
     </article>
+  );
+}
+
+function PendingOperationPanel({
+  op,
+  step,
+  resume,
+  discard,
+}: {
+  op: ChainOp;
+  step: Step;
+  resume: () => Promise<void>;
+  discard: () => void;
+}) {
+  const [now, setNow] = useState(Date.now());
+  useEffect(() => {
+    const timer = setInterval(() => setNow(Date.now()), 1000);
+    return () => clearInterval(timer);
+  }, []);
+  const remaining = Math.max(0, Math.ceil((new Date(op.expiresAt).getTime() - now) / 1000));
+  const expired = remaining === 0;
+  return (
+    <div className="alert info" role="status">
+      <strong>Pending chain operation</strong>
+      {op.status === "prepared" && !expired && (
+        <p>
+          Prepared for signing · expires in {Math.floor(remaining / 60)}m {remaining % 60}s
+        </p>
+      )}
+      {op.status === "submitted" && <p>Submitted transaction is awaiting network confirmation.</p>}
+      {expired && <p>This prepared operation expired and can no longer be signed.</p>}
+      <div className="btns">
+        {op.status === "prepared" && !expired && (
+          <button
+            type="button"
+            onClick={() => void resume()}
+            disabled={step === "signing" || step === "submitting"}
+          >
+            Sign and submit
+          </button>
+        )}
+        {expired && (
+          <button type="button" className="ghost" onClick={discard}>
+            Discard expired operation
+          </button>
+        )}
+      </div>
+    </div>
   );
 }
 
@@ -279,6 +354,16 @@ function Actions({
     <section className="panel actions">
       <h2>Actions</h2>
       <TxProgress step={op.step} error={op.error} txHash={op.op?.txHash} network={network} />
+      {op.op &&
+        (["prepared", "submitted"].includes(op.op.status) ||
+          (op.step === "failed" && op.op.status === "expired")) && (
+          <PendingOperationPanel
+            op={op.op}
+            step={op.step}
+            resume={op.resume}
+            discard={op.discard}
+          />
+        )}
 
       {role === "client" && s === "draft" && (
         <div className="btns">
@@ -718,6 +803,188 @@ function Timeline({ history, network }: { history: History; network: string }) {
           ))}
         </ol>
       </div>
+    </section>
+  );
+}
+
+function TaskDiscussion({ task }: { task: Task }) {
+  const messages = useAsync(() => listTaskMessages(task.id), [task.id]);
+  const [draft, setDraft] = useState("");
+  const [postError, setPostError] = useState<string | null>(null);
+  const [posting, setPosting] = useState(false);
+  const post = async () => {
+    if (!draft.trim()) return setPostError("Message cannot be empty.");
+    setPostError(null);
+    setPosting(true);
+    try {
+      await postTaskMessage(task.id, draft);
+      setDraft("");
+      await messages.reload();
+    } catch (e) {
+      setPostError((e as Error).message);
+    } finally {
+      setPosting(false);
+    }
+  };
+  return (
+    <section className="panel">
+      <h2>Discussion</h2>
+      {messages.loading && !messages.data && <Loading what="Loading discussion" />}
+      {messages.error && <ErrorBox message={messages.error} />}
+      {postError && <ErrorBox message={postError} />}
+      {messages.data?.items.length === 0 && <Empty>No messages yet.</Empty>}
+      {messages.data?.items.map((message) => (
+        <div className="message" key={message.id}>
+          <strong>{message.authorName}</strong>
+          <span className="muted small">
+            {" "}
+            · {message.authorRole} · {fmtDate(message.createdAt)}
+          </span>
+          <p className="prewrap">{message.body}</p>
+        </div>
+      ))}
+      <label>
+        Message
+        <textarea
+          value={draft}
+          onChange={(e) => setDraft(e.target.value)}
+          rows={3}
+          maxLength={4000}
+        />
+      </label>
+      <button type="button" onClick={() => void post()} disabled={posting || !draft.trim()}>
+        {posting ? "Posting…" : "Post message"}
+      </button>
+    </section>
+  );
+}
+
+function TaskReviewSection({ task, role }: { task: Task; role: string }) {
+  const review = useAsync(() => getTaskReview(task.id), [task.id]);
+  const [rating, setRating] = useState(5);
+  const [feedback, setFeedback] = useState("");
+  const [reply, setReply] = useState("");
+  const [error, setError] = useState<string | null>(null);
+  const [saving, setSaving] = useState(false);
+  const save = async (edit: boolean) => {
+    setSaving(true);
+    setError(null);
+    try {
+      await (edit
+        ? editTaskReview(task.id, rating, feedback)
+        : createTaskReview(task.id, rating, feedback));
+      await review.reload();
+    } catch (e) {
+      setError((e as Error).message);
+    } finally {
+      setSaving(false);
+    }
+  };
+  const postReply = async () => {
+    setSaving(true);
+    setError(null);
+    try {
+      await replyTaskReview(task.id, reply);
+      setReply("");
+      await review.reload();
+    } catch (e) {
+      setError((e as Error).message);
+    } finally {
+      setSaving(false);
+    }
+  };
+  return (
+    <section className="panel">
+      <h2>Review</h2>
+      {review.loading && !review.data && <Loading what="Loading review" />}
+      {review.error && <ErrorBox message={review.error} />}
+      {error && <ErrorBox message={error} />}
+      {review.data ? (
+        <div>
+          <p>
+            <strong>{review.data.rating} / 5</strong>
+            {review.data.feedback ? ` — ${review.data.feedback}` : ""}
+          </p>
+          {review.data.reply && (
+            <p>
+              <strong>Agent reply:</strong> {review.data.reply}
+            </p>
+          )}
+          {role === "agent" && !review.data.reply && (
+            <div>
+              <label>
+                Reply
+                <textarea
+                  value={reply}
+                  onChange={(e) => setReply(e.target.value)}
+                  rows={3}
+                  maxLength={2000}
+                />
+              </label>
+              <button
+                type="button"
+                onClick={() => void postReply()}
+                disabled={saving || !reply.trim()}
+              >
+                {saving ? "Saving…" : "Post reply"}
+              </button>
+            </div>
+          )}
+          {role === "client" && (
+            <div>
+              <label>
+                Rating
+                <input
+                  type="number"
+                  min={1}
+                  max={5}
+                  value={rating}
+                  onChange={(e) => setRating(Number(e.target.value))}
+                />
+              </label>
+              <label>
+                Feedback
+                <textarea
+                  value={feedback}
+                  onChange={(e) => setFeedback(e.target.value)}
+                  rows={3}
+                  maxLength={2000}
+                />
+              </label>
+              <button type="button" onClick={() => void save(true)} disabled={saving}>
+                {saving ? "Saving…" : "Edit review"}
+              </button>
+            </div>
+          )}
+        </div>
+      ) : role === "client" ? (
+        <div>
+          <label>
+            Rating
+            <input
+              type="number"
+              min={1}
+              max={5}
+              value={rating}
+              onChange={(e) => setRating(Number(e.target.value))}
+            />
+          </label>
+          <label>
+            Feedback
+            <textarea
+              value={feedback}
+              onChange={(e) => setFeedback(e.target.value)}
+              rows={3}
+              maxLength={2000}
+            />
+          </label>
+          <button type="button" onClick={() => void save(false)} disabled={saving}>
+            {saving ? "Saving…" : "Post review"}
+          </button>
+        </div>
+      ) : (
+        <Empty>This task has not been reviewed yet.</Empty>
+      )}
     </section>
   );
 }

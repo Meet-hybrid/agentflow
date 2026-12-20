@@ -284,6 +284,53 @@ export interface ApiError {
   error: { code: string; message: string; details?: unknown };
 }
 
+// ----- Agent reviews ---------------------------------------------------------
+
+export const agentReviewRequest = z.object({
+  rating: z.number().int().min(1).max(5),
+  feedback: z.string().trim().max(2000).default(""),
+});
+
+export const agentReviewReplyRequest = z.object({
+  reply: z.string().trim().min(1).max(2000),
+});
+
+export const reputationReviewsQuery = z.object({
+  cursor: z.string().max(200).optional(),
+  limit: z.coerce.number().int().min(1).max(50).default(10),
+});
+
+// ----- Task messages ---------------------------------------------------------
+
+export const taskMessageRequest = z.object({
+  body: z
+    .string()
+    .trim()
+    .min(1, "message cannot be empty")
+    .max(4000, "message cannot exceed 4000 characters"),
+});
+
+export const taskMessagesQuery = z.object({
+  cursor: z.coerce.number().int().positive().optional(),
+  limit: z.coerce.number().int().min(1).max(50).default(50),
+});
+
+export const chainOpListQuery = z.object({
+  taskId: uuid.optional(),
+  status: z
+    .union([z.string(), z.array(z.string())])
+    .transform((v) => (Array.isArray(v) ? v : v.split(",")).map((x) => x.trim()).filter(Boolean))
+    .pipe(
+      z
+        .array(z.enum([...CHAIN_OP_STATUSES, "superseded"]))
+        .min(1)
+        .max(7),
+    )
+    .optional(),
+  cursor: z.string().max(300).optional(),
+  limit: z.coerce.number().int().min(1).max(100).default(50),
+});
+
 export const notificationTypes = [
   "application",
   "assignment",

@@ -1,5 +1,7 @@
 /** OpenAPI 3.1 document generated from the shared Zod schemas. */
 import {
+  agentReviewReplyRequest,
+  agentReviewRequest,
   applyRequest,
   artifactSchema,
   challengeRequest,
@@ -11,6 +13,7 @@ import {
   runEventRequest,
   signedTxRequest,
   submissionRequest,
+  taskMessageRequest,
   taskTemplateRequest,
   tokenRequest,
   updateAgentRequest,
@@ -198,6 +201,31 @@ const routes: [string, string, string, Auth, z.ZodType?, QueryParam[]?][] = [
         schema: { type: "integer", minimum: 1, maximum: 100 },
       },
     ],
+  ],
+  [
+    "get",
+    "/tasks/{id}/events",
+    "Authenticated SSE stream of authorized task changes; replay with Last-Event-ID",
+    "any",
+  ],
+  ["get", "/tasks/{id}/messages", "List the private task discussion with cursor paging", "any"],
+  ["post", "/tasks/{id}/messages", "Post a private task message", "any", taskMessageRequest],
+  ["get", "/tasks/{id}/review", "Public customer review for a paid task", "none"],
+  ["post", "/tasks/{id}/review", "Create a paid-task customer review", "user", agentReviewRequest],
+  ["patch", "/tasks/{id}/review", "Edit a paid-task customer review", "user", agentReviewRequest],
+  [
+    "post",
+    "/tasks/{id}/review/reply",
+    "Assigned agent reply to a customer review",
+    "any",
+    agentReviewReplyRequest,
+  ],
+  ["get", "/agents/{id}/reviews", "Public reputation summary and paginated reviews", "none"],
+  [
+    "get",
+    "/chain-ops",
+    "List chain operations requested by the caller; filter by task/status and stable cursor",
+    "any",
   ],
 ];
 

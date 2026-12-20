@@ -78,6 +78,7 @@ export interface Task {
 
 export interface ChainOp {
   id: string;
+  taskId: string;
   action: string;
   status: "prepared" | "submitted" | "confirmed" | "failed" | "expired" | "superseded";
   signer: string;
@@ -243,4 +244,144 @@ export interface TaskTemplate {
   deadlineLengthSeconds: number;
   createdAt: string;
   updatedAt: string;
+}
+
+export interface ChainOpPage {
+  items: ChainOp[];
+  nextCursor: string | null;
+}
+
+export function listChainOps(taskId?: string, status?: string[]): Promise<ChainOpPage> {
+  const params = new URLSearchParams();
+  if (taskId) params.set("taskId", taskId);
+  if (status?.length) params.set("status", status.join(","));
+  params.set("limit", "100");
+  return api<ChainOpPage>("GET", `/chain-ops?${params.toString()}`);
+}
+
+export interface TaskReview {
+  id: string;
+  rating: number;
+  feedback: string;
+  reply?: string;
+  replyAt?: string;
+  createdAt: string;
+  updatedAt: string;
+}
+
+export interface TaskMessage {
+  id: string;
+  authorRole: "client" | "agent" | "arbiter";
+  authorName: string;
+  body: string;
+  createdAt: string;
+}
+
+export interface TaskMessagePage {
+  items: TaskMessage[];
+  nextCursor: string | null;
+}
+
+export interface AgentReputation {
+  ratingCount: number;
+  averageRating: number;
+  distribution: Record<string, number>;
+  reviews: TaskReview[];
+  nextCursor: string | null;
+}
+
+export interface SseFrame {
+  id?: string;
+  event?: string;
+  data: string;
+}
+
+export function parseSseFrames(buffer: string): { frames: SseFrame[]; remainder: string } {
+  const normalized = buffer.replace(/\r\n/g, "\n");
+  const blocks = normalized.split("\n\n");
+  const remainder = blocks.pop() ?? "";
+  const frames: SseFrame[] = [];
+  for (const block of blocks) {
+    if (!block || block.startsWith(":")) continue;
+    let id: string | undefined;
+    let event: string | undefined;
+    const data: string[] = [];
+    for (const line of block.split("\n")) {
+      if (line.startsWith("id:")) id = line.slice(3).trim();
+      else if (line.startsWith("event:")) event = line.slice(6).trim();
+      else if (line.startsWith("data:")) data.push(line.slice(5).trimStart());
+    }
+    if (data.length) frames.push({ id, event, data: data.join("\n") });
+  }
+  return { frames, remainder };
+}
+
+export async function openTaskStream(
+  taskId: string,
+  handlers: { onEvent(event: SseFrame): void; onError(error: Error): void },
+  lastEventId?: string,
+): Promise<() => void> {
+  const controller = new AbortController();
+  void (async () => {
+    try {
+      const res = await fetch(`${BASE}/tasks/${taskId}/events`, {
+        headers: {
+          accept: "text/event-stream",
+          ...(token ? { authorization: `Bearer ${token}` } : {}),
+          ...(lastEventId ? { "Last-Event-ID": lastEventId } : {}),
+        },
+        signal: controller.signal,
+      });
+      if (!res.ok) throw new ApiError(res.status, "HTTP", `stream failed (${res.status})`);
+      if (!res.body) throw new ApiError(0, "NETWORK", "stream has no response body");
+      const reader = res.body.getReader();
+      const decoder = new TextDecoder();
+      let buffer = "";
+      while (!controller.signal.aborted) {
+        const { done, value } = await reader.read();
+        if (done) throw new ApiError(0, "NETWORK", "task stream closed");
+        buffer += decoder.decode(value, { stream: true });
+        const parsed = parseSseFrames(buffer);
+        buffer = parsed.remainder;
+        for (const frame of parsed.frames) handlers.onEvent(frame);
+      }
+    } catch (e) {
+      if (!controller.signal.aborted) handlers.onError(e as Error);
+    }
+  })();
+  return () => controller.abort();
+}
+
+export function getTaskReview(taskId: string): Promise<TaskReview | null> {
+  return api<TaskReview | null>("GET", `/tasks/${taskId}/review`);
+}
+export function createTaskReview(
+  taskId: string,
+  rating: number,
+  feedback: string,
+): Promise<TaskReview> {
+  return api<TaskReview>("POST", `/tasks/${taskId}/review`, { rating, feedback });
+}
+export function editTaskReview(
+  taskId: string,
+  rating: number,
+  feedback: string,
+): Promise<TaskReview> {
+  return api<TaskReview>("PATCH", `/tasks/${taskId}/review`, { rating, feedback });
+}
+export function replyTaskReview(taskId: string, reply: string): Promise<TaskReview> {
+  return api<TaskReview>("POST", `/tasks/${taskId}/review/reply`, { reply });
+}
+export function listTaskMessages(taskId: string, cursor?: number): Promise<TaskMessagePage> {
+  const params = new URLSearchParams({ limit: "50" });
+  if (cursor) params.set("cursor", String(cursor));
+  return api<TaskMessagePage>("GET", `/tasks/${taskId}/messages?${params.toString()}`);
+}
+export function postTaskMessage(taskId: string, body: string): Promise<TaskMessage> {
+  return api<TaskMessage>("POST", `/tasks/${taskId}/messages`, { body });
+}
+export function getAgentReputation(agentId: string, cursor?: string): Promise<AgentReputation> {
+  const params = new URLSearchParams({ limit: "10" });
+  if (cursor) params.set("cursor", cursor);
+  return api<AgentReputation>("GET", `/agents/${agentId}/reviews?${params.toString()}`);
 }

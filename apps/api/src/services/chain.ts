@@ -60,6 +60,7 @@ export interface ChainOpRow {
   max_time: Date;
   from_status: TaskStatus;
   pending_status: TaskStatus | null;
+  created_at: Date;
   error: string | null;
   ledger: number | null;
 }
@@ -292,10 +293,54 @@ export async function prepareOp(
 }
 
 export async function getOp(db: Db, who: Principal, opId: string) {
-  const { rows } = await db.query<ChainOpRow>("select * from chain_ops where id = $1", [opId]);
+  const { rows } = await db.query<ChainOpRow>(
+    "select * from chain_ops where id = $1 and requested_by_type = $2 and requested_by_id = $3",
+    [opId, who.kind, who.id],
+  );
   const op = rows[0];
-  if (!op || op.requested_by_id !== who.id) throw notFound("chain operation");
+  if (!op) throw notFound("chain operation");
   return op;
+}
+
+export async function listOps(
+  db: Db,
+  who: Principal,
+  query: { taskId?: string; status?: string[]; cursor?: string; limit: number },
+) {
+  const args: unknown[] = [];
+  const arg = (value: unknown) => {
+    args.push(value);
+    return `$${args.length}`;
+  };
+  const where = [`requested_by_type = ${arg(who.kind)}`, `requested_by_id = ${arg(who.id)}`];
+  if (query.taskId) where.push(`task_id = ${arg(query.taskId)}`);
+  if (query.status?.length) where.push(`status = any(${arg(query.status)}::text[])`);
+  if (query.cursor) {
+    let decoded: { createdAt: string; id: string };
+    try {
+      decoded = JSON.parse(Buffer.from(query.cursor, "base64url").toString("utf8"));
+    } catch {
+      throw badRequest("invalid cursor");
+    }
+    where.push(
+      `(created_at, id) < (${arg(decoded.createdAt)}::timestamptz, ${arg(decoded.id)}::uuid)`,
+    );
+  }
+  const { rows } = await db.query<ChainOpRow>(
+    `select * from chain_ops where ${where.join(" and ")}
+     order by created_at desc, id desc limit ${arg(query.limit + 1)}`,
+    args,
+  );
+  const hasMore = rows.length > query.limit;
+  const items = rows.slice(0, query.limit);
+  const last = items.at(-1);
+  const nextCursor =
+    hasMore && last
+      ? Buffer.from(
+          JSON.stringify({ createdAt: last.created_at.toISOString(), id: last.id }),
+        ).toString("base64url")
+      : null;
+  return { items: items.map(opView), nextCursor };
 }
 
 /** Accepts the signed transaction for a prepared op and sends it. */
@@ -313,7 +358,8 @@ export async function submitSigned(
       [opId],
     );
     const op = rows[0];
-    if (!op || op.requested_by_id !== who.id) throw notFound("chain operation");
+    if (!op || op.requested_by_id !== who.id || op.requested_by_type !== who.kind)
+      throw notFound("chain operation");
     if (op.status !== "prepared") {
       // Re-sending the same signed tx is harmless; report current state.
       if (op.signed_xdr === signedXdr) return op;

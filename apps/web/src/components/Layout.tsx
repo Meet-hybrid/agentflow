@@ -2,6 +2,7 @@ import type { TaskNotification } from "@agentflow/shared";
 import { useCallback, useEffect, useRef, useState } from "react";
 import { NavLink, Outlet } from "react-router";
 import { api } from "../api.ts";
+import { useInstallPrompt, useOnlineStatus } from "../pwa.ts";
 import { useSession } from "../session.tsx";
 import { ErrorBox, short } from "./ui.tsx";
 
@@ -9,6 +10,8 @@ export function Layout() {
   const { me, signIn, signOut, config, configError } = useSession();
   const [error, setError] = useState<string | null>(null);
   const [busy, setBusy] = useState(false);
+  const online = useOnlineStatus();
+  const { canInstall, install } = useInstallPrompt();
 
   const connect = async () => {
     setBusy(true);
@@ -35,6 +38,11 @@ export function Layout() {
           {me && <NavLink to="/dashboard">Dashboard</NavLink>}
           {me?.user.isArbiter && <NavLink to="/arbiter">Disputes</NavLink>}
         </nav>
+        {canInstall && (
+          <button type="button" className="ghost" onClick={() => void install()}>
+            Install app
+          </button>
+        )}
         <div className="wallet">
           {me ? (
             <>
@@ -54,6 +62,11 @@ export function Layout() {
         </div>
       </header>
       <main>
+        {!online && (
+          <div className="alert" role="status">
+            You're offline. Showing cached read-only pages; data will refresh when you reconnect.
+          </div>
+        )}
         {configError && <ErrorBox message={configError} />}
         {error && <ErrorBox message={error} />}
         {config && !config.network.includes("Test SDF") && (

@@ -16,6 +16,7 @@ import {
   pollOp,
   syncTask,
 } from "./services/chain.ts";
+import { recordEvent } from "./services/tasks.ts";
 
 export interface WorkerDeps {
   db: Db;
@@ -44,13 +45,29 @@ export async function pollSubmittedOps({ db, chain, log }: WorkerDeps) {
 }
 
 export async function expirePreparedOps({ db }: WorkerDeps) {
-  return withTx(db, async (tx) => {
-    const { rows } = await tx.query<ChainOpRow>(
-      "update chain_ops set status = 'expired', finished_at = now(), updated_at = now() where status = 'prepared' and max_time < now() returning *",
-    );
-    for (const op of rows) await notifyOperation(tx, op, "expired");
-    return rows.length;
-  });
+  const { rows } = await db.query<ChainOpRow>(
+    "select * from chain_ops where status = 'prepared' and max_time < now()",
+  );
+  let expired = 0;
+  for (const op of rows) {
+    await withTx(db, async (tx) => {
+      const { rowCount } = await tx.query(
+        "update chain_ops set status = 'expired', finished_at = now(), updated_at = now() where id = $1 and status = 'prepared'",
+        [op.id],
+      );
+      if (rowCount) {
+        await recordEvent(tx, {
+          taskId: op.task_id,
+          actor: { type: "chain" },
+          action: "prepared_expired",
+          detail: { opId: op.id, txHash: op.tx_hash },
+        });
+        await notifyOperation(tx, op, "expired");
+        expired++;
+      }
+    });
+  }
+  return expired;
 }
 
 export async function reconcileTasks({ db, chain, log }: WorkerDeps, staleSeconds = 60) {
