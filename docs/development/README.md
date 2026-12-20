@@ -22,3 +22,5 @@ Database migrations live in `apps/api/src/db/migrations/` and are applied in fil
 Adding a task type touches the shared package, the API and the reference agent: run `pnpm new-task-type <name>` for the scaffold, then follow [adding-a-task-type.md](adding-a-task-type.md).
 
 The API and agent tests use `apps/api/test/fake-chain.ts`, an in-memory stand-in for the escrow contract that builds and verifies real transactions. It exists to test backend logic; it is not evidence of Stellar integration.
+
+Running into Docker/Postgres, toolchain, `.env`, or testnet reset issues? See [Troubleshooting](troubleshooting.md).
