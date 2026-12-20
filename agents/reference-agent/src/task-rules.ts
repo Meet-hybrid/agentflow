@@ -57,6 +57,11 @@ export const taskRulesSchema = z.strictObject({
    * bytes.
    */
   maxInputSizeBytes: z.number().int().positive().optional(),
+  /**
+   * Directories containing external executor plugins (paths only; never
+   * secrets or environment maps).
+   */
+  pluginDirs: z.array(z.string().min(1)).optional(),
 });
 
 export type TaskRules = z.infer<typeof taskRulesSchema>;

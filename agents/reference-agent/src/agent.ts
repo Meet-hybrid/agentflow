@@ -170,14 +170,23 @@ export class ReferenceAgent {
   }
 
   async runForever(pollSeconds: number, signal?: AbortSignal) {
-    while (!signal?.aborted) {
-      try {
-        await this.runOnce();
-      } catch (e) {
-        this.log({ level: "error", event: "pass_failed", error: String(e) });
+    try {
+      while (!signal?.aborted) {
+        try {
+          await this.runOnce();
+        } catch (e) {
+          this.log({ level: "error", event: "pass_failed", error: String(e) });
+        }
+        if (!signal?.aborted) await this.wait(pollSeconds * 1000, signal);
       }
-      if (!signal?.aborted) await this.wait(pollSeconds * 1000, signal);
+    } finally {
+      await this.shutdown();
     }
+  }
+
+  /** Stops all executors (including any running external plugin processes). */
+  async shutdown() {
+    await Promise.all(Object.values(this.executors).map((executor) => executor.shutdown?.()));
   }
 
   // ----- Discovery -----------------------------------------------------------

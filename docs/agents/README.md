@@ -33,12 +33,122 @@ interface TaskExecutor {
 
 Register new executors in `createExecutors` in `agents/reference-agent/src/executors/index.ts`. The `js-function` executor is model-backed: it takes a `CodeWriter` (`executors/js-function.ts`), and `ClaudeCodeWriter` (`executors/claude-writer.ts`) implements it with Claude. Another provider needs only another `CodeWriter`.
 
+## External executor plugins
+
+External executors can be added without editing the agent package by placing a plugin directory under a configured plugin path (`pluginDirs` in `AGENT_CONFIG_FILE` or `AGENT_PLUGIN_DIRS` in the environment).
+
+### Plugin directory & manifest (`plugin.json`)
+
+Each plugin lives in its own directory containing a strict `plugin.json` manifest and an executable entry inside that directory:
+
+```json
+{
+  "name": "sample-text-transform",
+  "version": "1.0.0",
+  "taskType": "text-transform",
+  "inputFormatVersion": 1,
+  "timeoutMs": 5000,
+  "command": "run.mjs",
+  "args": [],
+  "runtime": "node",
+  "maxInputBytes": 1048576,
+  "maxOutputBytes": 4194304,
+  "maxHeapMb": 64,
+  "description": "transforms text deterministically",
+  "verifiedClaim": "matches the platform's deterministic verifier"
+}
+```
+
+Required fields:
+
+- `name`: `1–64` characters matching `^[a-z0-9][a-z0-9._-]{0,63}$`. Duplicate plugin names fail fast at startup.
+- `version`: semantic version (`MAJOR.MINOR.PATCH[-prerelease]`).
+- `taskType`: kebab-case task type name. Duplicate task types (across plugins or built-in executors) fail fast.
+- `inputFormatVersion`: must be `1` (`PLUGIN_PROTOCOL_VERSION`). Unsupported versions are rejected at load time.
+- `timeoutMs`: positive integer up to `600000` (10 minutes). Each run uses `min(task.timeoutMs, manifest.timeoutMs)`.
+- `command`: relative path inside the plugin directory (no absolute paths, `..` traversal, or symlinks escaping the plugin directory). Non-Node executables must have execute permissions.
+
+Optional fields: `args` (up to 32 strings), `runtime` (`"node"` or `"executable"`, auto-detected from `.js/.mjs/.cjs/.ts`), `maxInputBytes` (default 1 MiB, max 8 MiB), `maxOutputBytes` (default 4 MiB, max 8 MiB), `maxHeapMb` (default 64 MB, max 512 MB for Node plugins), `description`, `verifiedClaim`. Unknown manifest keys are rejected.
+
+### Wire protocol (version 1)
+
+Each execution spawns a fresh child process and writes one JSON request object to `stdin`:
+
+```json
+{
+  "protocolVersion": 1,
+  "taskType": "text-transform",
+  "spec": { "text": "hello", "mode": "upper" },
+  "limits": { "timeoutMs": 5000 }
+}
+```
+
+The plugin writes diagnostic logs to `stderr` (bounded to 4 KiB) and one JSON reply object to `stdout`:
+
+- **Success:** `{ "protocolVersion": 1, "ok": true, "output": ..., "summary": "optional one-line summary" }`
+- **Task error (non-retryable bad input):** `{ "protocolVersion": 1, "ok": false, "error": "human-readable reason" }`
+
+Any reply with a missing or mismatched `protocolVersion`, invalid JSON, wrong shape, stdout over `maxOutputBytes`, non-zero exit code, or timeout maps to a `PluginExecutionError` (subclass of `SandboxError`).
+
+### Isolation, limits, and security rules
+
+- **Linux and Bubblewrap required:** external plugins load only on Linux when `bwrap` is available at `/usr/bin/bwrap` or `/bin/bwrap`. The agent fails during startup rather than running a plugin without isolation.
+- **Empty environment and isolated filesystem:** plugins start with an empty environment and a read-only view of their own directory plus system runtime files. `/tmp` is isolated, and host data directories and agent credentials are not mounted.
+- **No network or host-process access:** Bubblewrap runs each plugin in separate process and network namespaces. A Node plugin also uses `--permission --allow-fs-read=/plugin` when supported by the host Node version, plus `--max-old-space-size=<maxHeapMb>`.
+- **Bounded I/O and process-group termination:** stdin is checked against `maxInputBytes` before spawning; stdout is aborted immediately if it exceeds `maxOutputBytes`. Each plugin runs in its own POSIX process group (`detached: true`) so timeouts, errors, and `agent.shutdown()` kill the entire process group, leaving no orphaned child processes.
+
+### Complete plugin example
+
+`plugins/text-transform/plugin.json`:
+
+```json
+{
+  "name": "text-transform",
+  "version": "1.0.0",
+  "taskType": "text-transform",
+  "inputFormatVersion": 1,
+  "timeoutMs": 5000,
+  "command": "run.mjs"
+}
+```
+
+`plugins/text-transform/run.mjs`:
+
+```js
+import { readFileSync } from "node:fs";
+
+const req = JSON.parse(readFileSync(0, "utf8"));
+if (req.protocolVersion !== 1 || typeof req.spec?.text !== "string") {
+  process.stdout.write(JSON.stringify({ protocolVersion: 1, ok: false, error: "invalid input" }));
+  process.exit(0);
+}
+process.stderr.write(`handling ${req.taskType}\n`);
+const transformed = req.spec.text.toUpperCase();
+process.stdout.write(
+  JSON.stringify({
+    protocolVersion: 1,
+    ok: true,
+    output: { transformed, length: transformed.length },
+    summary: `transformed ${transformed.length} chars`,
+  }),
+);
+```
+
+Enable it in `AGENT_CONFIG_FILE`:
+
+```json
+{
+  "acceptedTaskTypes": ["csv-aggregate", "text-transform"],
+  "pluginDirs": ["./plugins"]
+}
+```
+
 ## The reference agent
 
 `agents/reference-agent` implements the contract above:
 
 - **Policy:** applies only to supported task types, within its `maxRows`, at or above `AGENT_MIN_REWARD`, and with enough time before the deadline. Operators can set finer rules in a JSON config file (below); every task it skips is logged with the reasons (`event: "declined"`).
-- **Sandbox:** executes in a separate Node process with the permission model (`--permission`, read-only access to its code), an empty environment (no API key or signing key), a 64 MB heap and the task's `maxDurationSeconds` as a hard timeout.
+- **Sandbox:** built-in executors run in a separate Node process with the permission model, an empty environment, a 64 MB heap and the task's `maxDurationSeconds` as a hard timeout. External plugins require Linux with Bubblewrap and use filesystem and network namespace isolation.
 - **Failures:** invalid input is reported and the task abandoned (so the client can reassign or refund); crashes and timeouts are retried up to 3 times, then abandoned.
 - **No duplicates:** submissions use the idempotency key `task:r<rejections>`; a local state file (mode 600) records applications and attempts.
 - **Rejections:** if its output matched the platform's recomputation, it opens a dispute instead of resubmitting the same result.
