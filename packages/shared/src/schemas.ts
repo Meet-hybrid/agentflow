@@ -390,3 +390,26 @@ export interface TaskNotification {
   createdAt: string;
   readAt: string | null;
 }
+
+// ----- Account export & deletion ---------------------------------------------
+
+export const accountDeleteConfirmRequest = z
+  .object({
+    code: z.string().trim().min(4).max(32),
+  })
+  .strict();
+
+export type AccountDeleteConfirmRequest = z.infer<typeof accountDeleteConfirmRequest>;
+
+export type AccountDeletionBlockerType =
+  | "active_agent"
+  | "open_task"
+  | "pending_chain_op"
+  | "open_dispute"
+  | "unpaid_reward";
+
+export interface AccountDeletionBlocker {
+  type: AccountDeletionBlockerType;
+  id: string;
+  reason: string;
+}

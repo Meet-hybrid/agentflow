@@ -58,6 +58,8 @@ pub const MAX_DISPUTE_TIMEOUT_SECS: u64 = 90 * 24 * 60 * 60;
 pub const DEFAULT_DISPUTE_TIMEOUT_SECS: u64 = 30 * 24 * 60 * 60;
 /// Payee share, in basis points, of a dispute-timeout settlement (50/50).
 pub const TIMEOUT_PAYEE_BPS: u32 = 5_000;
+/// Maximum number of tasks that can be funded in one `fund_batch` call.
+pub const MAX_BATCH_FUND: u32 = 10;
 
 // Ledgers close roughly every 5 seconds.
 const DAY_IN_LEDGERS: u32 = 17_280;
@@ -83,6 +85,7 @@ pub enum Error {
     InvalidConfig = 13,
     ReviewWindowClosed = 14,
     DisputeTimeoutNotPassed = 15,
+    InvalidBatchSize = 16,
 }
 
 #[contracttype]
@@ -96,6 +99,15 @@ pub enum TaskState {
     Refunded = 4,
     Disputed = 5,
     Resolved = 6,
+    Cancelled = 7,
+}
+
+#[contracttype]
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct BatchFundItem {
+    pub task_id: BytesN<32>,
+    pub amount: i128,
+    pub deadline: u64,
 }
 
 #[contracttype]
@@ -167,6 +179,18 @@ pub struct Funded {
 }
 
 #[contractevent]
+pub struct BatchFunded {
+    #[topic]
+    pub task_id: BytesN<32>,
+    pub client: Address,
+    pub token: Address,
+    pub amount: i128,
+    pub deadline: u64,
+    pub batch_index: u32,
+    pub batch_size: u32,
+}
+
+#[contractevent]
 pub struct Assigned {
     #[topic]
     pub task_id: BytesN<32>,
@@ -229,6 +253,18 @@ pub struct Resolved {
     /// True when the dispute timeout, not the arbiter, settled the task;
     /// `payee_bps` is then always the default 50/50 split.
     pub by_timeout: bool,
+}
+
+#[contractevent]
+pub struct MutualCancelled {
+    #[topic]
+    pub task_id: BytesN<32>,
+    pub client: Address,
+    pub payee: Address,
+    pub payee_amount: i128,
+    pub client_amount: i128,
+    pub payee_bps: u32,
+    pub state: TaskState,
 }
 
 #[contract]
@@ -359,6 +395,100 @@ impl TaskEscrow {
         }
         .publish(&env);
         Ok(())
+    }
+
+    /// Atomically escrows 1 to 10 tasks for one `client` and `token` in a
+    /// single transaction and single token transfer.
+    pub fn fund_batch(
+        env: Env,
+        client: Address,
+        token: Address,
+        tasks: soroban_sdk::Vec<BatchFundItem>,
+    ) -> Result<soroban_sdk::Vec<BytesN<32>>, Error> {
+        client.require_auth();
+        let batch_size = tasks.len();
+        if batch_size == 0 || batch_size > MAX_BATCH_FUND {
+            return Err(Error::InvalidBatchSize);
+        }
+        if !env.storage().instance().has(&DataKey::Token(token.clone())) {
+            return Err(Error::TokenNotAllowed);
+        }
+
+        let now = env.ledger().timestamp();
+        let mut total_amount: i128 = 0;
+        for i in 0..batch_size {
+            let item = tasks.get(i).unwrap();
+            if item.amount <= 0 {
+                return Err(Error::InvalidAmount);
+            }
+            total_amount = total_amount
+                .checked_add(item.amount)
+                .ok_or(Error::InvalidAmount)?;
+            if item.deadline <= now || item.deadline - now > MAX_DEADLINE_SECS {
+                return Err(Error::InvalidDeadline);
+            }
+            if env
+                .storage()
+                .persistent()
+                .has(&DataKey::Task(item.task_id.clone()))
+            {
+                return Err(Error::TaskExists);
+            }
+            for j in 0..i {
+                if tasks.get(j).unwrap().task_id == item.task_id {
+                    return Err(Error::TaskExists);
+                }
+            }
+        }
+
+        let config = config(&env);
+        let timeout = dispute_timeout(&env);
+        let mut funded_ids = soroban_sdk::Vec::new(&env);
+
+        for item in tasks.iter() {
+            let task = Task {
+                client: client.clone(),
+                token: token.clone(),
+                amount: item.amount,
+                deadline: item.deadline,
+                arbiter: config.arbiter.clone(),
+                review_window: config.review_window,
+                payee: None,
+                evidence: None,
+                submitted_at: 0,
+                rejections: 0,
+                rejected_at: 0,
+                state: TaskState::Funded,
+            };
+            save(&env, &item.task_id, &task);
+            save_persistent(
+                &env,
+                &DataKey::TaskDisputeTimeout(item.task_id.clone()),
+                &timeout,
+            );
+            funded_ids.push_back(item.task_id);
+        }
+
+        token::Client::new(&env, &token).transfer(
+            &client,
+            env.current_contract_address(),
+            &total_amount,
+        );
+
+        for (idx, item) in tasks.iter().enumerate() {
+            BatchFunded {
+                task_id: item.task_id,
+                client: client.clone(),
+                token: token.clone(),
+                amount: item.amount,
+                deadline: item.deadline,
+                batch_index: idx as u32,
+                batch_size,
+            }
+            .publish(&env);
+        }
+
+        Ok(funded_ids)
     }
 
     /// Client names the account that will be paid for this task.
@@ -556,6 +686,44 @@ impl TaskEscrow {
         settle_dispute(&env, task_id, task, TIMEOUT_PAYEE_BPS, true)
     }
 
+    /// Closes an assigned or submitted task by mutual agreement, splitting
+    /// the escrow with the same rounding rule as `resolve`. Both the client
+    /// and the payee must authorize the call.
+    pub fn mutual_cancel(env: Env, task_id: BytesN<32>, payee_bps: u32) -> Result<(), Error> {
+        let mut task = load(&env, &task_id)?;
+        if task.state != TaskState::Assigned && task.state != TaskState::Submitted {
+            return Err(Error::InvalidState);
+        }
+        let payee = payee(&task)?;
+        task.client.require_auth();
+        payee.require_auth();
+        if payee_bps > BPS_DENOMINATOR {
+            return Err(Error::InvalidBps);
+        }
+        let (payee_amount, client_amount) = split_amounts(task.amount, payee_bps);
+        task.state = TaskState::Cancelled;
+        save(&env, &task_id, &task);
+        transfer_split(
+            &env,
+            &task.token,
+            &task.client,
+            &payee,
+            payee_amount,
+            client_amount,
+        );
+        MutualCancelled {
+            task_id,
+            client: task.client,
+            payee,
+            payee_amount,
+            client_amount,
+            payee_bps,
+            state: TaskState::Cancelled,
+        }
+        .publish(&env);
+        Ok(())
+    }
+
     // ----- Views ---------------------------------------------------------------
 
     pub fn get_task(env: Env, task_id: BytesN<32>) -> Result<Task, Error> {
@@ -712,6 +880,30 @@ fn release(env: &Env, task_id: BytesN<32>, mut task: Task, by_timeout: bool) -> 
     Ok(())
 }
 
+fn split_amounts(amount: i128, payee_bps: u32) -> (i128, i128) {
+    let payee_amount = amount * payee_bps as i128 / BPS_DENOMINATOR as i128;
+    let client_amount = amount - payee_amount;
+    (payee_amount, client_amount)
+}
+
+fn transfer_split(
+    env: &Env,
+    token_addr: &Address,
+    client: &Address,
+    payee: &Address,
+    payee_amount: i128,
+    client_amount: i128,
+) {
+    let token = token::Client::new(env, token_addr);
+    let this = env.current_contract_address();
+    if payee_amount > 0 {
+        token.transfer(&this, payee, &payee_amount);
+    }
+    if client_amount > 0 {
+        token.transfer(&this, client, &client_amount);
+    }
+}
+
 /// Splits a disputed escrow: `payee_bps` of it to the payee (rounded down),
 /// the exact remainder to the client, so no stroop is lost to rounding.
 /// The task is marked Resolved before any transfer, so a second settlement
@@ -726,19 +918,18 @@ fn settle_dispute(
     by_timeout: bool,
 ) -> Result<(), Error> {
     let payee = payee(&task)?;
-    let payee_amount = task.amount * payee_bps as i128 / BPS_DENOMINATOR as i128;
-    let client_amount = task.amount - payee_amount;
+    let (payee_amount, client_amount) = split_amounts(task.amount, payee_bps);
 
     task.state = TaskState::Resolved;
     save(env, &task_id, &task);
-    let token = token::Client::new(env, &task.token);
-    let this = env.current_contract_address();
-    if payee_amount > 0 {
-        token.transfer(&this, &payee, &payee_amount);
-    }
-    if client_amount > 0 {
-        token.transfer(&this, &task.client, &client_amount);
-    }
+    transfer_split(
+        env,
+        &task.token,
+        &task.client,
+        &payee,
+        payee_amount,
+        client_amount,
+    );
     Resolved {
         task_id,
         payee_amount,
@@ -755,3 +946,6 @@ mod test;
 
 #[cfg(test)]
 mod props;
+
+#[cfg(test)]
+mod budget_test;

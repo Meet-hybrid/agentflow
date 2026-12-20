@@ -25,6 +25,7 @@ import type { AgentPrincipal, Principal, UserPrincipal } from "../auth.ts";
 import type { Config } from "../config.ts";
 import { type Db, isUniqueViolation, type Tx, withTx } from "../db/pool.ts";
 import { badRequest, conflict, forbidden, notFound } from "../errors.ts";
+import { publicAddress } from "./account.ts";
 
 export interface TaskRow {
   id: string;
@@ -103,7 +104,7 @@ export function taskView(
     },
     deadline: row.deadline.toISOString(),
     constraints: { maxDurationSeconds: row.max_duration_seconds },
-    client: { id: row.client_id, address: row.client_address },
+    client: { id: row.client_id, address: publicAddress(row.client_address) },
     assignedAgent: row.assigned_agent_id
       ? {
           id: row.assigned_agent_id,

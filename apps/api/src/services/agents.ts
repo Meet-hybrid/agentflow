@@ -2,6 +2,7 @@ import { fromBaseUnits } from "@agentflow/stellar";
 import type { Config } from "../config.ts";
 import type { Db } from "../db/pool.ts";
 import { notFound } from "../errors.ts";
+import { publicAddress } from "./account.ts";
 import { agentReputation, TASK_SELECT, type TaskRow, taskView } from "./tasks.ts";
 
 /**
@@ -57,8 +58,9 @@ export async function agentStats(db: Db, config: Config, agentId: string) {
 
   const c = counts[0] as (typeof counts)[number];
   const reputation = await agentReputation(db, agentId, undefined, 10);
+  const agent = agents[0] as Record<string, unknown> & { operator: string };
   return {
-    agent: agents[0],
+    agent: { ...agent, operator: publicAddress(agent.operator) },
     stats: {
       tasksCompleted: c.completed,
       tasksRejected: c.rejected,

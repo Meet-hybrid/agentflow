@@ -1,6 +1,6 @@
-import type { Artifact, JsTestCase, TaskSpec } from "@agentflow/shared";
+import type { AccountDeletionBlocker, Artifact, JsTestCase, TaskSpec } from "@agentflow/shared";
 
-export type { Artifact };
+export type { AccountDeletionBlocker, Artifact };
 
 /** Fetch wrapper for the AgentFlow API. */
 const BASE = (import.meta.env.VITE_API_URL as string | undefined) ?? "http://127.0.0.1:8787";
@@ -384,4 +384,25 @@ export function getAgentReputation(agentId: string, cursor?: string): Promise<Ag
   const params = new URLSearchParams({ limit: "10" });
   if (cursor) params.set("cursor", cursor);
   return api<AgentReputation>("GET", `/agents/${agentId}/reviews?${params.toString()}`);
+}
+
+export interface AccountDeleteRequestResult {
+  code: string;
+  expiresAt: string;
+}
+
+export function exportAccountData(): Promise<Record<string, unknown>> {
+  return api<Record<string, unknown>>("GET", "/account/export");
+}
+
+export function getAccountDeleteBlockers(): Promise<{ blockers: AccountDeletionBlocker[] }> {
+  return api<{ blockers: AccountDeletionBlocker[] }>("GET", "/account/delete-blockers");
+}
+
+export function requestAccountDeletion(): Promise<AccountDeleteRequestResult> {
+  return api<AccountDeleteRequestResult>("POST", "/account/delete-request");
+}
+
+export function confirmAccountDeletion(code: string): Promise<{ ok: boolean }> {
+  return api<{ ok: boolean }>("POST", "/account/delete-confirm", { code });
 }

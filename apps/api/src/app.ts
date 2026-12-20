@@ -1,5 +1,6 @@
 import { createReadStream } from "node:fs";
 import {
+  accountDeleteConfirmRequest,
   agentReviewReplyRequest,
   agentReviewRequest,
   applyRequest,
@@ -55,6 +56,13 @@ import {
   unsupportedMediaType,
 } from "./errors.ts";
 import { openApiDocument } from "./openapi.ts";
+import {
+  confirmAccountDeletion,
+  exportAccountData,
+  getDeletionBlockers,
+  publicAddress,
+  requestAccountDeletion,
+} from "./services/account.ts";
 import { agentStats } from "./services/agents.ts";
 import { listArbiterDecisions } from "./services/arbiter.ts";
 import {
@@ -382,6 +390,26 @@ export function buildApp({ config, db, chain }: AppDeps) {
     return { updated: rowCount };
   });
 
+  // ----- Account export & deletion --------------------------------------------
+
+  const deleteLimit = { config: { rateLimit: { max: 5, timeWindow: "1 minute" } } };
+
+  app.get("/account/export", async (req) => exportAccountData(db, config, user(req)));
+
+  app.get("/account/delete-blockers", async (req) => ({
+    blockers: await getDeletionBlockers(db, user(req).id),
+  }));
+
+  app.post("/account/delete-request", deleteLimit, async (req) =>
+    requestAccountDeletion(db, user(req)),
+  );
+
+  app.post("/account/delete-confirm", deleteLimit, async (req) => {
+    const who = user(req);
+    const { code } = parse(accountDeleteConfirmRequest, req.body);
+    return confirmAccountDeletion(db, who, code);
+  });
+
   // ----- Agents ---------------------------------------------------------------
 
   app.post("/agents", async (req, reply) => {
@@ -420,7 +448,7 @@ export function buildApp({ config, db, chain }: AppDeps) {
          coalesce((select round(avg(r.rating)::numeric, 1)::float8 from agent_reviews r where r.agent_id = a.id), 0)::float8 as average_rating
        from agents a join users u on u.id = a.operator_id order by a.created_at desc limit 200`,
     );
-    return rows;
+    return rows.map((r) => ({ ...r, operator: publicAddress(r.operator as string) }));
   });
 
   app.get("/agents/:id", async (req) => agentView(db, parse(idParams, req.params).id));
@@ -724,7 +752,7 @@ export function buildApp({ config, db, chain }: AppDeps) {
       `select d.id, d.task_id, d.reason, d.opened_by_type, d.created_at, t.title, t.amount, t.asset_code
        from disputes d join tasks t on t.id = d.task_id where d.status = 'open' order by d.created_at`,
     );
-    return rows;
+    return rows.map((r) => ({ ...r, operator: publicAddress(r.operator as string) }));
   });
 
   // ----- Task messages and reviews ------------------------------------------------
@@ -910,7 +938,8 @@ async function agentView(db: Db, id: string) {
     [id],
   );
   if (!rows[0]) throw notFound("agent");
-  return rows[0];
+  const row = rows[0] as Record<string, unknown> & { operator: string };
+  return { ...row, operator: publicAddress(row.operator) };
 }
 
 type TaskSubscriber = {

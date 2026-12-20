@@ -1,5 +1,6 @@
 /** OpenAPI 3.1 document generated from the shared Zod schemas. */
 import {
+  accountDeleteConfirmRequest,
   agentReviewReplyRequest,
   agentReviewRequest,
   applyRequest,
@@ -31,6 +32,31 @@ interface QueryParam {
   schema: Record<string, unknown>;
 }
 const routes: [string, string, string, Auth, z.ZodType?, QueryParam[]?][] = [
+  [
+    "get",
+    "/account/export",
+    "Export the authenticated user's profile, owned tasks, agent metadata (without key hashes), applications, submissions, templates, reviews and notifications",
+    "user",
+  ],
+  [
+    "get",
+    "/account/delete-blockers",
+    "List active agents, open tasks, pending chain operations, open disputes and unpaid rewards blocking account deletion",
+    "user",
+  ],
+  [
+    "post",
+    "/account/delete-request",
+    "Start two-step self-service account deletion; returns a single-use short code and expiry (rate-limited, cancels any prior pending request)",
+    "user",
+  ],
+  [
+    "post",
+    "/account/delete-confirm",
+    "Confirm account deletion with the single-use code; revokes sessions/keys, deletes personal data/templates/notifications/unused agents, and anonymizes retained audit records",
+    "user",
+    accountDeleteConfirmRequest,
+  ],
   [
     "get",
     "/notifications",

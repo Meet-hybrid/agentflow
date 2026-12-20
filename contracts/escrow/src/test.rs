@@ -1077,3 +1077,470 @@ fn dispute_without_a_recorded_time_stays_with_the_arbiter() {
     s.escrow.resolve(&id, &0);
     assert_eq!(s.state(&id), TaskState::Resolved);
 }
+
+// ----- Batch funding (#137) --------------------------------------------------
+
+#[test]
+fn fund_batch_one_task_succeeds() {
+    let s = setup();
+    let before = s.balance(&s.client);
+    let id = tid(&s.env, 41);
+    let items = vec![
+        &s.env,
+        BatchFundItem {
+            task_id: id.clone(),
+            amount: AMOUNT,
+            deadline: DEADLINE,
+        },
+    ];
+    let funded = s.escrow.fund_batch(&s.client, &s.token.address, &items);
+    let events = s.env.events().all().filter_by_contract(&s.escrow.address);
+    assert_eq!(events.events().len(), 1);
+    assert_eq!(funded, vec![&s.env, id.clone()]);
+    assert_eq!(s.state(&id), TaskState::Funded);
+    assert_eq!(s.balance(&s.client), before - AMOUNT);
+    assert_eq!(s.balance(&s.escrow.address), AMOUNT);
+}
+
+#[test]
+fn fund_batch_full_batch_of_ten_succeeds() {
+    let s = setup();
+    // Mint extra so client has enough for 10 tasks of AMOUNT.
+    StellarAssetClient::new(&s.env, &s.token.address)
+        .mock_all_auths()
+        .mint(&s.client, &(AMOUNT * 10));
+    let before = s.balance(&s.client);
+
+    let mut items = Vec::new(&s.env);
+    let mut expected_ids = Vec::new(&s.env);
+    for i in 0..10u8 {
+        let id = tid(&s.env, 100 + i);
+        expected_ids.push_back(id.clone());
+        items.push_back(BatchFundItem {
+            task_id: id,
+            amount: AMOUNT,
+            deadline: DEADLINE + i as u64,
+        });
+    }
+
+    let funded = s.escrow.fund_batch(&s.client, &s.token.address, &items);
+    let events = s.env.events().all().filter_by_contract(&s.escrow.address);
+    assert_eq!(events.events().len(), 10);
+    assert_eq!(funded, expected_ids);
+    assert_eq!(s.balance(&s.client), before - AMOUNT * 10);
+    assert_eq!(s.balance(&s.escrow.address), AMOUNT * 10);
+    for id in expected_ids.iter() {
+        assert_eq!(s.state(&id), TaskState::Funded);
+    }
+}
+
+#[test]
+fn fund_batch_rejects_empty_and_over_limit() {
+    let s = setup();
+    let empty: Vec<BatchFundItem> = Vec::new(&s.env);
+    assert_eq!(
+        s.escrow.try_fund_batch(&s.client, &s.token.address, &empty),
+        Err(Ok(Error::InvalidBatchSize))
+    );
+
+    let mut eleven = Vec::new(&s.env);
+    for i in 0..11u8 {
+        eleven.push_back(BatchFundItem {
+            task_id: tid(&s.env, 120 + i),
+            amount: 100,
+            deadline: DEADLINE,
+        });
+    }
+    assert_eq!(
+        s.escrow
+            .try_fund_batch(&s.client, &s.token.address, &eleven),
+        Err(Ok(Error::InvalidBatchSize))
+    );
+    assert_eq!(s.balance(&s.escrow.address), 0);
+}
+
+#[test]
+fn fund_batch_rejects_duplicate_and_existing_task_ids() {
+    let s = setup();
+    let before = s.balance(&s.client);
+    let dup = tid(&s.env, 50);
+    let dup_items = vec![
+        &s.env,
+        BatchFundItem {
+            task_id: dup.clone(),
+            amount: 1_000,
+            deadline: DEADLINE,
+        },
+        BatchFundItem {
+            task_id: dup.clone(),
+            amount: 2_000,
+            deadline: DEADLINE,
+        },
+    ];
+    assert_eq!(
+        s.escrow
+            .try_fund_batch(&s.client, &s.token.address, &dup_items),
+        Err(Ok(Error::TaskExists))
+    );
+    assert_eq!(s.balance(&s.client), before);
+    assert_eq!(s.escrow.try_get_task(&dup), Err(Ok(Error::TaskNotFound)));
+
+    // Existing task id also fails the whole batch.
+    let existing = s.fund(51);
+    let fresh = tid(&s.env, 52);
+    let after_one = s.balance(&s.client);
+    let mixed = vec![
+        &s.env,
+        BatchFundItem {
+            task_id: fresh.clone(),
+            amount: 1_000,
+            deadline: DEADLINE,
+        },
+        BatchFundItem {
+            task_id: existing,
+            amount: 1_000,
+            deadline: DEADLINE,
+        },
+    ];
+    assert_eq!(
+        s.escrow.try_fund_batch(&s.client, &s.token.address, &mixed),
+        Err(Ok(Error::TaskExists))
+    );
+    assert_eq!(s.balance(&s.client), after_one);
+    assert_eq!(s.escrow.try_get_task(&fresh), Err(Ok(Error::TaskNotFound)));
+}
+
+#[test]
+fn fund_batch_rejects_bad_reward_deadline_and_token_atomically() {
+    let s = setup();
+    let before = s.balance(&s.client);
+    let ok_id = tid(&s.env, 60);
+
+    let bad_reward = vec![
+        &s.env,
+        BatchFundItem {
+            task_id: ok_id.clone(),
+            amount: 1_000,
+            deadline: DEADLINE,
+        },
+        BatchFundItem {
+            task_id: tid(&s.env, 61),
+            amount: 0,
+            deadline: DEADLINE,
+        },
+    ];
+    assert_eq!(
+        s.escrow
+            .try_fund_batch(&s.client, &s.token.address, &bad_reward),
+        Err(Ok(Error::InvalidAmount))
+    );
+    assert_eq!(s.escrow.try_get_task(&ok_id), Err(Ok(Error::TaskNotFound)));
+
+    let bad_deadline = vec![
+        &s.env,
+        BatchFundItem {
+            task_id: ok_id.clone(),
+            amount: 1_000,
+            deadline: DEADLINE,
+        },
+        BatchFundItem {
+            task_id: tid(&s.env, 62),
+            amount: 1_000,
+            deadline: START + MAX_DEADLINE_SECS + 1,
+        },
+    ];
+    assert_eq!(
+        s.escrow
+            .try_fund_batch(&s.client, &s.token.address, &bad_deadline),
+        Err(Ok(Error::InvalidDeadline))
+    );
+    assert_eq!(s.escrow.try_get_task(&ok_id), Err(Ok(Error::TaskNotFound)));
+
+    let disallowed = vec![
+        &s.env,
+        BatchFundItem {
+            task_id: ok_id.clone(),
+            amount: 1_000,
+            deadline: DEADLINE,
+        },
+    ];
+    assert_eq!(
+        s.escrow
+            .try_fund_batch(&s.client, &s.other_token, &disallowed),
+        Err(Ok(Error::TokenNotAllowed))
+    );
+    assert_eq!(s.balance(&s.client), before);
+}
+
+#[test]
+fn fund_batch_transfer_failure_leaves_no_funded_task() {
+    let s = setup();
+    let balance = s.balance(&s.client);
+    let id1 = tid(&s.env, 70);
+    let id2 = tid(&s.env, 71);
+    let items = vec![
+        &s.env,
+        BatchFundItem {
+            task_id: id1.clone(),
+            amount: balance,
+            deadline: DEADLINE,
+        },
+        BatchFundItem {
+            task_id: id2.clone(),
+            amount: 1,
+            deadline: DEADLINE,
+        },
+    ];
+    assert!(s
+        .escrow
+        .try_fund_batch(&s.client, &s.token.address, &items)
+        .is_err());
+    assert_eq!(s.balance(&s.client), balance);
+    assert_eq!(s.balance(&s.escrow.address), 0);
+    assert_eq!(s.escrow.try_get_task(&id1), Err(Ok(Error::TaskNotFound)));
+    assert_eq!(s.escrow.try_get_task(&id2), Err(Ok(Error::TaskNotFound)));
+}
+
+#[test]
+fn fund_batch_authorizes_client_once() {
+    let s = setup();
+    let id1 = tid(&s.env, 72);
+    let id2 = tid(&s.env, 73);
+    let items = vec![
+        &s.env,
+        BatchFundItem {
+            task_id: id1.clone(),
+            amount: 1_000,
+            deadline: DEADLINE,
+        },
+        BatchFundItem {
+            task_id: id2.clone(),
+            amount: 2_000,
+            deadline: DEADLINE,
+        },
+    ];
+    s.escrow
+        .mock_auths(&[MockAuth {
+            address: &s.client,
+            invoke: &MockAuthInvoke {
+                contract: &s.escrow.address,
+                fn_name: "fund_batch",
+                args: (s.client.clone(), s.token.address.clone(), items.clone()).into_val(&s.env),
+                sub_invokes: &[MockAuthInvoke {
+                    contract: &s.token.address,
+                    fn_name: "transfer",
+                    args: (s.client.clone(), s.escrow.address.clone(), 3_000i128).into_val(&s.env),
+                    sub_invokes: &[],
+                }],
+            },
+        }])
+        .fund_batch(&s.client, &s.token.address, &items);
+    assert_eq!(s.state(&id1), TaskState::Funded);
+    assert_eq!(s.state(&id2), TaskState::Funded);
+}
+
+// ----- Mutual cancel (#138) -------------------------------------------------
+
+#[test]
+fn mutual_cancel_assigned_and_submitted_splits_and_marks_cancelled() {
+    let s = setup();
+    let client_start = s.balance(&s.client);
+    let id_assigned = s.assigned(80);
+    s.escrow
+        .mock_auths(&[
+            MockAuth {
+                address: &s.client,
+                invoke: &MockAuthInvoke {
+                    contract: &s.escrow.address,
+                    fn_name: "mutual_cancel",
+                    args: (id_assigned.clone(), 2_500u32).into_val(&s.env),
+                    sub_invokes: &[],
+                },
+            },
+            MockAuth {
+                address: &s.agent,
+                invoke: &MockAuthInvoke {
+                    contract: &s.escrow.address,
+                    fn_name: "mutual_cancel",
+                    args: (id_assigned.clone(), 2_500u32).into_val(&s.env),
+                    sub_invokes: &[],
+                },
+            },
+        ])
+        .mutual_cancel(&id_assigned, &2_500);
+    assert_eq!(s.state(&id_assigned), TaskState::Cancelled);
+    assert_eq!(s.balance(&s.agent), AMOUNT / 4);
+    assert_eq!(s.balance(&s.client), client_start - AMOUNT / 4);
+
+    // Also works in Submitted state.
+    let id_submitted = s.submitted(81);
+    s.escrow.mutual_cancel(&id_submitted, &5_000);
+    assert_eq!(s.state(&id_submitted), TaskState::Cancelled);
+    assert_eq!(s.balance(&s.agent), AMOUNT / 4 + AMOUNT / 2);
+
+    // Repeated cancel and any other state transition fail.
+    assert_eq!(
+        s.escrow.try_mutual_cancel(&id_submitted, &0),
+        Err(Ok(Error::InvalidState))
+    );
+    assert_eq!(
+        s.escrow.try_approve(&id_submitted),
+        Err(Ok(Error::InvalidState))
+    );
+    assert_eq!(
+        s.escrow.try_claim(&id_submitted),
+        Err(Ok(Error::InvalidState))
+    );
+    assert_eq!(
+        s.escrow.try_refund(&id_submitted),
+        Err(Ok(Error::InvalidState))
+    );
+    assert_eq!(
+        s.escrow.try_dispute(&id_submitted, &s.client),
+        Err(Ok(Error::InvalidState))
+    );
+}
+
+#[test]
+fn mutual_cancel_requires_both_signatures() {
+    let s = setup();
+    let id = s.assigned(82);
+
+    // Only client signs.
+    assert!(s
+        .escrow
+        .mock_auths(&[MockAuth {
+            address: &s.client,
+            invoke: &MockAuthInvoke {
+                contract: &s.escrow.address,
+                fn_name: "mutual_cancel",
+                args: (id.clone(), 5_000u32).into_val(&s.env),
+                sub_invokes: &[],
+            },
+        }])
+        .try_mutual_cancel(&id, &5_000)
+        .is_err());
+
+    // Only payee signs.
+    assert!(s
+        .escrow
+        .mock_auths(&[MockAuth {
+            address: &s.agent,
+            invoke: &MockAuthInvoke {
+                contract: &s.escrow.address,
+                fn_name: "mutual_cancel",
+                args: (id.clone(), 5_000u32).into_val(&s.env),
+                sub_invokes: &[],
+            },
+        }])
+        .try_mutual_cancel(&id, &5_000)
+        .is_err());
+
+    // Wrong signer (stranger + client).
+    assert!(s
+        .escrow
+        .mock_auths(&[
+            MockAuth {
+                address: &s.client,
+                invoke: &MockAuthInvoke {
+                    contract: &s.escrow.address,
+                    fn_name: "mutual_cancel",
+                    args: (id.clone(), 5_000u32).into_val(&s.env),
+                    sub_invokes: &[],
+                },
+            },
+            MockAuth {
+                address: &s.stranger,
+                invoke: &MockAuthInvoke {
+                    contract: &s.escrow.address,
+                    fn_name: "mutual_cancel",
+                    args: (id.clone(), 5_000u32).into_val(&s.env),
+                    sub_invokes: &[],
+                },
+            },
+        ])
+        .try_mutual_cancel(&id, &5_000)
+        .is_err());
+
+    assert_eq!(s.state(&id), TaskState::Assigned);
+}
+
+#[test]
+fn mutual_cancel_rejects_blocked_states_and_invalid_bps() {
+    let s = setup();
+    let funded = s.fund(83);
+    assert_eq!(
+        s.escrow.try_mutual_cancel(&funded, &0),
+        Err(Ok(Error::InvalidState))
+    );
+
+    let disputed = s.disputed(84);
+    assert_eq!(
+        s.escrow.try_mutual_cancel(&disputed, &0),
+        Err(Ok(Error::InvalidState))
+    );
+
+    let released = s.submitted(85);
+    s.escrow.approve(&released);
+    assert_eq!(
+        s.escrow.try_mutual_cancel(&released, &0),
+        Err(Ok(Error::InvalidState))
+    );
+
+    let refunded = s.fund(86);
+    s.escrow.refund(&refunded);
+    assert_eq!(
+        s.escrow.try_mutual_cancel(&refunded, &0),
+        Err(Ok(Error::InvalidState))
+    );
+
+    let resolved = s.disputed(87);
+    s.escrow.resolve(&resolved, &5_000);
+    assert_eq!(
+        s.escrow.try_mutual_cancel(&resolved, &0),
+        Err(Ok(Error::InvalidState))
+    );
+
+    let assigned = s.assigned(88);
+    assert_eq!(
+        s.escrow.try_mutual_cancel(&assigned, &10_001),
+        Err(Ok(Error::InvalidBps))
+    );
+}
+
+#[test]
+fn mutual_cancel_extremes_and_odd_amounts_conserve_every_stroop() {
+    let s = setup();
+    let client_before = s.balance(&s.client);
+
+    // 0 bps -> all to client.
+    let id_zero = s.assigned(89);
+    s.escrow.mutual_cancel(&id_zero, &0);
+    assert_eq!(s.balance(&s.agent), 0);
+    assert_eq!(s.balance(&s.client), client_before);
+
+    // 10000 bps -> all to payee.
+    let id_full = s.assigned(90);
+    s.escrow.mutual_cancel(&id_full, &10_000);
+    assert_eq!(s.balance(&s.agent), AMOUNT);
+    assert_eq!(s.balance(&s.client), client_before - AMOUNT);
+
+    // 1 stroop at 5000 bps -> 0 payee, 1 client.
+    let id_one = tid(&s.env, 91);
+    s.escrow
+        .fund(&id_one, &s.client, &s.token.address, &1, &DEADLINE);
+    s.escrow.assign(&id_one, &s.agent);
+    s.escrow.mutual_cancel(&id_one, &5_000);
+    assert_eq!(s.balance(&s.agent), AMOUNT);
+    assert_eq!(s.balance(&s.client), client_before - AMOUNT);
+
+    // Odd amount 1001 at 3333 bps -> 333 payee, 668 client.
+    let id_odd = tid(&s.env, 92);
+    s.escrow
+        .fund(&id_odd, &s.client, &s.token.address, &1_001, &DEADLINE);
+    s.escrow.assign(&id_odd, &s.agent);
+    s.escrow.mutual_cancel(&id_odd, &3_333);
+    assert_eq!(s.balance(&s.agent), AMOUNT + 333);
+    assert_eq!(s.balance(&s.client), client_before - AMOUNT - 333);
+    assert_eq!(s.balance(&s.escrow.address), 0);
+}

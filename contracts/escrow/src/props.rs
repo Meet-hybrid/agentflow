@@ -193,6 +193,11 @@ enum Ending {
     TimeoutSettle {
         by_payee: bool,
     },
+    /// Mutual cancel by client and payee with a split in bps.
+    MutualCancel {
+        submitted: bool,
+        bps: u32,
+    },
 }
 
 fn ending() -> impl Strategy<Value = Ending> {
@@ -204,6 +209,8 @@ fn ending() -> impl Strategy<Value = Ending> {
         (any::<bool>(), 0u32..=BPS_DENOMINATOR)
             .prop_map(|(by_payee, bps)| Ending::Resolve { by_payee, bps }),
         any::<bool>().prop_map(|by_payee| Ending::TimeoutSettle { by_payee }),
+        (any::<bool>(), 0u32..=BPS_DENOMINATOR)
+            .prop_map(|(submitted, bps)| Ending::MutualCancel { submitted, bps }),
         // The split boundaries, so they are hit on every run.
         Just(Ending::Resolve {
             by_payee: true,
@@ -211,6 +218,14 @@ fn ending() -> impl Strategy<Value = Ending> {
         }),
         Just(Ending::Resolve {
             by_payee: false,
+            bps: BPS_DENOMINATOR
+        }),
+        Just(Ending::MutualCancel {
+            submitted: false,
+            bps: 0
+        }),
+        Just(Ending::MutualCancel {
+            submitted: true,
             bps: BPS_DENOMINATOR
         }),
     ]
@@ -288,6 +303,12 @@ proptest! {
                         w.advance(1);
                         w.escrow.settle_dispute_after_timeout(&id);
                     }
+                    Ending::MutualCancel { submitted, bps } => {
+                        if submitted {
+                            w.escrow.submit(&id, &w.evidence(0xaa));
+                        }
+                        w.escrow.mutual_cancel(&id, &bps);
+                    }
                     Ending::RefundUnassigned => unreachable!(),
                 }
             }
@@ -301,7 +322,9 @@ proptest! {
         let expected_payee = match end {
             Ending::Approve | Ending::Claim => amount,
             Ending::RefundUnassigned | Ending::RefundAfterDeadline => 0,
-            Ending::Resolve { bps, .. } => amount * bps as i128 / BPS_DENOMINATOR as i128,
+            Ending::Resolve { bps, .. } | Ending::MutualCancel { bps, .. } => {
+                amount * bps as i128 / BPS_DENOMINATOR as i128
+            }
             Ending::TimeoutSettle { .. } => {
                 amount * TIMEOUT_PAYEE_BPS as i128 / BPS_DENOMINATOR as i128
             }
@@ -315,7 +338,64 @@ proptest! {
         prop_assert!(w.escrow.try_refund(&id).is_err());
         prop_assert!(w.escrow.try_resolve(&id, &0).is_err());
         prop_assert!(w.escrow.try_settle_dispute_after_timeout(&id).is_err());
+        prop_assert!(w.escrow.try_mutual_cancel(&id, &0).is_err());
         prop_assert_eq!(w.held(), 0);
+    }
+
+    #[test]
+    fn p1_batch_funding_conserves_every_task(
+        amounts in prop::collection::vec(1i128..=MAX_AMOUNT / 10, 1..=10),
+        extra in 0i128..=MAX_AMOUNT / 10,
+        bps in 0u32..=BPS_DENOMINATOR,
+    ) {
+        let total: i128 = amounts.iter().sum();
+        let w = World::new(MIN_REVIEW_WINDOW_SECS, total + extra);
+        let client = w.addr(Who::Client).clone();
+        let payee = w.addr(Who::PayeeA).clone();
+
+        let mut items = soroban_sdk::Vec::new(&w.env);
+        let mut ids = std::vec::Vec::new();
+        for (i, amt) in amounts.iter().enumerate() {
+            let id = BytesN::from_array(&w.env, &[10 + i as u8; 32]);
+            ids.push(id.clone());
+            items.push_back(BatchFundItem {
+                task_id: id,
+                amount: *amt,
+                deadline: START + 86_400 + i as u64,
+            });
+        }
+
+        let funded = w.escrow.fund_batch(&client, &w.token.address, &items);
+        prop_assert_eq!(funded.len() as usize, amounts.len());
+        prop_assert_eq!(w.held(), total);
+        prop_assert_eq!(w.balance(Who::Client), extra);
+
+        let mut expected_payee = 0i128;
+        let mut expected_client = extra;
+        for (i, (id, amt)) in ids.iter().zip(amounts.iter()).enumerate() {
+            match i % 3 {
+                0 => {
+                    w.escrow.refund(id);
+                    expected_client += *amt;
+                }
+                1 => {
+                    w.escrow.assign(id, &payee);
+                    w.escrow.submit(id, &w.evidence(i as u8));
+                    w.escrow.approve(id);
+                    expected_payee += *amt;
+                }
+                _ => {
+                    w.escrow.assign(id, &payee);
+                    w.escrow.mutual_cancel(id, &bps);
+                    let p = *amt * bps as i128 / BPS_DENOMINATOR as i128;
+                    expected_payee += p;
+                    expected_client += *amt - p;
+                }
+            }
+        }
+        prop_assert_eq!(w.held(), 0);
+        prop_assert_eq!(w.balance(Who::PayeeA), expected_payee);
+        prop_assert_eq!(w.balance(Who::Client), expected_client);
     }
 }
 
