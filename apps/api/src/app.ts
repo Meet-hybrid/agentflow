@@ -1,4 +1,5 @@
 import { createReadStream } from "node:fs";
+import { randomUUID } from "node:crypto";
 import {
   agentReviewReplyRequest,
   agentReviewRequest,
@@ -103,6 +104,7 @@ import {
 declare module "fastify" {
   interface FastifyRequest {
     principal: Principal | null;
+    traceId: string;
   }
 }
 
@@ -127,10 +129,16 @@ const idParams = z.object({ id: uuid });
 
 export function buildApp({ config, db, chain }: AppDeps) {
   const app = Fastify({
+    requestIdHeader: "x-request-id",
+    requestIdLogLabel: "trace_id",
+    genReqId: randomUUID,
     logger:
       config.LOG_LEVEL === "silent"
         ? false
-        : { level: config.LOG_LEVEL, redact: ["req.headers.authorization", "req.headers.cookie"] },
+        : {
+            level: config.LOG_LEVEL,
+            redact: ["req.headers.authorization", "req.headers.cookie", "req.headers.x-api-key"],
+          },
     bodyLimit: 1024 * 1024,
     trustProxy: false,
   });
@@ -194,8 +202,14 @@ export function buildApp({ config, db, chain }: AppDeps) {
   app.register(cors, {
     origin: [config.WEB_ORIGIN],
     methods: ["GET", "POST", "PATCH", "DELETE"],
-    allowedHeaders: ["authorization", "content-type", "x-artifact-filename", "x-artifact-sha256"],
-    exposedHeaders: ["content-disposition", "content-length"],
+    allowedHeaders: [
+      "authorization",
+      "content-type",
+      "x-artifact-filename",
+      "x-artifact-sha256",
+      "x-request-id",
+    ],
+    exposedHeaders: ["content-disposition", "content-length", "x-request-id"],
   });
   app.register(rateLimit, {
     max: 300,
@@ -204,12 +218,35 @@ export function buildApp({ config, db, chain }: AppDeps) {
   });
 
   app.decorateRequest("principal", null);
+  app.decorateRequest("traceId", "");
   app.addHook("onRequest", async (req) => {
+    const header = req.headers["x-request-id"];
+    const traceId =
+      typeof header === "string" && /^[A-Za-z0-9._-]{1,128}$/.test(header)
+        ? header
+        : randomUUID();
+    req.traceId = traceId;
+    (req as FastifyRequest & { id: string }).id = traceId;
     req.principal = await authenticate(db, req);
     if (req.principal?.kind === "agent") {
       const scope = requiredScope(req.method, req.routeOptions.url ?? "");
       if (scope && !req.principal.scopes.includes(scope)) throw forbidden(`missing scope ${scope}`);
     }
+  });
+  app.addHook("onSend", async (req, reply) => {
+    reply.header("x-request-id", req.traceId);
+  });
+  app.addHook("onResponse", async (req, reply) => {
+    req.log.info(
+      {
+        event: "request",
+        traceId: req.traceId,
+        method: req.method,
+        url: req.url,
+        statusCode: reply.statusCode,
+      },
+      "request completed",
+    );
   });
 
   const user = (req: FastifyRequest): UserPrincipal => {
@@ -688,6 +725,7 @@ export function buildApp({ config, db, chain }: AppDeps) {
       anyone(req),
       parse(idParams, req.params).id,
       parse(prepareChainOpRequest, req.body),
+      req.traceId,
     );
     reply.status(201);
     return op;

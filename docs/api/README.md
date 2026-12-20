@@ -11,6 +11,10 @@ Base URL: `http://127.0.0.1:8787` in development. The machine-readable descripti
 
 All errors are `{"error": {"code", "message", "details?"}}`.
 
+## Tracing and structured logs
+
+Requests may send `X-Request-ID`; valid identifiers are reused and returned in the response header, otherwise a new identifier is created. API request logs and worker logs use fixed allowlisted fields (`traceId`, `opId`, `taskId`, `txHash`, and `err`) and never accept arbitrary log objects as secrets. Authorization, cookie, and API-key headers are redacted.
+
 | Status | Codes |
 |---|---|
 | 400 | `BAD_REQUEST` (with per-field `details`), `HASH_MISMATCH` (artifact hash) |

@@ -1,4 +1,5 @@
 import { loadConfig } from "./config.ts";
+import { allowlistLogFields } from "@agentflow/shared";
 import { migrate } from "./db/migrate.ts";
 import { createPool } from "./db/pool.ts";
 import { stellarGateway } from "./gateway.ts";
@@ -15,7 +16,14 @@ const line = (level: string) => (obj: unknown, msg?: string) =>
       level,
       time: Date.now(),
       msg,
-      ...(typeof obj === "object" ? obj : { msg: obj }),
+      ...allowlistLogFields(obj, [
+        "event",
+        "traceId",
+        "opId",
+        "taskId",
+        "txHash",
+        "err",
+      ]),
     }),
   );
 const log = { info: line("info"), warn: line("warn"), error: line("error") };

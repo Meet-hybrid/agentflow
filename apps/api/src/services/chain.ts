@@ -63,6 +63,7 @@ export interface ChainOpRow {
   created_at: Date;
   error: string | null;
   ledger: number | null;
+  trace_id: string | null;
 }
 
 export function opView(op: ChainOpRow) {
@@ -222,6 +223,7 @@ export async function prepareOp(
   who: Principal,
   taskId: string,
   req: PrepareChainOpRequest,
+  traceId: string,
 ) {
   return withTx(db, async (tx) => {
     const task = await lockTask(tx, taskId);
@@ -264,8 +266,8 @@ export async function prepareOp(
     );
     const { rows } = await tx.query<ChainOpRow>(
       `insert into chain_ops (task_id, action, contract_fn, params, signer, requested_by_type, requested_by_id,
-         tx_hash, unsigned_xdr, max_time, from_status, pending_status)
-       values ($1,$2,$3,$4,$5,$6,$7,$8,$9,to_timestamp($10),$11,$12) returning *`,
+         tx_hash, unsigned_xdr, max_time, from_status, pending_status, trace_id)
+       values ($1,$2,$3,$4,$5,$6,$7,$8,$9,to_timestamp($10),$11,$12,$13) returning *`,
       [
         task.id,
         p.action,
@@ -279,6 +281,7 @@ export async function prepareOp(
         prepared.maxTime,
         task.status,
         ACTION_FOR_ROLE_PENDING[p.action] ?? null,
+        traceId,
       ],
     );
     const op = rows[0] as ChainOpRow;
@@ -464,7 +467,10 @@ export async function pollOp(
     outcome = await chain.outcome(op.tx_hash);
   } catch (e) {
     // Network trouble: try again later; never guess a final state.
-    log?.warn({ opId: op.id, txHash: op.tx_hash, err: String(e) }, "outcome check failed");
+    log?.warn(
+      { event: "worker", traceId: op.trace_id, opId: op.id, txHash: op.tx_hash, err: String(e) },
+      "outcome check failed",
+    );
     return false;
   }
   if (outcome.status === "success") {
@@ -489,7 +495,10 @@ export async function pollOp(
     await chain
       .send(op.signed_xdr)
       .catch((e: unknown) =>
-        log?.warn({ opId: op.id, txHash: op.tx_hash, err: String(e) }, "resend failed"),
+        log?.warn(
+          { event: "worker", traceId: op.trace_id, opId: op.id, txHash: op.tx_hash, err: String(e) },
+          "resend failed",
+        ),
       );
   }
   return false;
