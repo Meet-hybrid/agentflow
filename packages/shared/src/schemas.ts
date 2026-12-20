@@ -339,6 +339,18 @@ export const chainOpListQuery = z.object({
   limit: z.coerce.number().int().min(1).max(100).default(50),
 });
 
+export const agentScopes = ["tasks:read", "tasks:apply", "tasks:work", "chain_ops:write"] as const;
+export type AgentScope = (typeof agentScopes)[number];
+export const createAgentKeyRequest = z
+  .object({
+    label: z.string().trim().min(1).max(80),
+    scopes: z
+      .array(z.enum(agentScopes))
+      .min(1)
+      .max(4)
+      .refine((values) => new Set(values).size === values.length, "duplicate scope"),
+  })
+  .strict();
 export const notificationTypes = [
   "application",
   "assignment",
