@@ -541,6 +541,34 @@ describe("event indexing crashes", () => {
     expect(events.calls[1]).toEqual({ startLedger: events.latest - 1000 });
     expect(await getTaskStatus(h, t.taskId)).toBe("refunded");
   });
+
+  it("catches up through delayed event pages after indexer lag", async () => {
+    const t = await seedTask(h, { status: "open", chainState: "Refunded" });
+    const events = new FakeEvents();
+    events.latest = 12_000;
+    events.queue = [
+      eventPage("lag-page-1", [{ ...chainEvent("lagged", t.onchainId), ledger: 9_500 }]),
+      eventPage("lag-page-2", [chainEvent("caught-up", t.onchainId)]),
+    ];
+
+    expect(await indexEvents(deps(h, log, { events }))).toBe(1);
+    expect(await indexEvents(deps(h, log, { events }))).toBe(1);
+    expect(events.calls).toEqual([{ startLedger: 11_000 }, { cursor: "lag-page-1" }]);
+    expect(await countRows(h, "select count(*) as n from chain_events")).toBe(2);
+    expect(await getTaskStatus(h, t.taskId)).toBe("refunded");
+  });
+
+  it("reconciles task state from the canonical chain after an indexed reorg event", async () => {
+    const t = await seedTask(h, { status: "under_review", chainState: "Refunded" });
+    const events = new FakeEvents();
+    events.queue = [
+      eventPage("reorg-cursor", [chainEvent("orphaned-release", t.onchainId, "released")]),
+    ];
+
+    expect(await indexEvents(deps(h, log, { events }))).toBe(1);
+    expect(await getTaskStatus(h, t.taskId)).toBe("refunded");
+    expect(await countRows(h, "select count(*) as n from chain_events")).toBe(1);
+  });
 });
 
 describe("reconciliation crashes", () => {
