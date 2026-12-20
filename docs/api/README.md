@@ -2,6 +2,8 @@
 
 Base URL: `http://127.0.0.1:8787` in development. The machine-readable description is served at `GET /openapi.json` (generated from the shared Zod schemas).
 
+For a complete end-to-end walkthrough with copy-pasteable `curl` commands and sample JSON (SEP-10 sign-in through payout), see [Task Lifecycle `curl` Examples](examples.md).
+
 ## Authentication
 
 - **Users:** `POST /auth/challenge {address}` returns a SEP-10 challenge transaction. Sign it with the account's key (Freighter) and send it to `POST /auth/token {transaction}` to receive `{token}`. Send `Authorization: Bearer afs_…`.
