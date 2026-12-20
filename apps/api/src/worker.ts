@@ -9,7 +9,13 @@ import type { EscrowClient } from "@agentflow/stellar";
 import type { FastifyBaseLogger } from "fastify";
 import { type Db, withTx } from "./db/pool.ts";
 import { recordArbiterDecision } from "./services/arbiter.ts";
-import { type ChainGateway, type ChainOpRow, pollOp, syncTask } from "./services/chain.ts";
+import {
+  type ChainGateway,
+  type ChainOpRow,
+  notifyOperation,
+  pollOp,
+  syncTask,
+} from "./services/chain.ts";
 
 export interface WorkerDeps {
   db: Db;
@@ -38,10 +44,13 @@ export async function pollSubmittedOps({ db, chain, log }: WorkerDeps) {
 }
 
 export async function expirePreparedOps({ db }: WorkerDeps) {
-  const { rowCount } = await db.query(
-    "update chain_ops set status = 'expired', finished_at = now(), updated_at = now() where status = 'prepared' and max_time < now()",
-  );
-  return rowCount ?? 0;
+  return withTx(db, async (tx) => {
+    const { rows } = await tx.query<ChainOpRow>(
+      "update chain_ops set status = 'expired', finished_at = now(), updated_at = now() where status = 'prepared' and max_time < now() returning *",
+    );
+    for (const op of rows) await notifyOperation(tx, op, "expired");
+    return rows.length;
+  });
 }
 
 export async function reconcileTasks({ db, chain, log }: WorkerDeps, staleSeconds = 60) {

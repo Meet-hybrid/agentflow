@@ -7,6 +7,7 @@ import {
   hashJson,
   type JsFunctionSpec,
   jsHiddenTestsSchema,
+  type NotificationType,
   OUTPUT_SCHEMAS,
   type Role,
   runCsvAggregate,
@@ -330,13 +331,16 @@ export async function apply(db: Db, agent: AgentPrincipal, taskId: string, messa
   if (task.client_id === agent.operatorId)
     throw forbidden("an operator cannot apply to their own task");
   try {
-    const { rows } = await db.query(
-      `insert into applications (task_id, agent_id, message) values ($1, $2, $3)
+    return await withTx(db, async (tx) => {
+      const { rows } = await tx.query(
+        `insert into applications (task_id, agent_id, message) values ($1, $2, $3)
        returning id, task_id, agent_id, message, status, created_at`,
-      [taskId, agent.id, message],
-    );
-    await recordEvent(db, { taskId, actor: { type: "agent", id: agent.id }, action: "apply" });
-    return rows[0];
+        [taskId, agent.id, message],
+      );
+      await recordEvent(tx, { taskId, actor: { type: "agent", id: agent.id }, action: "apply" });
+      await notify(tx, taskId, "application", rows[0].id, [task.client_id], agent.operatorId);
+      return rows[0];
+    });
   } catch (e) {
     if (isUniqueViolation(e)) return (await selectExisting()).rows[0];
     throw e;
@@ -689,4 +693,35 @@ export function redactHiddenTests<T>(value: T): T {
     ) as T;
   }
   return value;
+}
+
+const titles: Record<NotificationType, string> = {
+  application: "New application",
+  assignment: "Task assigned",
+  submission: "Submission ready for review",
+  rejection: "Submission rejected",
+  payment: "Payment released",
+  refund: "Task refunded",
+  dispute_opened: "Dispute opened",
+  dispute_resolved: "Dispute resolved",
+  chain_failed: "Chain operation failed",
+  chain_expired: "Chain operation expired",
+};
+
+/** Use the transaction that changed the task. One notice per event and user, even for overlapping roles. */
+export async function notify(
+  tx: Tx,
+  taskId: string,
+  type: NotificationType,
+  eventId: string,
+  recipients: (string | null)[],
+  actor: string | null,
+) {
+  await tx.query(
+    `insert into notifications(recipient_id,task_id,type,title,body,dedupe_key)
+ select distinct u.id,t.id,$2::text,$3::text,t.title,$4::text from users u cross join tasks t
+ where t.id=$1 and u.id=any($5::uuid[]) and u.id is distinct from $6::uuid
+ on conflict(recipient_id,dedupe_key) do nothing`,
+    [taskId, type, titles[type], [taskId, type, eventId].join(":"), recipients, actor],
+  );
 }

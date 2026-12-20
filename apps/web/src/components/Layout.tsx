@@ -1,5 +1,7 @@
-import { useState } from "react";
+import type { TaskNotification } from "@agentflow/shared";
+import { useCallback, useEffect, useRef, useState } from "react";
 import { NavLink, Outlet } from "react-router";
+import { api } from "../api.ts";
 import { useSession } from "../session.tsx";
 import { ErrorBox, short } from "./ui.tsx";
 
@@ -36,6 +38,7 @@ export function Layout() {
         <div className="wallet">
           {me ? (
             <>
+              <NotificationBell key={me.user.id} />
               <span className="mono" title={me.user.address}>
                 {short(me.user.address)}
               </span>
@@ -62,5 +65,159 @@ export function Layout() {
       </main>
       <footer>Testnet MVP. The escrow contract has not been independently audited.</footer>
     </>
+  );
+}
+
+export function NotificationBell() {
+  const [count, setCount] = useState(0);
+  const [open, setOpen] = useState(false);
+  const [items, setItems] = useState<TaskNotification[] | null>(null);
+  const [error, setError] = useState(false);
+  const trigger = useRef<HTMLButtonElement>(null);
+  const version = useRef(0);
+  const refresh = useCallback(async () => {
+    const request = ++version.current;
+    try {
+      const [unread, page] = await Promise.all([
+        api<{ count: number }>("GET", "/notifications/unread-count"),
+        open ? api<{ items: TaskNotification[] }>("GET", "/notifications?limit=20") : null,
+      ]);
+      if (request !== version.current) return;
+      setCount(unread.count);
+      if (page) setItems(page.items);
+      setError(false);
+    } catch {
+      if (request === version.current) setError(true);
+    }
+  }, [open]);
+  useEffect(() => {
+    const handleEscape = (e: KeyboardEvent) => {
+      if (open && e.key === "Escape") {
+        setOpen(false);
+        trigger.current?.focus();
+      }
+    };
+    window.addEventListener("keydown", handleEscape);
+    void refresh();
+    const timer = window.setInterval(refresh, 30000);
+    window.addEventListener("agentflow:changed", refresh);
+    window.addEventListener("focus", refresh);
+    return () => {
+      window.removeEventListener("keydown", handleEscape);
+      version.current++;
+      window.clearInterval(timer);
+      window.removeEventListener("agentflow:changed", refresh);
+      window.removeEventListener("focus", refresh);
+    };
+  }, [refresh, open]);
+  const mark = async (id?: string) => {
+    try {
+      await api("POST", id ? `/notifications/${id}/read` : "/notifications/read-all");
+    } catch {
+      setError(true);
+    }
+  };
+  return (
+    <div>
+      <button
+        type="button"
+        ref={trigger}
+        aria-expanded={open}
+        aria-label={`${count} unread notifications`}
+        onClick={() => {
+          setOpen(!open);
+          setItems(null);
+        }}
+      >
+        <span aria-hidden="true">&#128276;</span> {count}
+      </button>
+      {open && (
+        <NotificationPanel
+          items={items}
+          error={error}
+          retry={refresh}
+          mark={mark}
+          close={() => {
+            setOpen(false);
+            trigger.current?.focus();
+          }}
+        />
+      )}
+    </div>
+  );
+}
+export function NotificationPanel({
+  items,
+  error,
+  retry,
+  mark,
+  close,
+}: {
+  items: TaskNotification[] | null;
+  error: boolean;
+  retry: () => void;
+  mark: (id?: string) => void;
+  close: () => void;
+}) {
+  return (
+    <section
+      aria-label="Notifications"
+      style={{
+        position: "fixed",
+        top: "4rem",
+        right: "1rem",
+        width: "min(24rem, 92vw)",
+        maxHeight: "70vh",
+        overflow: "auto",
+        zIndex: 20,
+        padding: "1rem",
+        background: "Canvas",
+        color: "CanvasText",
+        border: "1px solid currentColor",
+        borderRadius: "0.75rem",
+        boxShadow: "0 8px 30px #0002",
+      }}
+    >
+      <h2>Notifications</h2>
+      <button type="button" onClick={close}>
+        Close
+      </button>
+      <button type="button" onClick={() => mark()}>
+        Mark all read
+      </button>
+      {error ? (
+        <p role="alert">
+          Could not update notifications.{" "}
+          <button type="button" onClick={retry}>
+            Retry
+          </button>
+        </p>
+      ) : items === null ? (
+        <p role="status">Loading notifications...</p>
+      ) : items.length === 0 ? (
+        <p>No notifications yet.</p>
+      ) : (
+        <ul>
+          {items.map((item) => (
+            <li key={item.id} style={{ paddingBlock: "0.6rem" }}>
+              <NavLink
+                to={`/tasks/${item.taskId}`}
+                onClick={() => {
+                  if (!item.readAt) mark(item.id);
+                  close();
+                }}
+              >
+                {item.title} &mdash; {item.body}
+              </NavLink>
+              {!item.readAt && (
+                <button type="button" onClick={() => mark(item.id)}>
+                  Mark read
+                </button>
+              )}
+            </li>
+          ))}
+        </ul>
+      )}
+    </section>
   );
 }
