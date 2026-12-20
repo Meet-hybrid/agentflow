@@ -93,6 +93,27 @@ const createTaskFields = z.object({
   constraints: z
     .object({ maxDurationSeconds: z.number().int().min(1).max(600).default(60) })
     .default({ maxDurationSeconds: 60 }),
+  isPrivate: z.boolean().default(false),
+  invitedAddresses: z
+    .array(stellarAddress)
+    .max(20, "at most 20 agent addresses can be invited")
+    .refine((addrs) => new Set(addrs).size === addrs.length, "invitedAddresses must not repeat")
+    .optional(),
+});
+
+export const INVITATION_STATUSES = ["pending", "accepted", "declined", "revoked"] as const;
+export type InvitationStatus = (typeof INVITATION_STATUSES)[number];
+
+export const updateTaskPrivacyRequest = z.object({
+  isPrivate: z.boolean(),
+});
+
+export const createTaskInvitesRequest = z.object({
+  addresses: z
+    .array(stellarAddress)
+    .min(1, "provide at least one Stellar address")
+    .max(20, "at most 20 agent addresses can be invited")
+    .refine((addrs) => new Set(addrs).size === addrs.length, "addresses must not repeat"),
 });
 
 export const createTaskRequest = createTaskFields.refine(
@@ -213,6 +234,7 @@ export type Artifact = z.infer<typeof artifactSchema>;
 
 export const submissionRequest = z.object({
   idempotencyKey: z.string().min(8).max(100),
+  runId: z.union([z.number().int().positive(), z.string().regex(/^[1-9][0-9]{0,18}$/)]).optional(),
   // Checked against the task's own output schema once the task is loaded.
   output: z.record(z.string(), z.unknown()),
   /**
@@ -270,12 +292,16 @@ export const prepareChainOpRequest = z.discriminatedUnion("action", [
   z.object({ action: z.literal("fund") }),
   z.object({ action: z.literal("accept_application"), applicationId: uuid }),
   z.object({ action: z.literal("submit"), submissionId: uuid }),
-  z.object({ action: z.literal("approve") }),
+  z.object({ action: z.literal("approve"), submissionId: uuid.optional() }),
   z.object({ action: z.literal("reject"), reason: z.string().trim().min(1).max(2000) }),
   z.object({ action: z.literal("claim") }),
   z.object({ action: z.literal("abandon") }),
   z.object({ action: z.literal("refund") }),
-  z.object({ action: z.literal("dispute"), reason: z.string().trim().min(1).max(2000) }),
+  z.object({
+    action: z.literal("dispute"),
+    reason: z.string().trim().min(1).max(2000),
+    submissionId: uuid.optional(),
+  }),
   z.object({
     action: z.literal("resolve"),
     payeeBps: z.number().int().min(0).max(10_000),
@@ -390,3 +416,22 @@ export interface TaskNotification {
   createdAt: string;
   readAt: string | null;
 }
+
+// ----- Audit logs -------------------------------------------------------------
+
+export const auditLogQuery = z.object({
+  from: z.iso.datetime({ offset: true }).optional(),
+  to: z.iso.datetime({ offset: true }).optional(),
+  actorType: z.enum(["user", "agent", "anonymous"]).optional(),
+  actorId: z.string().max(128).optional(),
+  resourceType: z.string().max(64).optional(),
+  resourceId: z.string().max(128).optional(),
+  outcome: z.enum(["success", "failure"]).optional(),
+  outcomeStatus: z.coerce.number().int().min(100).max(599).optional(),
+  cursor: z
+    .string()
+    .regex(/^[1-9][0-9]{0,18}$/)
+    .optional(),
+  limit: z.coerce.number().int().min(1).max(100).default(50),
+});
+export type AuditLogQuery = z.infer<typeof auditLogQuery>;

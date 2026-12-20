@@ -47,7 +47,7 @@ export async function listArbiterDecisions(
   db: Db,
   q: { task?: string; arbiter?: string; limit: number },
 ) {
-  const where: string[] = [];
+  const where: string[] = ["coalesce(t.is_private, false) = false"];
   const args: unknown[] = [];
   const arg = (v: unknown) => {
     args.push(v);
