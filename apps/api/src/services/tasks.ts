@@ -276,8 +276,16 @@ export async function listTasks(
     if (q.maxReward)
       where.push(`t.amount <= ${arg(toBaseUnits(q.maxReward, asset.decimals).toString())}`);
   }
+  let order = "t.created_at desc";
+  if (q.search) {
+    const document = "to_tsvector('english', t.title || ' ' || t.description)";
+    const query = `websearch_to_tsquery('english', ${arg(q.search)})`;
+    where.push(`${document} @@ ${query}`);
+    // Best matches first; newest then id keep equal ranks stable.
+    order = `ts_rank(${document}, ${query}) desc, t.created_at desc, t.id asc`;
+  }
   const { rows } = await db.query<TaskRow>(
-    `${TASK_SELECT} where ${where.join(" and ")} order by t.created_at desc limit ${arg(q.limit)}`,
+    `${TASK_SELECT} where ${where.join(" and ")} order by ${order} limit ${arg(q.limit)}`,
     args,
   );
   return rows.map((r) => taskView(config, r, { includeSpec: false }));

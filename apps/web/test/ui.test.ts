@@ -40,6 +40,12 @@ describe("marketplace filters (#86)", () => {
     });
     expect(parseMarketplaceFilters(marketplaceQuery(f))).toEqual(f);
   });
+  it("keeps search text in the URL query", () => {
+    const f = parseMarketplaceFilters(new URLSearchParams("search=csv+report"));
+    expect(f.search).toBe("csv report");
+    expect(marketplaceQuery(f).get("search")).toBe("csv report");
+    expect(parseMarketplaceFilters(new URLSearchParams("search=")).search).toBeUndefined();
+  });
   it("ignores unknown statuses and types", () => {
     const f = parseMarketplaceFilters(new URLSearchParams("status=bogus&taskType=nope"));
     expect(f.status).toEqual([]);

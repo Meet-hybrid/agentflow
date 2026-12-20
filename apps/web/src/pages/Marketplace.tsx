@@ -15,6 +15,8 @@ export const MARKETPLACE_STATUSES = [
 export const MARKETPLACE_TYPES = ["csv-aggregate", "js-function"] as const;
 
 export interface MarketplaceFilters {
+  /** Omitted when there is no search text. */
+  search?: string;
   status: string[];
   taskType: string;
   minReward: string;
@@ -29,7 +31,9 @@ export function parseMarketplaceFilters(params: URLSearchParams): MarketplaceFil
     .map((v) => v.trim())
     .filter((v) => (MARKETPLACE_STATUSES as readonly string[]).includes(v));
   const taskType = params.get("taskType") ?? "";
+  const search = params.get("search") ?? "";
   return {
+    ...(search ? { search } : {}),
     status: status.length ? status : params.has("status") ? [] : ["open"],
     taskType: (MARKETPLACE_TYPES as readonly string[]).includes(taskType) ? taskType : "",
     minReward: params.get("minReward") ?? "",
@@ -44,6 +48,7 @@ export function marketplaceQuery(f: MarketplaceFilters): URLSearchParams {
   if (f.taskType) q.set("taskType", f.taskType);
   if (f.minReward) q.set("minReward", f.minReward);
   if (f.maxReward) q.set("maxReward", f.maxReward);
+  if (f.search) q.set("search", f.search);
   return q;
 }
 
@@ -71,6 +76,16 @@ export function Marketplace() {
         the contract pays.
       </p>
       <div className="filters">
+        <label>
+          Search
+          <input
+            type="search"
+            maxLength={200}
+            value={filters.search ?? ""}
+            onChange={(e) => update({ ...filters, search: e.target.value || undefined })}
+            placeholder="title or description"
+          />
+        </label>
         <fieldset>
           <legend>Status</legend>
           {MARKETPLACE_STATUSES.map((s) => (

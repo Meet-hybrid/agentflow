@@ -65,9 +65,22 @@ describe("task filters (#86)", () => {
       expect(res.body.error.code).toBe("BAD_REQUEST");
     }
   });
+  it("searches titles and descriptions, combined with filters", async () => {
+    const { a, b } = ids as { a: string; b: string };
+    await h.db.query("update tasks set description = $2 where id = $1", [a, "Summarise invoices"]);
+    await h.db.query("update tasks set title = $2 where id = $1", [b, "Invoice parser"]);
+
+    expect((await list("search=invoice")).got).toEqual([a, b].sort());
+    expect((await list("search=invoice&taskType=js-function")).got).toEqual([b]);
+    expect((await list("search=zeppelin")).got).toEqual([]);
+    expect((await list("search=")).got).toHaveLength(4);
+    expect((await list(`search=${"x".repeat(201)}`)).status).toBe(400);
+  });
   it("documents the parameters in OpenAPI", async () => {
     const res = await call(h, "GET", "/openapi.json");
     const names = res.body.paths["/tasks"].get.parameters.map((p: { name: string }) => p.name);
-    expect(names).toEqual(expect.arrayContaining(["status", "taskType", "minReward", "maxReward"]));
+    expect(names).toEqual(
+      expect.arrayContaining(["search", "status", "taskType", "minReward", "maxReward"]),
+    );
   });
 });

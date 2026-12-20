@@ -134,6 +134,7 @@ const statusFilter = z
 
 export const taskListQuery = z
   .object({
+    search: z.string().trim().max(200).optional(),
     status: statusFilter.optional(),
     taskType: z.enum(TASK_TYPES).optional(),
     asset: z.string().max(12).optional(),

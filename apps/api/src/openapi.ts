@@ -105,10 +105,16 @@ const routes: [string, string, string, Auth, z.ZodType?, QueryParam[]?][] = [
   [
     "get",
     "/tasks",
-    "Browse tasks (filters: status, taskType, asset, minReward, maxReward, mine, limit); hidden tests are never included",
+    "Browse tasks (filters: status, taskType, asset, minReward, maxReward, mine, limit, search); hidden tests are never included",
     "none",
     undefined,
     [
+      {
+        name: "search",
+        description:
+          "Full-text search of titles and descriptions; best matches first. Up to 200 characters",
+        schema: { type: "string", maxLength: 200 },
+      },
       {
         name: "status",
         description: "Task status; repeat or comma-separate for several",
