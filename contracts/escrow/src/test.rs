@@ -2,12 +2,9 @@ extern crate std;
 
 use super::*;
 use soroban_sdk::{
-    testutils::{Address as _, AuthorizedFunction, Events as _, Ledger, MockAuth, MockAuthInvoke},
-    token::{StellarAssetClient, TokenClient},
-    vec, Event as _, IntoVal, Symbol, Val, Vec,
     testutils::{Address as _, AuthorizedFunction, Events, Ledger, MockAuth, MockAuthInvoke},
     token::{StellarAssetClient, TokenClient},
-    vec, IntoVal, Map, Symbol, Val, Vec,
+    vec, Event, IntoVal, Map, Symbol, Val, Vec,
 };
 
 const START: u64 = 1_000_000;

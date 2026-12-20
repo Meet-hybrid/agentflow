@@ -18,7 +18,7 @@
  * environment and the same Node permission model and timeout. A timeout or
  * oversized output force-removes the container.
  */
-import { spawn } from "node:child_process";
+import { spawn, spawnSync } from "node:child_process";
 import { randomUUID } from "node:crypto";
 import { isAbsolute, relative, sep } from "node:path";
 import { fileURLToPath } from "node:url";
@@ -227,11 +227,26 @@ function runContainerCommand(runtime: string, args: string[], timeoutMs: number)
 }
 
 async function forceRemoveContainer(runtime: string, name: string): Promise<void> {
-  // Send SIGKILL to container PID 1 first. `rm -f` may otherwise wait out a
-  // stop timeout when PID 1 does not handle SIGTERM (for example a blocked
-  // Node event loop), and killing `rm` midway can leave the container behind.
+  // Ask the runtime to kill PID 1 first; `rm -f` alone can wait out a stop
+  // timeout when PID 1 does not handle SIGTERM (for example a blocked Node
+  // event loop). Killing `rm` midway can leave the container behind, so we
+  // retry the removal until the container is actually gone or the budget runs
+  // out, instead of trusting a single command to finish.
   await runContainerCommand(runtime, ["kill", name], 3_000);
-  await runContainerCommand(runtime, ["rm", "-f", name], 8_000);
+  const deadline = Date.now() + 8_000;
+  for (;;) {
+    await runContainerCommand(runtime, ["rm", "-f", name], 4_000);
+    const ps = spawnSync(runtime, ["ps", "-a", "--format", "{{.Names}}"], {
+      encoding: "utf8",
+    });
+    const leftovers = (ps.stdout ?? "")
+      .split(/\r?\n/)
+      .map((n) => n.trim())
+      .filter((n) => n === name);
+    if (leftovers.length === 0) return;
+    if (Date.now() >= deadline) return;
+    await new Promise((r) => setTimeout(r, 250));
+  }
 }
 
 function runContainerSandboxed(
