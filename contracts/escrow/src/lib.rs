@@ -29,15 +29,16 @@
 //! Authorization: every state change requires the signature of the party
 //! named above (`require_auth`), except the dispute-timeout settlement:
 //! once the timeout has passed its outcome is fixed, so anyone may trigger
-//! it and the caller cannot redirect the funds. The arbiter, review window
-//! and dispute timeout are copied into each task when it is funded, so the
-//! admin cannot change the rules for money already in escrow. The admin can
-//! only change the arbiter, review window, dispute timeout and token
-//! allowlist for future tasks; it can never move escrowed funds.
+//! it and the caller cannot redirect the funds. The arbiter, review window,
+//! dispute timeout, protocol fee and treasury are copied into each task when
+//! it is funded, so the admin cannot change the rules for money already in
+//! escrow. The admin can only change those settings and the token allowlist
+//! for future tasks; it can never move escrowed funds directly.
 //!
 //! Safety: each task id can be funded once (no replay), every payout moves
-//! the task to a terminal state before transferring (no double payment), and
-//! Soroban forbids re-entering a contract during its own execution.
+//! the task to a terminal state and records payout amounts before any token
+//! transfer (no double payment), and Soroban forbids re-entering a contract
+//! during its own execution.
 #![no_std]
 
 use soroban_sdk::{
@@ -46,6 +47,10 @@ use soroban_sdk::{
 
 /// Basis points in 100%.
 pub const BPS_DENOMINATOR: u32 = 10_000;
+/// Maximum protocol fee in basis points (5%).
+pub const MAX_FEE_BPS: u32 = 500;
+/// Default protocol fee in basis points (disabled).
+pub const DEFAULT_FEE_BPS: u32 = 0;
 /// Longest allowed time between funding and the submission deadline.
 pub const MAX_DEADLINE_SECS: u64 = 90 * 24 * 60 * 60;
 /// Review window bounds (seconds).
@@ -83,6 +88,7 @@ pub enum Error {
     InvalidConfig = 13,
     ReviewWindowClosed = 14,
     DisputeTimeoutNotPassed = 15,
+    TreasuryNotSet = 16,
 }
 
 #[contracttype]
@@ -130,6 +136,22 @@ pub struct Task {
 }
 
 #[contracttype]
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct FeeSnapshot {
+    pub fee_bps: u32,
+    pub treasury: Option<Address>,
+}
+
+#[contracttype]
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct PayoutRecord {
+    pub payee_amount: i128,
+    pub client_amount: i128,
+    pub fee_amount: i128,
+    pub treasury: Option<Address>,
+}
+
+#[contracttype]
 #[derive(Clone)]
 enum DataKey {
     Config,
@@ -149,6 +171,18 @@ enum DataKey {
     /// key for the same reason. Absent for tasks that have never been
     /// disputed, and for tasks already disputed before this was recorded.
     TaskDisputedAt(BytesN<32>),
+    /// Admin-set treasury address for protocol fees on future tasks
+    /// (instance storage). Its own key so existing `Config` keeps loading.
+    Treasury,
+    /// Admin-set protocol fee in basis points (0..=MAX_FEE_BPS) for future
+    /// tasks (instance storage). Absent means 0 (disabled).
+    FeeBps,
+    /// A task's fee and treasury snapshot, taken when it was funded
+    /// (persistent storage). Absent means 0 bps and no treasury.
+    TaskFee(BytesN<32>),
+    /// Final payout amounts saved before any token transfer (persistent
+    /// storage). Absent until the task enters a terminal state.
+    TaskPayout(BytesN<32>),
 }
 
 // ---------------------------------------------------------------------------
@@ -201,6 +235,8 @@ pub struct Released {
     pub task_id: BytesN<32>,
     pub payee: Address,
     pub amount: i128,
+    pub fee_amount: i128,
+    pub treasury: Option<Address>,
     pub by_timeout: bool,
 }
 
@@ -210,6 +246,8 @@ pub struct Refunded {
     pub task_id: BytesN<32>,
     pub client: Address,
     pub amount: i128,
+    pub fee_amount: i128,
+    pub treasury: Option<Address>,
 }
 
 #[contractevent]
@@ -225,6 +263,8 @@ pub struct Resolved {
     pub task_id: BytesN<32>,
     pub payee_amount: i128,
     pub client_amount: i128,
+    pub fee_amount: i128,
+    pub treasury: Option<Address>,
     pub payee_bps: u32,
     /// True when the dispute timeout, not the arbiter, settled the task;
     /// `payee_bps` is then always the default 50/50 split.
@@ -290,6 +330,34 @@ impl TaskEscrow {
         Ok(())
     }
 
+    /// Sets the treasury address that receives protocol fees for tasks funded
+    /// after this call. Rejects the escrow contract's own address so fees
+    /// cannot be locked inside the escrow.
+    pub fn set_treasury(env: Env, treasury: Address) -> Result<(), Error> {
+        config(&env).admin.require_auth();
+        if treasury == env.current_contract_address() {
+            return Err(Error::InvalidConfig);
+        }
+        env.storage().instance().set(&DataKey::Treasury, &treasury);
+        Ok(())
+    }
+
+    /// Sets the protocol fee in basis points (0 to `MAX_FEE_BPS`, i.e. 0% to
+    /// 5%). Zero disables fees. A treasury must be set before enabling a
+    /// non-zero fee. Applies to tasks funded after this call; each funded
+    /// task keeps its own snapshot.
+    pub fn set_fee_bps(env: Env, fee_bps: u32) -> Result<(), Error> {
+        config(&env).admin.require_auth();
+        if fee_bps > MAX_FEE_BPS {
+            return Err(Error::InvalidBps);
+        }
+        if fee_bps > 0 && !env.storage().instance().has(&DataKey::Treasury) {
+            return Err(Error::TreasuryNotSet);
+        }
+        env.storage().instance().set(&DataKey::FeeBps, &fee_bps);
+        Ok(())
+    }
+
     pub fn set_token_allowed(env: Env, token: Address, allowed: bool) {
         config(&env).admin.require_auth();
         if allowed {
@@ -348,6 +416,12 @@ impl TaskEscrow {
             &env,
             &DataKey::TaskDisputeTimeout(task_id.clone()),
             &dispute_timeout(&env),
+        );
+        // Snapshot fee and treasury alongside the other task terms.
+        save_persistent(
+            &env,
+            &DataKey::TaskFee(task_id.clone()),
+            &current_fee_snapshot(&env),
         );
         token::Client::new(&env, &token).transfer(&client, env.current_contract_address(), &amount);
         Funded {
@@ -484,17 +558,38 @@ impl TaskEscrow {
             }
             _ => return Err(Error::InvalidState),
         }
+        let fee = task_fee(&env, &task_id);
+        let (fee_bps, treasury) = effective_fee(&fee);
+        let (client_amount, fee_amount) = split_fee(task.amount, fee_bps);
+
         task.state = TaskState::Refunded;
         save(&env, &task_id, &task);
-        token::Client::new(&env, &task.token).transfer(
-            &env.current_contract_address(),
-            &task.client,
-            &task.amount,
+        save_persistent(
+            &env,
+            &DataKey::TaskPayout(task_id.clone()),
+            &PayoutRecord {
+                payee_amount: 0,
+                client_amount,
+                fee_amount,
+                treasury: treasury.clone(),
+            },
         );
+        let token = token::Client::new(&env, &task.token);
+        let this = env.current_contract_address();
+        if client_amount > 0 {
+            token.transfer(&this, &task.client, &client_amount);
+        }
+        if fee_amount > 0 {
+            if let Some(ref treasury_addr) = treasury {
+                token.transfer(&this, treasury_addr, &fee_amount);
+            }
+        }
         Refunded {
             task_id,
             client: task.client,
-            amount: task.amount,
+            amount: client_amount,
+            fee_amount,
+            treasury,
         }
         .publish(&env);
         Ok(())
@@ -590,6 +685,35 @@ impl TaskEscrow {
         Ok(disputed_at(&env, &task_id))
     }
 
+    /// The protocol fee (in basis points) new tasks will snapshot. Defaults
+    /// to 0 when never set.
+    pub fn get_fee_bps(env: Env) -> u32 {
+        fee_bps(&env)
+    }
+
+    /// The treasury address new tasks will snapshot when the fee is non-zero,
+    /// or `None` if never set.
+    pub fn get_treasury(env: Env) -> Option<Address> {
+        treasury(&env)
+    }
+
+    /// The protocol fee and treasury snapshotted for this task at funding
+    /// (zero and `None` for tasks funded before fees existed).
+    pub fn get_task_fee(env: Env, task_id: BytesN<32>) -> Result<FeeSnapshot, Error> {
+        load(&env, &task_id)?;
+        Ok(task_fee(&env, &task_id))
+    }
+
+    /// The payout amounts saved for this task before token transfers, or
+    /// `None` if the task has not reached a terminal state.
+    pub fn get_task_payout(env: Env, task_id: BytesN<32>) -> Result<Option<PayoutRecord>, Error> {
+        load(&env, &task_id)?;
+        Ok(env
+            .storage()
+            .persistent()
+            .get(&DataKey::TaskPayout(task_id)))
+    }
+
     /// Anyone may extend a task's storage lifetime.
     pub fn bump(env: Env, task_id: BytesN<32>) -> Result<(), Error> {
         let key = DataKey::Task(task_id.clone());
@@ -601,7 +725,9 @@ impl TaskEscrow {
             .extend_ttl(&key, TTL_THRESHOLD, TTL_EXTEND_TO);
         for key in [
             DataKey::TaskDisputeTimeout(task_id.clone()),
-            DataKey::TaskDisputedAt(task_id),
+            DataKey::TaskDisputedAt(task_id.clone()),
+            DataKey::TaskFee(task_id.clone()),
+            DataKey::TaskPayout(task_id),
         ] {
             if env.storage().persistent().has(&key) {
                 env.storage()
@@ -658,6 +784,59 @@ fn disputed_at(env: &Env, task_id: &BytesN<32>) -> Option<u64> {
         .get(&DataKey::TaskDisputedAt(task_id.clone()))
 }
 
+fn fee_bps(env: &Env) -> u32 {
+    env.storage()
+        .instance()
+        .get(&DataKey::FeeBps)
+        .unwrap_or(DEFAULT_FEE_BPS)
+}
+
+fn treasury(env: &Env) -> Option<Address> {
+    env.storage().instance().get(&DataKey::Treasury)
+}
+
+fn current_fee_snapshot(env: &Env) -> FeeSnapshot {
+    let fee_bps = fee_bps(env);
+    let treasury = if fee_bps > 0 { treasury(env) } else { None };
+    FeeSnapshot { fee_bps, treasury }
+}
+
+fn task_fee(env: &Env, task_id: &BytesN<32>) -> FeeSnapshot {
+    env.storage()
+        .persistent()
+        .get(&DataKey::TaskFee(task_id.clone()))
+        .unwrap_or(FeeSnapshot {
+            fee_bps: DEFAULT_FEE_BPS,
+            treasury: None,
+        })
+}
+
+fn effective_fee(snapshot: &FeeSnapshot) -> (u32, Option<Address>) {
+    match (&snapshot.treasury, snapshot.fee_bps) {
+        (Some(treasury), bps) if bps > 0 => (bps, Some(treasury.clone())),
+        _ => (0, None),
+    }
+}
+
+/// Computes `floor(amount * bps / BPS_DENOMINATOR)` without intermediate
+/// multiplication overflow for any non-negative `amount` and `bps <= 10_000`.
+pub(crate) fn bps_of(amount: i128, bps: u32) -> i128 {
+    if amount <= 0 || bps == 0 {
+        return 0;
+    }
+    let denom = BPS_DENOMINATOR as i128;
+    let bps = bps as i128;
+    (amount / denom) * bps + ((amount % denom) * bps) / denom
+}
+
+/// Splits a gross payout into `(recipient_amount, fee_amount)`.
+/// The fee rounds down so the treasury never takes more than its share, and
+/// the recipient gets the exact remainder.
+fn split_fee(gross: i128, fee_bps: u32) -> (i128, i128) {
+    let fee = bps_of(gross, fee_bps);
+    (gross - fee, fee)
+}
+
 fn load(env: &Env, task_id: &BytesN<32>) -> Result<Task, Error> {
     env.storage()
         .persistent()
@@ -691,21 +870,44 @@ fn payee(task: &Task) -> Result<Address, Error> {
     task.payee.clone().ok_or(Error::InvalidState)
 }
 
-/// Pays the full escrow to the payee. The task is marked Released before the
-/// transfer, so a second approve or claim fails with InvalidState.
+/// Pays the escrow to the payee, minus any snapshotted protocol fee sent to
+/// the snapshotted treasury. The task is marked Released and payout amounts
+/// are saved before any transfer, so a second approve or claim fails with
+/// InvalidState.
 fn release(env: &Env, task_id: BytesN<32>, mut task: Task, by_timeout: bool) -> Result<(), Error> {
     let payee = payee(&task)?;
+    let fee = task_fee(env, &task_id);
+    let (fee_bps, treasury) = effective_fee(&fee);
+    let (payee_amount, fee_amount) = split_fee(task.amount, fee_bps);
+
     task.state = TaskState::Released;
     save(env, &task_id, &task);
-    token::Client::new(env, &task.token).transfer(
-        &env.current_contract_address(),
-        &payee,
-        &task.amount,
+    save_persistent(
+        env,
+        &DataKey::TaskPayout(task_id.clone()),
+        &PayoutRecord {
+            payee_amount,
+            client_amount: 0,
+            fee_amount,
+            treasury: treasury.clone(),
+        },
     );
+    let token = token::Client::new(env, &task.token);
+    let this = env.current_contract_address();
+    if payee_amount > 0 {
+        token.transfer(&this, &payee, &payee_amount);
+    }
+    if fee_amount > 0 {
+        if let Some(ref treasury_addr) = treasury {
+            token.transfer(&this, treasury_addr, &fee_amount);
+        }
+    }
     Released {
         task_id,
         payee,
-        amount: task.amount,
+        amount: payee_amount,
+        fee_amount,
+        treasury,
         by_timeout,
     }
     .publish(env);
@@ -713,11 +915,15 @@ fn release(env: &Env, task_id: BytesN<32>, mut task: Task, by_timeout: bool) -> 
 }
 
 /// Splits a disputed escrow: `payee_bps` of it to the payee (rounded down),
-/// the exact remainder to the client, so no stroop is lost to rounding.
-/// The task is marked Resolved before any transfer, so a second settlement
-/// or a normal resolve fails with InvalidState. Shared by the arbiter's
-/// `resolve` and the permissionless dispute-timeout settlement, which
-/// differ only in who may call them and the split they pass.
+/// the exact remainder to the client, so no stroop is lost to rounding. Any
+/// snapshotted protocol fee is computed from each side's share with the same
+/// rounding rule, with the remainder of each side going to its party and the
+/// combined fee sent in a separate transfer to the snapshotted treasury.
+/// The task is marked Resolved and payout amounts are saved before any
+/// transfer, so a second settlement or a normal resolve fails with
+/// InvalidState. Shared by the arbiter's `resolve` and the permissionless
+/// dispute-timeout settlement, which differ only in who may call them and
+/// the split they pass.
 fn settle_dispute(
     env: &Env,
     task_id: BytesN<32>,
@@ -726,11 +932,26 @@ fn settle_dispute(
     by_timeout: bool,
 ) -> Result<(), Error> {
     let payee = payee(&task)?;
-    let payee_amount = task.amount * payee_bps as i128 / BPS_DENOMINATOR as i128;
-    let client_amount = task.amount - payee_amount;
+    let gross_payee = bps_of(task.amount, payee_bps);
+    let gross_client = task.amount - gross_payee;
+    let fee = task_fee(env, &task_id);
+    let (fee_bps, treasury) = effective_fee(&fee);
+    let (payee_amount, payee_fee) = split_fee(gross_payee, fee_bps);
+    let (client_amount, client_fee) = split_fee(gross_client, fee_bps);
+    let fee_amount = payee_fee + client_fee;
 
     task.state = TaskState::Resolved;
     save(env, &task_id, &task);
+    save_persistent(
+        env,
+        &DataKey::TaskPayout(task_id.clone()),
+        &PayoutRecord {
+            payee_amount,
+            client_amount,
+            fee_amount,
+            treasury: treasury.clone(),
+        },
+    );
     let token = token::Client::new(env, &task.token);
     let this = env.current_contract_address();
     if payee_amount > 0 {
@@ -739,10 +960,17 @@ fn settle_dispute(
     if client_amount > 0 {
         token.transfer(&this, &task.client, &client_amount);
     }
+    if fee_amount > 0 {
+        if let Some(ref treasury_addr) = treasury {
+            token.transfer(&this, treasury_addr, &fee_amount);
+        }
+    }
     Resolved {
         task_id,
         payee_amount,
         client_amount,
+        fee_amount,
+        treasury,
         payee_bps,
         by_timeout,
     }
