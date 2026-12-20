@@ -1,4 +1,5 @@
 import {
+  type CreateTaskRequest,
   CSV_AGGREGATE,
   JS_FUNCTION,
   type JsFunctionSpec,
@@ -10,10 +11,18 @@ import {
   MAX_JS_TESTS,
   parseCsv,
   runCsvAggregate,
+  type TaskSpec,
 } from "@agentflow/shared";
 import { type FormEvent, useEffect, useMemo, useState } from "react";
 import { useNavigate } from "react-router";
-import { ApiError, api, type Task, type TaskTemplate } from "../api.ts";
+import {
+  ApiError,
+  api,
+  createTask,
+  extractFieldErrors,
+  type Task,
+  type TaskTemplate,
+} from "../api.ts";
 import { ErrorBox } from "../components/ui.tsx";
 import { useSession } from "../session.tsx";
 
@@ -163,7 +172,9 @@ export function JsFunctionFields(props: {
   setPublicTests: (rows: JsTestRow[]) => void;
   hiddenTests: JsTestRow[];
   setHiddenTests: (rows: JsTestRow[]) => void;
+  fieldErrors?: Record<string, string>;
 }) {
+  const fieldErr = (key: string) => props.fieldErrors?.[key];
   return (
     <>
       <div className="row">
@@ -176,6 +187,11 @@ export function JsFunctionFields(props: {
             required
             pattern="[A-Za-z_$][A-Za-z0-9_$]{0,63}"
           />
+          {fieldErr("spec.functionName") && (
+            <span className="error-text" role="alert">
+              {fieldErr("spec.functionName")}
+            </span>
+          )}
         </label>
       </div>
       <label>
@@ -187,6 +203,11 @@ export function JsFunctionFields(props: {
           maxLength={8000}
           rows={3}
         />
+        {fieldErr("spec.prompt") && (
+          <span className="error-text" role="alert">
+            {fieldErr("spec.prompt")}
+          </span>
+        )}
       </label>
       <JsTestRowsEditor
         label="Public test"
@@ -196,6 +217,11 @@ export function JsFunctionFields(props: {
         minRows={1}
         maxRows={MAX_JS_TESTS}
       />
+      {fieldErr("spec.tests") && (
+        <p className="error-text" role="alert">
+          {fieldErr("spec.tests")}
+        </p>
+      )}
       <JsTestRowsEditor
         label="Hidden test"
         note={
@@ -208,8 +234,78 @@ export function JsFunctionFields(props: {
         minRows={0}
         maxRows={MAX_JS_HIDDEN_TESTS}
       />
+      {fieldErr("hiddenTests") && (
+        <p className="error-text" role="alert">
+          {fieldErr("hiddenTests")}
+        </p>
+      )}
     </>
   );
+}
+
+export interface CreateTaskFormInput {
+  taskType: "csv-aggregate" | "js-function";
+  title: string;
+  description: string;
+  criteria: string;
+  csvSpec?: Extract<TaskSpec, { type: "csv-aggregate" }>;
+  jsInput?: {
+    functionName: string;
+    prompt: string;
+    publicTests: JsTestRow[];
+    hiddenTests: JsTestRow[];
+  };
+  asset: string;
+  amount: string;
+  deadline: string;
+}
+
+/** Builds the exact `POST /tasks` request body for either supported task type. */
+export function buildCreateTaskPayload(input: CreateTaskFormInput): CreateTaskRequest {
+  const deadline = new Date(input.deadline).toISOString();
+  if (input.taskType === "js-function") {
+    if (!input.jsInput) throw new Error("js-function fields are required");
+    const built = buildJsFunctionTask(input.jsInput);
+    return {
+      title: input.title,
+      description: input.description,
+      acceptanceCriteria: input.criteria,
+      ...built,
+      constraints: { maxDurationSeconds: 120 },
+      reward: { asset: input.asset, amount: input.amount },
+      deadline,
+    };
+  }
+  if (!input.csvSpec) throw new Error("csv-aggregate spec is required");
+  return {
+    title: input.title,
+    description: input.description,
+    acceptanceCriteria: input.criteria,
+    spec: input.csvSpec,
+    constraints: { maxDurationSeconds: 60 },
+    reward: { asset: input.asset, amount: input.amount },
+    deadline,
+  };
+}
+
+export async function submitCreateTask(
+  payload: CreateTaskRequest,
+  postTask: (body: CreateTaskRequest) => Promise<Task> = createTask,
+): Promise<
+  { ok: true; task: Task } | { ok: false; message: string; fieldErrors: Record<string, string> }
+> {
+  try {
+    const task = await postTask(payload);
+    return { ok: true, task };
+  } catch (err) {
+    const fieldErrors = extractFieldErrors(err);
+    const details = err instanceof ApiError && Array.isArray(err.details) ? err.details : [];
+    const message = [
+      (err as Error).message,
+      ...details.map((d: { path: string; message: string }) => `${d.path}: ${d.message}`),
+    ].join(" · ");
+    return { ok: false, message, fieldErrors };
+  }
 }
 
 const CSV_DEFAULTS = {
@@ -278,6 +374,7 @@ export function CreateTask() {
   const [templateId, setTemplateId] = useState("");
   const [notice, setNotice] = useState<string | null>(null);
   const [error, setError] = useState<string | null>(null);
+  const [fieldErrors, setFieldErrors] = useState<Record<string, string>>({});
   const [busy, setBusy] = useState(false);
 
   const columns = useMemo(() => {
@@ -332,6 +429,8 @@ export function CreateTask() {
 
   const switchTaskType = (next: "csv-aggregate" | "js-function") => {
     setTaskType(next);
+    setFieldErrors({});
+    setError(null);
     // Swap the example wording too, unless the client has edited it.
     const from = next === "js-function" ? CSV_DEFAULTS : JS_DEFAULTS;
     const to = next === "js-function" ? JS_DEFAULTS : CSV_DEFAULTS;
@@ -343,18 +442,29 @@ export function CreateTask() {
   const loadTemplate = () => {
     const t = templates.find((x) => x.id === templateId);
     if (!t) return;
-    if (t.spec.type !== "csv-aggregate")
-      return setError(
-        `Template "${t.title}" is a ${t.taskType} task, which this form cannot edit yet.`,
-      );
     const f = templateToForm(t);
     setTitle(f.title);
     setDescription(f.description);
     setCriteria(f.criteria);
-    setCsv(f.csv);
-    setGroupBy(f.groupBy);
-    setMetrics(f.metrics.length ? f.metrics : metrics);
-    setDecimals(f.decimals);
+    if (t.spec.type === "js-function") {
+      setTaskType("js-function");
+      setFunctionName(t.spec.functionName);
+      setPrompt(t.spec.prompt);
+      setPublicTests(
+        t.spec.tests.map((tc, i) => ({
+          id: `tp-${i + 1}`,
+          args: JSON.stringify(tc.args),
+          expected: JSON.stringify(tc.expected),
+        })),
+      );
+      setHiddenTests([]);
+    } else {
+      setTaskType("csv-aggregate");
+      setCsv(f.csv);
+      setGroupBy(f.groupBy);
+      setMetrics(f.metrics.length ? f.metrics : metrics);
+      setDecimals(f.decimals);
+    }
     setAmount(f.amount);
     setAsset(f.asset);
     setDeadline(
@@ -363,6 +473,7 @@ export function CreateTask() {
         .slice(0, 16),
     );
     setError(null);
+    setFieldErrors({});
     setNotice(`Loaded template "${t.title}". Funding still happens through the normal flow.`);
   };
 
@@ -370,11 +481,17 @@ export function CreateTask() {
     setError(null);
     try {
       const length = Math.max(600, Math.round((new Date(deadline).getTime() - Date.now()) / 1000));
+      const activeSpec =
+        taskType === "js-function"
+          ? jsBuild.ok
+            ? jsBuild.value.spec
+            : buildJsFunctionTask({ functionName, prompt, publicTests, hiddenTests }).spec
+          : spec;
       const saved = await api<TaskTemplate>("POST", "/templates", {
         title,
         description,
         acceptanceCriteria: criteria,
-        spec,
+        spec: activeSpec,
         reward: { asset, amount },
         deadlineLengthSeconds: length,
       });
@@ -397,39 +514,28 @@ export function CreateTask() {
     e.preventDefault();
     setBusy(true);
     setError(null);
+    setFieldErrors({});
     try {
-      const body =
-        taskType === "js-function"
-          ? {
-              title,
-              description,
-              acceptanceCriteria: criteria,
-              ...(jsBuild.ok
-                ? jsBuild.value
-                : buildJsFunctionTask({ functionName, prompt, publicTests, hiddenTests })),
-              // Code tasks need time for a model round-trip (see agent docs).
-              constraints: { maxDurationSeconds: 120 },
-              reward: { asset, amount },
-              deadline: new Date(deadline).toISOString(),
-            }
-          : {
-              title,
-              description,
-              acceptanceCriteria: criteria,
-              spec,
-              reward: { asset, amount },
-              deadline: new Date(deadline).toISOString(),
-            };
-      const task = await api<Task>("POST", "/tasks", body);
-      navigate(`/tasks/${task.id}`);
+      const body = buildCreateTaskPayload({
+        taskType,
+        title,
+        description,
+        criteria,
+        csvSpec: spec,
+        jsInput: { functionName, prompt, publicTests, hiddenTests },
+        asset,
+        amount,
+        deadline,
+      });
+      const res = await submitCreateTask(body);
+      if (res.ok) {
+        navigate(`/tasks/${res.task.id}`);
+      } else {
+        setFieldErrors(res.fieldErrors);
+        setError(res.message);
+      }
     } catch (err) {
-      const details = err instanceof ApiError && Array.isArray(err.details) ? err.details : [];
-      setError(
-        [
-          (err as Error).message,
-          ...details.map((d: { path: string; message: string }) => `${d.path}: ${d.message}`),
-        ].join(" · "),
-      );
+      setError((err as Error).message);
     } finally {
       setBusy(false);
     }
@@ -474,6 +580,11 @@ export function CreateTask() {
             minLength={3}
             maxLength={120}
           />
+          {fieldErrors.title && (
+            <span className="error-text" role="alert">
+              {fieldErrors.title}
+            </span>
+          )}
         </label>
         <label>
           Description
@@ -484,6 +595,11 @@ export function CreateTask() {
             maxLength={4000}
             rows={3}
           />
+          {fieldErrors.description && (
+            <span className="error-text" role="alert">
+              {fieldErrors.description}
+            </span>
+          )}
         </label>
         <label>
           Acceptance criteria
@@ -494,6 +610,11 @@ export function CreateTask() {
             maxLength={4000}
             rows={2}
           />
+          {fieldErrors.acceptanceCriteria && (
+            <span className="error-text" role="alert">
+              {fieldErrors.acceptanceCriteria}
+            </span>
+          )}
         </label>
         <fieldset>
           <legend>Task: {taskType}</legend>
@@ -518,6 +639,7 @@ export function CreateTask() {
                 setPublicTests={setPublicTests}
                 hiddenTests={hiddenTests}
                 setHiddenTests={setHiddenTests}
+                fieldErrors={fieldErrors}
               />
               {!jsBuild.ok && <p className="error-text">{jsBuild.error}</p>}
             </>
@@ -639,6 +761,11 @@ export function CreateTask() {
               required
               pattern="\d+(\.\d{1,7})?"
             />
+            {fieldErrors["reward.amount"] && (
+              <span className="error-text" role="alert">
+                {fieldErrors["reward.amount"]}
+              </span>
+            )}
           </label>
           <label>
             Asset
@@ -647,6 +774,11 @@ export function CreateTask() {
                 <option key={a.code}>{a.code}</option>
               ))}
             </select>
+            {fieldErrors["reward.asset"] && (
+              <span className="error-text" role="alert">
+                {fieldErrors["reward.asset"]}
+              </span>
+            )}
           </label>
           <label>
             Submission deadline
@@ -656,6 +788,11 @@ export function CreateTask() {
               onChange={(e) => setDeadline(e.target.value)}
               required
             />
+            {fieldErrors.deadline && (
+              <span className="error-text" role="alert">
+                {fieldErrors.deadline}
+              </span>
+            )}
           </label>
         </div>
         {asset === "USDC" && (

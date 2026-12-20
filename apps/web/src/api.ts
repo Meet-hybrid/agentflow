@@ -1,4 +1,4 @@
-import type { Artifact, JsTestCase, TaskSpec } from "@agentflow/shared";
+import type { Artifact, CreateTaskRequest, JsTestCase, TaskSpec } from "@agentflow/shared";
 
 export type { Artifact };
 
@@ -228,6 +228,40 @@ export async function downloadArtifact(taskId: string, artifact: Artifact): Prom
   link.click();
   link.remove();
   setTimeout(() => URL.revokeObjectURL(url), 1000);
+}
+
+export function createTask(body: CreateTaskRequest): Promise<Task> {
+  return api<Task>("POST", "/tasks", body);
+}
+
+/**
+ * Extracts per-field error messages from an `ApiError` carrying Zod issue
+ * details (`[{ path, message }]`), mapping both exact paths (e.g. `title`,
+ * `spec.functionName`) and parent array paths (e.g. `spec.tests.0.args` -> `spec.tests`).
+ */
+export function extractFieldErrors(err: unknown): Record<string, string> {
+  if (!(err instanceof ApiError) || !Array.isArray(err.details)) return {};
+  const map: Record<string, string[]> = {};
+  const add = (key: string, msg: string) => {
+    if (!key) return;
+    const list = map[key] ?? [];
+    if (!list.includes(msg)) list.push(msg);
+    map[key] = list;
+  };
+  for (const raw of err.details) {
+    if (!raw || typeof raw !== "object") continue;
+    const path =
+      typeof (raw as { path?: unknown }).path === "string" ? (raw as { path: string }).path : "";
+    const message =
+      typeof (raw as { message?: unknown }).message === "string"
+        ? (raw as { message: string }).message
+        : "";
+    if (!path || !message) continue;
+    add(path, message);
+    const arrayParent = path.match(/^([^.]+\.[^.]+)\.\d+/)?.[1];
+    if (arrayParent) add(arrayParent, message);
+  }
+  return Object.fromEntries(Object.entries(map).map(([k, msgs]) => [k, msgs.join(" · ")]));
 }
 
 export interface TaskTemplate {
