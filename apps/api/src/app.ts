@@ -24,6 +24,7 @@ import {
   taskTemplateRequest,
   tokenRequest,
   updateAgentRequest,
+  updateTaskRequest,
   updateTaskTemplateRequest,
   uuid,
 } from "@agentflow/shared";
@@ -99,6 +100,7 @@ import {
   startTask,
   taskHistory,
   taskView,
+  updateDraft,
 } from "./services/tasks.ts";
 import {
   createTemplate,
@@ -561,6 +563,18 @@ export function buildApp({ config, db, chain }: AppDeps) {
     if (task.status === "draft" && !(who?.kind === "user" && who.id === task.client_id))
       throw notFound("task");
     return taskView(config, task, { includeSpec: true, viewer: who });
+  });
+
+  app.patch("/tasks/:id", async (req) => {
+    const client = user(req);
+    const task = await updateDraft(
+      db,
+      config,
+      client,
+      parse(idParams, req.params).id,
+      parse(updateTaskRequest, req.body),
+    );
+    return taskView(config, task, { includeSpec: true, viewer: client });
   });
 
   app.get("/tasks/:id/history", async (req) => {

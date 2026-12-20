@@ -16,6 +16,8 @@ import {
   type TaskStatus,
   type TaskType,
   type taskListQuery,
+  createTaskRequest,
+  type UpdateTaskRequest,
 } from "@agentflow/shared";
 import { runJsFunctionTestsIsolated } from "@agentflow/shared/js-function-runner";
 import { fromBaseUnits, toBaseUnits } from "@agentflow/stellar";
@@ -53,11 +55,13 @@ export interface TaskRow {
   submitted_at: Date | null;
   created_at: Date;
   updated_at: Date;
+  updated_at_token?: string;
 }
 
 export const TASK_SELECT = `
   select t.*, u.stellar_address as client_address, a.name as assigned_agent_name,
-         a.operator_id as assigned_agent_operator_id
+         a.operator_id as assigned_agent_operator_id,
+         to_char(t.updated_at at time zone 'UTC', 'YYYY-MM-DD"T"HH24:MI:SS.US"Z"') as updated_at_token
   from tasks t
   join users u on u.id = t.client_id
   left join agents a on a.id = t.assigned_agent_id`;
@@ -115,7 +119,7 @@ export function taskView(
     submittedAt: row.submitted_at?.toISOString() ?? null,
     escrow: { contractId: config.ESCROW_CONTRACT_ID, network: config.STELLAR_NETWORK_PASSPHRASE },
     createdAt: row.created_at.toISOString(),
-    updatedAt: row.updated_at.toISOString(),
+    updatedAt: row.updated_at_token ?? row.updated_at.toISOString(),
   };
 }
 
@@ -239,6 +243,120 @@ export async function createTask(
       to: "draft",
     });
     return getTask(tx, id);
+  });
+}
+
+export async function updateDraft(
+  db: Db,
+  config: Config,
+  user: UserPrincipal,
+  taskId: string,
+  patch: UpdateTaskRequest,
+) {
+  return withTx(db, async (tx) => {
+    const task = await lockTask(tx, taskId);
+    if (task.client_id !== user.id) throw notFound("task");
+    if (task.status !== "draft") throw conflict("INVALID_STATE", "only drafts can be edited");
+    if (patch.updatedAt !== task.updated_at_token) {
+      throw conflict("DRAFT_STALE", "this draft changed since it was loaded; reload before saving");
+    }
+    const activeFunding = await tx.query(
+      `select 1 from chain_ops where task_id = $1 and action = 'fund'
+         and status in ('submitted', 'confirmed') limit 1`,
+      [task.id],
+    );
+    if (activeFunding.rowCount) {
+      throw conflict("TX_IN_FLIGHT", "a funding transaction is already submitted for this draft");
+    }
+
+    const currentAsset = assetFor(config, task.asset_code);
+    const hiddenTests = jsHiddenTestsSchema.safeParse(task.hidden_tests);
+    const merged = createTaskRequest.safeParse({
+      title: patch.title ?? task.title,
+      description: patch.description ?? task.description,
+      acceptanceCriteria: patch.acceptanceCriteria ?? task.acceptance_criteria,
+      spec: patch.spec ?? task.spec,
+      ...(patch.hiddenTests !== undefined
+        ? { hiddenTests: patch.hiddenTests }
+        : hiddenTests.success && hiddenTests.data.length
+          ? { hiddenTests: hiddenTests.data }
+          : {}),
+      reward: {
+        asset: patch.reward?.asset ?? task.asset_code,
+        amount:
+          patch.reward?.amount ??
+          fromBaseUnits(BigInt(task.amount), currentAsset.decimals),
+      },
+      deadline: patch.deadline ?? task.deadline.toISOString(),
+      constraints: patch.constraints ?? { maxDurationSeconds: task.max_duration_seconds },
+    });
+    if (!merged.success) {
+      throw badRequest(
+        "invalid merged task draft",
+        merged.error.issues.map((issue) => ({
+          path: issue.path.join("."),
+          message: issue.message,
+        })),
+      );
+    }
+    const value = merged.data;
+    const asset = assetFor(config, value.reward.asset);
+    let amount: bigint;
+    try {
+      amount = toBaseUnits(value.reward.amount, asset.decimals);
+    } catch (error) {
+      throw badRequest((error as Error).message);
+    }
+    const deadline = new Date(value.deadline);
+    if (deadline.getTime() < Date.now() + 10 * 60_000) {
+      throw badRequest("deadline must be at least 10 minutes away");
+    }
+    if (deadline.getTime() > Date.now() + 89 * 86_400_000) {
+      throw badRequest("deadline must be within 89 days");
+    }
+    if (value.spec.type === "csv-aggregate") {
+      try {
+        runCsvAggregate(value.spec);
+      } catch (error) {
+        throw badRequest(`task input is not executable: ${(error as Error).message}`);
+      }
+    }
+    const specSha256 = await hashJson(value.spec);
+    await tx.query(
+      `update tasks set title=$2, description=$3, acceptance_criteria=$4, task_type=$5,
+         spec=$6, hidden_tests=$7, spec_sha256=$8, asset_code=$9, asset_contract=$10,
+         amount=$11, deadline=$12, max_duration_seconds=$13,
+         updated_at=greatest(clock_timestamp(), $14::timestamptz + interval '1 microsecond')
+       where id=$1 and updated_at=$14::timestamptz`,
+      [
+        task.id,
+        value.title,
+        value.description,
+        value.acceptanceCriteria,
+        value.spec.type,
+        JSON.stringify(value.spec),
+        value.hiddenTests?.length ? JSON.stringify(value.hiddenTests) : null,
+        specSha256,
+        asset.code,
+        asset.contractId,
+        amount.toString(),
+        deadline,
+        value.constraints.maxDurationSeconds,
+        patch.updatedAt,
+      ],
+    );
+    await tx.query(
+      "update chain_ops set status='superseded', updated_at=now() where task_id=$1 and status='prepared'",
+      [task.id],
+    );
+    await recordEvent(tx, {
+      taskId: task.id,
+      actor: { type: "user", id: user.id },
+      action: "edit_draft",
+      from: "draft",
+      to: "draft",
+    });
+    return getTask(tx, task.id);
   });
 }
 

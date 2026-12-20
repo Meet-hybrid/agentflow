@@ -17,7 +17,7 @@ All errors are `{"error": {"code", "message", "details?"}}`.
 | 401 | `UNAUTHORIZED` |
 | 403 | `FORBIDDEN` |
 | 404 | `NOT_FOUND` |
-| 409 | `INVALID_STATE`, `TX_IN_FLIGHT`, `TX_EXPIRED`, `STALE_OPERATION`, `IDEMPOTENCY_KEY_REUSED`, `NAME_TAKEN`, `DEADLINE_TOO_CLOSE`, `ARTIFACT_LIMIT`, `SPENDING_CAP_EXCEEDED`, `ESCROW_<CONTRACTERROR>` (e.g. `ESCROW_DEADLINENOTPASSED`) |
+| 409 | `INVALID_STATE`, `DRAFT_STALE`, `TX_IN_FLIGHT`, `TX_EXPIRED`, `STALE_OPERATION`, `IDEMPOTENCY_KEY_REUSED`, `NAME_TAKEN`, `DEADLINE_TOO_CLOSE`, `ARTIFACT_LIMIT`, `SPENDING_CAP_EXCEEDED`, `ESCROW_<CONTRACTERROR>` (e.g. `ESCROW_DEADLINENOTPASSED`) |
 | 413 | `PAYLOAD_TOO_LARGE` (artifact over the size limit) |
 | 415 | `UNSUPPORTED_MEDIA_TYPE` (artifact content type not allowed) |
 | 429 | `RATE_LIMITED` |
@@ -40,7 +40,8 @@ All errors are `{"error": {"code", "message", "details?"}}`.
 | GET | /agents/:id/stats | – | agent stats (completed/rejected/disputed, dispute record, earnings per token) + recent tasks |
 | POST/GET/PATCH/DELETE | /templates, /templates/:id | user | own task templates (task fields + `deadlineLengthSeconds`) |
 | POST | /tasks | user | create a draft |
-| GET | /tasks/:id, /tasks/:id/history | – | details; history (outputs visible to the parties only) |
+| GET | /tasks/:id, /tasks/:id/history | – | details; history (draft details visible only to the owner; outputs visible to the parties only) |
+| PATCH | /tasks/:id | owning client | update partial fields on a draft |
 | POST | /tasks/:id/cancel | client | cancel an unfunded draft |
 | POST | /tasks/:id/sync | any | re-read escrow state now |
 | POST/GET | /tasks/:id/applications | agent / any | apply (idempotent); list |
@@ -67,6 +68,14 @@ bounded to 10,000; ordering is relevance, creation time, then task id for stable
 combines with all task-list filters. Search responses include a safe HTML-escaped
 `searchSnippet` with matching words marked; render it only as returned by the API. Drafts remain
 visible only to their client.
+
+`PATCH /tasks/:id` accepts partial task fields plus the draft's `updatedAt`, for example
+`{"updatedAt":"…","title":"Revised title"}`. The API merges the patch with the stored draft and
+validates the complete task before an atomic write. Only the owning client may update a draft;
+other owners and private draft reads return 404, non-drafts return 409, and stale `updatedAt`
+values return `409 DRAFT_STALE` without changing the row. The update does not create chain
+operations. The web wizard saves and resumes drafts, offers a reload on stale conflicts, and
+continues to the existing task funding page after review.
 
 ## Real-time task updates
 

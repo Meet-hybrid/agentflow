@@ -19,6 +19,7 @@ import {
   taskTemplateRequest,
   tokenRequest,
   updateAgentRequest,
+  updateTaskRequest,
   updateTaskTemplateRequest,
 } from "@agentflow/shared";
 import { z } from "zod";
@@ -151,6 +152,13 @@ const routes: [string, string, string, Auth, z.ZodType?, QueryParam[]?][] = [
     "Create a draft task; js-function tasks may include client-only hiddenTests that agents never see",
     "user",
     createTaskRequest,
+  ],
+  [
+    "patch",
+    "/tasks/{id}",
+    "Edit an owned draft with full merged validation and an updatedAt concurrency check; stale saves return 409",
+    "user",
+    updateTaskRequest,
   ],
   ["get", "/spending-caps", "List per-asset client spending caps, usage and remaining amounts", "user"],
   [

@@ -32,6 +32,7 @@ export function Dashboard() {
         {tasks.data?.map((t) => (
           <li key={t.id}>
             <Link to={`/tasks/${t.id}`}>{t.title}</Link>
+            {t.status === "draft" && <Link to={`/tasks/new?draft=${encodeURIComponent(t.id)}`}>Edit draft</Link>}
             <span>
               {t.reward.amount} {t.reward.asset} <StatusBadge status={t.status} />
             </span>

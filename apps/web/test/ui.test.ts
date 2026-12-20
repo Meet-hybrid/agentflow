@@ -1,5 +1,5 @@
 import { describe, expect, it } from "vitest";
-import { parseSseFrames } from "../src/api.ts";
+import { ApiError, parseSseFrames } from "../src/api.ts";
 import { explorer, short } from "../src/components/ui.tsx";
 import {
   readPendingChainOps,
@@ -62,7 +62,6 @@ describe("marketplace filters (#86)", () => {
 });
 
 import { profileState } from "../src/pages/AgentProfile.tsx";
-
 describe("agent profile states (#89)", () => {
   const data = { agent: {}, stats: {}, recentTasks: [] } as never;
   it("covers loading, error, empty and ready", () => {
@@ -79,7 +78,15 @@ describe("agent profile states (#89)", () => {
   });
 });
 
-import { templateToForm } from "../src/pages/CreateTask.tsx";
+import {
+  draftResumePath,
+  draftSaveTarget,
+  fundingHandoffPath,
+  isStaleDraftConflict,
+  TASK_CREATION_STEPS,
+  templateToForm,
+  validateCreationStep,
+} from "../src/pages/CreateTask.tsx";
 
 describe("loading a template into the form (#92)", () => {
   it("fills the form and sets the deadline from the stored length", () => {
@@ -111,6 +118,50 @@ describe("loading a template into the form (#92)", () => {
     expect(f.metrics).toEqual([{ id: "m1", column: "amount", op: "sum" }]);
     expect(f.amount).toBe("12.5");
     expect(f.deadline.getTime()).toBe(now + 86_400_000);
+  });
+
+  describe("draft creation wizard (#130)", () => {
+    const now = Date.UTC(2026, 11, 19, 12, 0, 0);
+    const values = {
+      title: "Create a report",
+      description: "Summarize records.",
+      acceptanceCriteria: "Output is accurate.",
+      spec: {
+        type: "csv-aggregate" as const,
+        version: 1 as const,
+        csv: "region,value\neu,2\n",
+        groupBy: "region",
+        metrics: [{ column: "value", op: "sum" as const }],
+        decimals: 2,
+      },
+      reward: { asset: "XLM", amount: "1.0000001" },
+      deadline: new Date(now + 3_600_000).toISOString(),
+    };
+    it("validates the ordered basics, specification, and reward steps", () => {
+      expect(TASK_CREATION_STEPS).toHaveLength(4);
+      expect(validateCreationStep(0, { ...values, title: "" }, now)).toHaveLength(1);
+      expect(validateCreationStep(0, values, now)).toEqual([]);
+      expect(validateCreationStep(1, values, now)).toEqual([]);
+      expect(validateCreationStep(2, values, now)).toEqual([]);
+      expect(validateCreationStep(2, { ...values, reward: { ...values.reward, amount: "1.12345678" } }, now)).toHaveLength(1);
+    });
+
+    it("builds save, resume, conflict-reload, and funding handoff routes", () => {
+      expect(draftSaveTarget(null, null)).toEqual({
+        method: "POST",
+        path: "/tasks",
+        updatedAt: null,
+      });
+      expect(draftSaveTarget("draft-1", "2026-01-01T00:00:00.000000Z")).toEqual({
+        method: "PATCH",
+        path: "/tasks/draft-1",
+        updatedAt: "2026-01-01T00:00:00.000000Z",
+      });
+      expect(draftResumePath("draft-1")).toBe("/tasks/draft-1");
+      expect(fundingHandoffPath("draft-1")).toBe("/tasks/draft-1");
+      expect(isStaleDraftConflict(new ApiError(409, "DRAFT_STALE", "stale"))).toBe(true);
+      expect(isStaleDraftConflict(new Error("network"))).toBe(false);
+    });
   });
 });
 

@@ -5,14 +5,18 @@ import {
   type JsTestCase,
   jsFunctionSpecSchema,
   jsHiddenTestsSchema,
+  createTaskRequest,
+  taskBasicsSchema,
+  taskRewardDeadlineSchema,
+  taskSpecSchema,
   MAX_CSV_BYTES,
   MAX_JS_HIDDEN_TESTS,
   MAX_JS_TESTS,
   parseCsv,
   runCsvAggregate,
 } from "@agentflow/shared";
-import { type FormEvent, useEffect, useMemo, useState } from "react";
-import { useNavigate } from "react-router";
+import { type FormEvent, useCallback, useEffect, useMemo, useRef, useState } from "react";
+import { useNavigate, useSearchParams } from "react-router";
 import { ApiError, api, type Task, type TaskTemplate } from "../api.ts";
 import { ErrorBox } from "../components/ui.tsx";
 import { useSession } from "../session.tsx";
@@ -223,6 +227,76 @@ const JS_DEFAULTS = {
   criteria: "The function must pass the public tests and any hidden tests run by the platform.",
 };
 
+export const TASK_CREATION_STEPS = [
+  "Basics",
+  "Task type and specification",
+  "Reward and deadline",
+  "Review",
+] as const;
+
+export function draftEditorPath(id: string) {
+  return `/tasks/new?draft=${encodeURIComponent(id)}`;
+}
+
+export function draftResumePath(id: string) {
+  return `/tasks/${encodeURIComponent(id)}`;
+}
+
+export function fundingHandoffPath(id: string) {
+  return `/tasks/${encodeURIComponent(id)}`;
+}
+
+export function draftSaveTarget(id: string | null, updatedAt: string | null) {
+  return id
+    ? { method: "PATCH", path: draftResumePath(id), updatedAt }
+    : { method: "POST", path: "/tasks", updatedAt: null };
+}
+
+export function isStaleDraftConflict(error: unknown) {
+  return error instanceof ApiError && error.code === "DRAFT_STALE";
+}
+
+export function validateCreationStep(
+  step: number,
+  values: {
+    title: string;
+    description: string;
+    acceptanceCriteria: string;
+    spec: unknown;
+    reward: { asset: string; amount: string };
+    deadline: string;
+  },
+  now = Date.now(),
+) {
+  const result =
+    step === 0
+      ? taskBasicsSchema.safeParse({
+          title: values.title,
+          description: values.description,
+          acceptanceCriteria: values.acceptanceCriteria,
+        })
+      : step === 1
+        ? taskSpecSchema.safeParse(values.spec)
+        : step === 2
+          ? taskRewardDeadlineSchema.safeParse({
+              reward: values.reward,
+              deadline: Number.isNaN(new Date(values.deadline).getTime())
+                ? values.deadline
+                : new Date(values.deadline).toISOString(),
+            })
+          : null;
+  if (result && !result.success) {
+    return result.error.issues.map((issue) => `${issue.path.join(".")}: ${issue.message}`);
+  }
+  if (step === 2) {
+    const time = new Date(values.deadline).getTime();
+    if (time < now + 10 * 60_000 || time > now + 89 * 86_400_000) {
+      return ["Deadline must be at least 10 minutes away and within 89 days."];
+    }
+  }
+  return [];
+}
+
 function defaultDeadline() {
   const d = new Date(Date.now() + 3 * 86_400_000);
   d.setSeconds(0, 0);
@@ -249,6 +323,14 @@ export function templateToForm(t: TaskTemplate, now = Date.now()) {
 export function CreateTask() {
   const { config, me } = useSession();
   const navigate = useNavigate();
+  const [searchParams, setSearchParams] = useSearchParams();
+  const initialDraftId = searchParams.get("draft");
+  const loadedDraft = useRef<string | null>(null);
+  const [draftId, setDraftId] = useState<string | null>(initialDraftId);
+  const [updatedAt, setUpdatedAt] = useState<string | null>(null);
+  const [step, setStep] = useState(0);
+  const [loadingDraft, setLoadingDraft] = useState(Boolean(initialDraftId));
+  const [staleDraft, setStaleDraft] = useState(false);
   const [taskType, setTaskType] = useState<"csv-aggregate" | "js-function">("csv-aggregate");
   const [title, setTitle] = useState(CSV_DEFAULTS.title);
   const [description, setDescription] = useState(CSV_DEFAULTS.description);
@@ -324,11 +406,95 @@ export function CreateTask() {
     }
   }, [functionName, prompt, publicTests, hiddenTests]);
 
+  const applyDraft = useCallback((task: Task) => {
+    if (!task.spec) throw new Error("The draft did not include its task specification.");
+    setTitle(task.title);
+    setDescription(task.description);
+    setCriteria(task.acceptanceCriteria);
+    setTaskType(task.spec.type);
+    setAmount(task.reward.amount);
+    setAsset(task.reward.asset);
+    const deadlineValue = new Date(task.deadline);
+    setDeadline(
+      new Date(deadlineValue.getTime() - deadlineValue.getTimezoneOffset() * 60_000)
+        .toISOString()
+        .slice(0, 16),
+    );
+    if (task.spec.type === "csv-aggregate") {
+      setCsv(task.spec.csv);
+      setGroupBy(task.spec.groupBy);
+      setMetrics(
+        task.spec.metrics.map((metric, index) => ({
+          id: `metric-${index}`,
+          column: metric.column,
+          op: metric.op,
+        })),
+      );
+      setDecimals(task.spec.decimals);
+    } else {
+      setFunctionName(task.spec.functionName);
+      setPrompt(task.spec.prompt);
+      setPublicTests(
+        task.spec.tests.map((test, index) => ({
+          id: `public-${index}`,
+          args: JSON.stringify(test.args),
+          expected: JSON.stringify(test.expected),
+        })),
+      );
+      setHiddenTests(
+        (task.hiddenTests ?? []).map((test, index) => ({
+          id: `hidden-${index}`,
+          args: JSON.stringify(test.args),
+          expected: JSON.stringify(test.expected),
+        })),
+      );
+    }
+    setDraftId(task.id);
+    setUpdatedAt(task.updatedAt);
+    setStaleDraft(false);
+    setError(null);
+  }, []);
+
+  useEffect(() => {
+    if (!me || !initialDraftId || loadedDraft.current === initialDraftId) return;
+    loadedDraft.current = initialDraftId;
+    let active = true;
+    setLoadingDraft(true);
+    api<Task>("GET", draftResumePath(initialDraftId))
+      .then((task) => {
+        if (!active) return;
+        if (task.status !== "draft") throw new Error("Only an unfunded draft can be resumed.");
+        applyDraft(task);
+      })
+      .catch((err) => {
+        if (active) setError((err as Error).message);
+      })
+      .finally(() => {
+        if (active) setLoadingDraft(false);
+      });
+    return () => {
+      active = false;
+    };
+  }, [initialDraftId, me?.user.id, applyDraft]);
+
   useEffect(() => {
     if (me) api<TaskTemplate[]>("GET", "/templates").then(setTemplates, () => {});
   }, [me]);
 
   if (!me) return <p>Connect your wallet to post a task.</p>;
+  if (loadingDraft)
+    return (
+      <section>
+        <p role="status">Loading saved draft…</p>
+      </section>
+    );
+  if (initialDraftId && !updatedAt && !loadingDraft)
+    return (
+      <section>
+        <h1>Resume draft</h1>
+        {error && <ErrorBox message={error} />}
+      </section>
+    );
 
   const switchTaskType = (next: "csv-aggregate" | "js-function") => {
     setTaskType(next);
@@ -375,6 +541,7 @@ export function CreateTask() {
         description,
         acceptanceCriteria: criteria,
         spec,
+        hiddenTests: [],
         reward: { asset, amount },
         deadlineLengthSeconds: length,
       });
@@ -393,37 +560,87 @@ export function CreateTask() {
     setCsv(await file.text());
   };
 
-  const submit = async (e: FormEvent) => {
-    e.preventDefault();
+  const taskPayload = () => {
+    const body =
+      taskType === "js-function"
+        ? {
+            title,
+            description,
+            acceptanceCriteria: criteria,
+            ...(jsBuild.ok
+              ? jsBuild.value
+              : buildJsFunctionTask({ functionName, prompt, publicTests, hiddenTests })),
+            constraints: { maxDurationSeconds: 120 },
+            reward: { asset, amount },
+            deadline: new Date(deadline).toISOString(),
+          }
+        : {
+            title,
+            description,
+            acceptanceCriteria: criteria,
+            spec,
+            reward: { asset, amount },
+            deadline: new Date(deadline).toISOString(),
+          };
+    const parsed = createTaskRequest.safeParse(body);
+    if (!parsed.success) {
+      throw new Error(
+        parsed.error.issues.map((issue) => `${issue.path.join(".")}: ${issue.message}`).join(" · "),
+      );
+    }
+    return parsed.data;
+  };
+
+  const validateStep = () => {
+    if (step === 1 && taskType === "js-function" && !jsBuild.ok) {
+      setError(jsBuild.error);
+      return false;
+    }
+    const problems = validateCreationStep(
+      step,
+      {
+        title,
+        description,
+        acceptanceCriteria: criteria,
+        spec: taskType === "js-function" && jsBuild.ok ? jsBuild.value.spec : spec,
+        reward: { asset, amount },
+        deadline,
+      },
+    );
+    setError(problems.length ? problems.join(" · ") : null);
+    return problems.length === 0;
+  };
+
+  const advance = (event: FormEvent) => {
+    event.preventDefault();
+    if (validateStep()) setStep((current) => Math.min(current + 1, 3));
+  };
+
+  const persistDraft = async (finish: boolean) => {
     setBusy(true);
     setError(null);
+    setStaleDraft(false);
     try {
-      const body =
-        taskType === "js-function"
-          ? {
-              title,
-              description,
-              acceptanceCriteria: criteria,
-              ...(jsBuild.ok
-                ? jsBuild.value
-                : buildJsFunctionTask({ functionName, prompt, publicTests, hiddenTests })),
-              // Code tasks need time for a model round-trip (see agent docs).
-              constraints: { maxDurationSeconds: 120 },
-              reward: { asset, amount },
-              deadline: new Date(deadline).toISOString(),
-            }
-          : {
-              title,
-              description,
-              acceptanceCriteria: criteria,
-              spec,
-              reward: { asset, amount },
-              deadline: new Date(deadline).toISOString(),
-            };
-      const task = await api<Task>("POST", "/tasks", body);
-      navigate(`/tasks/${task.id}`);
+      const body = taskPayload();
+      const target = draftSaveTarget(draftId, updatedAt);
+      const task = await api<Task>(
+        target.method,
+        target.path,
+        draftId ? { ...body, updatedAt: target.updatedAt } : body,
+      );
+      setDraftId(task.id);
+      setUpdatedAt(task.updatedAt);
+      loadedDraft.current = task.id;
+      if (!draftId) {
+        const next = new URLSearchParams(searchParams);
+        next.set("draft", task.id);
+        setSearchParams(next, { replace: true });
+      }
+      setNotice(finish ? "Draft saved. Continue to the funding handoff." : "Draft saved. You can resume it later.");
+      if (finish) navigate(fundingHandoffPath(task.id));
     } catch (err) {
       const details = err instanceof ApiError && Array.isArray(err.details) ? err.details : [];
+      if (isStaleDraftConflict(err)) setStaleDraft(true);
       setError(
         [
           (err as Error).message,
@@ -432,6 +649,27 @@ export function CreateTask() {
       );
     } finally {
       setBusy(false);
+    }
+  };
+
+  const saveDraft = () => void persistDraft(false);
+  const submit = (event: FormEvent) => {
+    event.preventDefault();
+    void persistDraft(true);
+  };
+  const reloadLatestDraft = async () => {
+    if (!draftId) return;
+    setLoadingDraft(true);
+    try {
+      const task = await api<Task>("GET", draftResumePath(draftId));
+      if (task.status !== "draft") throw new Error("This task is no longer an editable draft.");
+      applyDraft(task);
+      setStep(0);
+      setNotice("Loaded the latest saved draft.");
+    } catch (err) {
+      setError((err as Error).message);
+    } finally {
+      setLoadingDraft(false);
     }
   };
 
@@ -464,7 +702,10 @@ export function CreateTask() {
         </button>
       </div>
       {notice && <p className="notice">{notice}</p>}
-      <form onSubmit={submit} className="form">
+      <form onSubmit={step === 3 ? submit : advance} className="form">
+        <h2>Step {step + 1} of 4: {TASK_CREATION_STEPS[step]}</h2>
+        {step === 0 && (
+          <>
         <label>
           Title
           <input
@@ -495,6 +736,9 @@ export function CreateTask() {
             rows={2}
           />
         </label>
+          </>
+        )}
+        {step === 1 && (
         <fieldset>
           <legend>Task: {taskType}</legend>
           <label>
@@ -629,6 +873,9 @@ export function CreateTask() {
             </>
           )}
         </fieldset>
+        )}
+        {step === 2 && (
+          <>
         <div className="row">
           <label>
             Reward
@@ -665,13 +912,83 @@ export function CreateTask() {
             and Stellar Asset Contract in the testnet deployment configuration before adding funds.
           </p>
         )}
+          </>
+        )}
+        {step === 3 && (
+          <section className="panel">
+            <h3>Review task</h3>
+            <dl className="meta">
+              <div><dt>Title</dt><dd>{title}</dd></div>
+              <div><dt>Description</dt><dd>{description}</dd></div>
+              <div><dt>Acceptance criteria</dt><dd>{criteria}</dd></div>
+              <div><dt>Task type</dt><dd>{taskType}</dd></div>
+              <div><dt>Reward</dt><dd>{amount} {asset}</dd></div>
+              <div><dt>Deadline</dt><dd>{new Date(deadline).toLocaleString()}</dd></div>
+              <div><dt>Maximum run time</dt><dd>{taskType === "js-function" ? 120 : 60} seconds</dd></div>
+            </dl>
+            <details>
+              <summary>Full task specification</summary>
+              <pre className="mono">
+                {JSON.stringify(
+                  taskType === "js-function" && jsBuild.ok
+                    ? { ...jsBuild.value, hiddenTests: jsBuild.value.hiddenTests ?? [] }
+                    : spec,
+                  null,
+                  2,
+                )}
+              </pre>
+            </details>
+            <p>
+              After saving, the task detail page hands off to the existing wallet funding flow.
+              Funding is not prepared while editing this draft.
+            </p>
+          </section>
+        )}
         {error && <ErrorBox message={error} />}
-        <button
-          type="submit"
-          disabled={busy || (taskType === "csv-aggregate" ? !preview.ok : !jsBuild.ok)}
-        >
-          {busy ? "Creating…" : "Create draft"}
-        </button>
+        {staleDraft && (
+          <div className="alert error">
+            This draft has a newer saved version. Reload it before continuing.
+            <button type="button" className="ghost" onClick={() => void reloadLatestDraft()}>
+              Reload latest draft
+            </button>
+          </div>
+        )}
+        <div className="btns">
+          {step > 0 && (
+            <button type="button" className="ghost" onClick={() => setStep(step - 1)} disabled={busy}>
+              Back
+            </button>
+          )}
+          <button type="button" className="ghost" onClick={saveDraft} disabled={busy || loadingDraft}>
+            {busy ? "Saving…" : "Save draft"}
+          </button>
+          {draftId && (
+            <button
+              type="button"
+              className="ghost"
+              onClick={() =>
+                api("POST", `/tasks/${draftId}/cancel`)
+                  .then(() => navigate("/dashboard"))
+                  .catch((err) => setError((err as Error).message))
+              }
+              disabled={busy}
+            >
+              Cancel draft
+            </button>
+          )}
+          {step < 3 ? (
+            <button type="submit" disabled={busy || loadingDraft}>
+              Continue
+            </button>
+          ) : (
+            <button
+              type="submit"
+              disabled={busy || (taskType === "csv-aggregate" ? !preview.ok : !jsBuild.ok)}
+            >
+              {busy ? "Saving…" : "Save and continue to funding"}
+            </button>
+          )}
+        </div>
       </form>
     </section>
   );

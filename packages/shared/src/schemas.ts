@@ -116,6 +116,21 @@ export const createTaskRequest = createTaskFields.refine(
 );
 export type CreateTaskRequest = z.infer<typeof createTaskRequest>;
 
+export const taskBasicsSchema = createTaskFields.pick({
+  title: true,
+  description: true,
+  acceptanceCriteria: true,
+});
+export const taskRewardDeadlineSchema = createTaskFields.pick({ reward: true, deadline: true });
+export const updateTaskRequest = createTaskFields
+  .partial()
+  .extend({ updatedAt: z.iso.datetime({ offset: true }) })
+  .refine(
+    (request) => Object.keys(request).some((key) => key !== "updatedAt"),
+    "at least one task field must be updated",
+  );
+export type UpdateTaskRequest = z.infer<typeof updateTaskRequest>;
+
 /**
  * A reusable task template (#92): the task-creation fields, validated by the
  * same schemas, with the deadline stored as a length from creation time.
