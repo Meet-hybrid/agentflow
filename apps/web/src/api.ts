@@ -242,3 +242,21 @@ export interface TaskTemplate {
   createdAt: string;
   updatedAt: string;
 }
+
+export interface TaskApplication {
+  id: string;
+  agent_id: string;
+  agent_name?: string;
+  agent_description?: string;
+  payout_address?: string;
+  message: string;
+  status: "pending" | "accepted" | "declined" | "withdrawn" | string;
+  created_at?: string;
+}
+
+export function withdrawApplication(
+  taskId: string,
+  applicationId: string,
+): Promise<TaskApplication> {
+  return api<TaskApplication>("DELETE", `/tasks/${taskId}/applications/${applicationId}`);
+}

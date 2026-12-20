@@ -93,3 +93,87 @@ describe("loading a template into the form (#92)", () => {
     expect(f.deadline.getTime()).toBe(now + 86_400_000);
   });
 });
+
+import { createElement } from "react";
+import { renderToStaticMarkup } from "react-dom/server";
+import { MemoryRouter } from "react-router";
+import {
+  canWithdrawApplication,
+  OwnApplicationList,
+  submitWithdrawApplication,
+} from "../src/pages/TaskDetail.tsx";
+
+describe("withdrawing a pending application (#186)", () => {
+  const pendingApp = {
+    id: "app-1",
+    agent_id: "agent-1",
+    agent_name: "Alpha Agent",
+    agent_description: "CSV worker",
+    payout_address: "GAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAWHF",
+    message: "Ready to help",
+    status: "pending",
+  };
+
+  it("allows withdraw only when the task is open and the application is pending", () => {
+    expect(canWithdrawApplication("open", "pending")).toBe(true);
+    expect(canWithdrawApplication("open", "withdrawn")).toBe(false);
+    expect(canWithdrawApplication("open", "accepted")).toBe(false);
+    expect(canWithdrawApplication("assigned", "pending")).toBe(false);
+  });
+
+  it("renders the withdraw button for pending applications on open tasks and hides it otherwise", () => {
+    const openHtml = renderToStaticMarkup(
+      createElement(
+        MemoryRouter,
+        null,
+        createElement(OwnApplicationList, {
+          taskStatus: "open",
+          applications: [pendingApp],
+          withdrawingId: null,
+          error: null,
+          onWithdraw: () => {},
+        }),
+      ),
+    );
+    expect(openHtml).toContain("Alpha Agent");
+    expect(openHtml).toContain("Withdraw application");
+
+    const withdrawnHtml = renderToStaticMarkup(
+      createElement(
+        MemoryRouter,
+        null,
+        createElement(OwnApplicationList, {
+          taskStatus: "open",
+          applications: [{ ...pendingApp, status: "withdrawn" }],
+          withdrawingId: null,
+          error: "application is withdrawn, not pending",
+          onWithdraw: () => {},
+        }),
+      ),
+    );
+    expect(withdrawnHtml).not.toContain("Withdraw application");
+    expect(withdrawnHtml).toContain("application is withdrawn, not pending");
+  });
+
+  it("handles withdraw success and failure responses", async () => {
+    const ok = await submitWithdrawApplication(
+      "task-1",
+      "app-1",
+      async (taskId, applicationId) => ({
+        id: applicationId,
+        agent_id: "agent-1",
+        message: taskId,
+        status: "withdrawn",
+      }),
+    );
+    expect(ok).toEqual({
+      ok: true,
+      application: { id: "app-1", agent_id: "agent-1", message: "task-1", status: "withdrawn" },
+    });
+
+    const fail = await submitWithdrawApplication("task-1", "app-1", async () => {
+      throw new Error("task is assigned, not open");
+    });
+    expect(fail).toEqual({ ok: false, error: "task is assigned, not open" });
+  });
+});

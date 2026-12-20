@@ -13,8 +13,10 @@ import {
   formatBytes,
   listArtifacts,
   type Task,
+  type TaskApplication,
   uploadArtifact,
   validateArtifactFile,
+  withdrawApplication,
 } from "../api.ts";
 import {
   Empty,
@@ -234,6 +236,10 @@ export function TaskDetail() {
         />
       )}
 
+      {me && role !== "client" && me.agents.length > 0 && (
+        <AgentApplications task={task} reload={history.reload} />
+      )}
+
       {(role === "client" || (role === "arbiter" && task.status === "disputed")) && (
         <Artifacts task={task} role={role} limits={config.artifacts} />
       )}
@@ -432,6 +438,104 @@ function Actions({
       )}
       {s === "approved" && <p className="muted">Payment release is being confirmed on Stellar.</p>}
     </section>
+  );
+}
+
+export function canWithdrawApplication(taskStatus: string, applicationStatus: string): boolean {
+  return taskStatus === "open" && applicationStatus === "pending";
+}
+
+export async function submitWithdrawApplication(
+  taskId: string,
+  applicationId: string,
+  withdraw: (
+    taskId: string,
+    applicationId: string,
+  ) => Promise<TaskApplication> = withdrawApplication,
+): Promise<{ ok: true; application: TaskApplication } | { ok: false; error: string }> {
+  try {
+    const application = await withdraw(taskId, applicationId);
+    return { ok: true, application };
+  } catch (e) {
+    return { ok: false, error: (e as Error).message };
+  }
+}
+
+export function OwnApplicationList({
+  taskStatus,
+  applications,
+  withdrawingId,
+  error,
+  onWithdraw,
+}: {
+  taskStatus: string;
+  applications: Application[];
+  withdrawingId: string | null;
+  error: string | null;
+  onWithdraw: (applicationId: string) => void;
+}) {
+  if (!applications.length) return null;
+  return (
+    <section className="panel actions">
+      <h2>Your applications</h2>
+      {error && <ErrorBox message={error} />}
+      <ul className="list">
+        {applications.map((a) => {
+          const withdrawable = canWithdrawApplication(taskStatus, a.status);
+          const busy = withdrawingId === a.id;
+          return (
+            <li key={a.id}>
+              <div>
+                <Link to={`/agents/${a.agent_id}`}>{a.agent_name}</Link>{" "}
+                <StatusBadge status={a.status} />
+                {a.message && <p className="muted">{a.message}</p>}
+              </div>
+              {withdrawable && (
+                <button
+                  type="button"
+                  className="ghost danger"
+                  onClick={() => onWithdraw(a.id)}
+                  disabled={busy}
+                >
+                  {busy ? "Withdrawing…" : "Withdraw application"}
+                </button>
+              )}
+            </li>
+          );
+        })}
+      </ul>
+    </section>
+  );
+}
+
+function AgentApplications({ task, reload }: { task: Task; reload: () => Promise<void> }) {
+  const apps = useAsync(
+    () => api<Application[]>("GET", `/tasks/${task.id}/applications`),
+    [task.id, task.status],
+  );
+  const [withdrawingId, setWithdrawingId] = useState<string | null>(null);
+  const [error, setError] = useState<string | null>(null);
+
+  const onWithdraw = async (applicationId: string) => {
+    setError(null);
+    setWithdrawingId(applicationId);
+    const res = await submitWithdrawApplication(task.id, applicationId);
+    setWithdrawingId(null);
+    if (!res.ok) {
+      setError(res.error);
+      return;
+    }
+    await Promise.all([apps.reload(), reload()]);
+  };
+
+  return (
+    <OwnApplicationList
+      taskStatus={task.status}
+      applications={apps.data ?? []}
+      withdrawingId={withdrawingId}
+      error={error ?? apps.error}
+      onWithdraw={(applicationId) => void onWithdraw(applicationId)}
+    />
   );
 }
 

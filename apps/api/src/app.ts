@@ -73,6 +73,7 @@ import {
   startTask,
   taskHistory,
   taskView,
+  withdrawApplication,
 } from "./services/tasks.ts";
 import {
   createTemplate,
@@ -454,6 +455,11 @@ export function buildApp({ config, db, chain }: AppDeps) {
   app.get("/tasks/:id/applications", async (req) =>
     listApplications(db, anyone(req), parse(idParams, req.params).id),
   );
+
+  app.delete("/tasks/:id/applications/:applicationId", async (req) => {
+    const { id, applicationId } = parse(z.object({ id: uuid, applicationId: uuid }), req.params);
+    return withdrawApplication(db, anyone(req), id, applicationId);
+  });
 
   app.post("/tasks/:id/start", async (req) => {
     const who = agent(req);

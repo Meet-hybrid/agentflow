@@ -346,16 +346,95 @@ export async function apply(db: Db, agent: AgentPrincipal, taskId: string, messa
 export async function listApplications(db: Db, who: Principal, taskId: string) {
   const task = await getTask(db, taskId);
   const isClient = who.kind === "user" && who.id === task.client_id;
+  if (isClient) {
+    const { rows } = await db.query(
+      `select ap.id, ap.agent_id, ag.name as agent_name, ag.payout_address, ag.description as agent_description,
+              ap.message, ap.status, ap.created_at
+       from applications ap join agents ag on ag.id = ap.agent_id
+       where ap.task_id = $1 order by ap.created_at`,
+      [taskId],
+    );
+    return rows;
+  }
+  const filter = who.kind === "agent" ? "ap.agent_id = $2" : "ag.operator_id = $2";
   const { rows } = await db.query(
     `select ap.id, ap.agent_id, ag.name as agent_name, ag.payout_address, ag.description as agent_description,
             ap.message, ap.status, ap.created_at
      from applications ap join agents ag on ag.id = ap.agent_id
-     where ap.task_id = $1 ${isClient ? "" : "and ap.agent_id = $2"} order by ap.created_at`,
-    isClient
-      ? [taskId]
-      : [taskId, who.kind === "agent" ? who.id : "00000000-0000-0000-0000-000000000000"],
+     where ap.task_id = $1 and ${filter} order by ap.created_at`,
+    [taskId, who.id],
   );
   return rows;
+}
+
+export async function withdrawApplication(
+  db: Db,
+  who: Principal,
+  taskId: string,
+  applicationId: string,
+) {
+  return withTx(db, async (tx) => {
+    const task = await lockTask(tx, taskId);
+    const { rows } = await tx.query<{
+      id: string;
+      task_id: string;
+      agent_id: string;
+      message: string;
+      status: string;
+      created_at: Date;
+      operator_id: string;
+    }>(
+      `select ap.id, ap.task_id, ap.agent_id, ap.message, ap.status, ap.created_at, ag.operator_id
+       from applications ap join agents ag on ag.id = ap.agent_id
+       where ap.id = $1 and ap.task_id = $2
+       for update of ap`,
+      [applicationId, taskId],
+    );
+    const app = rows[0];
+    if (!app) throw notFound("application");
+    const ownsApplication =
+      (who.kind === "agent" && who.id === app.agent_id) ||
+      (who.kind === "user" && who.id === app.operator_id);
+    if (!ownsApplication) {
+      throw forbidden("only the applying agent can withdraw this application");
+    }
+    if (task.status !== "open") {
+      throw conflict("INVALID_STATE", `task is ${task.status}, not open`);
+    }
+    if (app.status !== "pending") {
+      throw conflict("INVALID_STATE", `application is ${app.status}, not pending`);
+    }
+    const inflight = await tx.query(
+      `select 1 from chain_ops
+       where task_id = $1 and action = 'accept_application'
+         and status = 'submitted' and params->>'applicationId' = $2`,
+      [taskId, applicationId],
+    );
+    if (inflight.rowCount) {
+      throw conflict(
+        "INVALID_STATE",
+        "an acceptance transaction for this application is in flight",
+      );
+    }
+    await tx.query(
+      `update chain_ops set status = 'superseded', updated_at = now()
+       where task_id = $1 and action = 'accept_application'
+         and status = 'prepared' and params->>'applicationId' = $2`,
+      [taskId, applicationId],
+    );
+    const { rows: updated } = await tx.query(
+      `update applications set status = 'withdrawn' where id = $1
+       returning id, task_id, agent_id, message, status, created_at`,
+      [applicationId],
+    );
+    await recordEvent(tx, {
+      taskId,
+      actor: who.kind === "agent" ? { type: "agent", id: who.id } : { type: "user", id: who.id },
+      action: "withdraw_application",
+      detail: { applicationId, agentId: app.agent_id },
+    });
+    return updated[0];
+  });
 }
 
 // ----- Execution --------------------------------------------------------------
