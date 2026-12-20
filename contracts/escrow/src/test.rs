@@ -764,6 +764,37 @@ fn admin_functions_require_admin() {
 }
 
 #[test]
+fn upgrades_require_admin_timelock_and_can_be_cancelled() {
+    let s = setup();
+    let wasm_hash = BytesN::from_array(&s.env, &[0x42; 32]);
+
+    s.only_signer(
+        &s.stranger,
+        "propose_upgrade",
+        (wasm_hash.clone(),).into_val(&s.env),
+    );
+    assert!(s.escrow.try_propose_upgrade(&wasm_hash).is_err());
+    s.env.mock_all_auths();
+
+    s.escrow.propose_upgrade(&wasm_hash);
+    s.assert_signed_by(&s.admin, "propose_upgrade");
+    s.only_signer(&s.stranger, "execute_upgrade", ().into_val(&s.env));
+    assert!(s.escrow.try_execute_upgrade().is_err());
+    s.env.mock_all_auths();
+    assert_eq!(
+        s.escrow.try_execute_upgrade(),
+        Err(Ok(Error::UpgradeTooEarly))
+    );
+
+    s.escrow.cancel_upgrade();
+    s.assert_signed_by(&s.admin, "cancel_upgrade");
+    assert_eq!(
+        s.escrow.try_execute_upgrade(),
+        Err(Ok(Error::UpgradeNotProposed))
+    );
+}
+
+#[test]
 fn token_allowlist_can_be_updated_by_admin() {
     let s = setup();
     s.escrow.set_token_allowed(&s.other_token, &true);
