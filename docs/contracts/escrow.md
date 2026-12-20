@@ -73,6 +73,10 @@ Limits: deadline within 90 days of funding; review window between 60 seconds and
 
 All events have the event name as the first topic and the task id as the second: `funded`, `assigned`, `submitted`, `rejected`, `abandoned`, `released` (with `by_timeout`), `refunded`, `disputed`, `resolved` (with both amounts, `payee_bps`, and `by_timeout` — `true` with `payee_bps` 5000 for a timeout settlement, `false` for an arbiter ruling). The API's worker indexes them.
 
+The checked-in [event schema snapshot](../../contracts/escrow/event-schema.json) records each
+event's topics and payload fields; contract tests compare emitted events against exact expected
+topics and payload maps.
+
 ## Trust assumptions and known limitations
 
 - **Arbiter:** a single address chosen by the deployment. It can split disputed funds arbitrarily within a dispute; it cannot touch undisputed tasks. If it never rules, anyone can settle the dispute 50/50 once the task's dispute timeout (default 30 days from the dispute) has passed, so funds no longer stay locked forever. The fallback is deliberately blunt: it ignores who was right, so a party who expects to lose arbitration gains by disputing and stalling until the timeout, and a short configured timeout may not give the arbiter time to rule. A multisig arbiter is on the roadmap.
