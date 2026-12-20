@@ -9,7 +9,13 @@ import type { EscrowClient } from "@agentflow/stellar";
 import type { FastifyBaseLogger } from "fastify";
 import { type Db, withTx } from "./db/pool.ts";
 import { recordArbiterDecision } from "./services/arbiter.ts";
-import { type ChainGateway, type ChainOpRow, pollOp, syncTask } from "./services/chain.ts";
+import {
+  type ChainGateway,
+  type ChainOpRow,
+  notifyOperation,
+  pollOp,
+  syncTask,
+} from "./services/chain.ts";
 import { recordEvent } from "./services/tasks.ts";
 
 export interface WorkerDeps {
@@ -56,6 +62,7 @@ export async function expirePreparedOps({ db }: WorkerDeps) {
           action: "prepared_expired",
           detail: { opId: op.id, txHash: op.tx_hash },
         });
+        await notifyOperation(tx, op, "expired");
         expired++;
       }
     });

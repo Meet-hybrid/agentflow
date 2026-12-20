@@ -343,3 +343,33 @@ export const createAgentKeyRequest = z
       .refine((values) => new Set(values).size === values.length, "duplicate scope"),
   })
   .strict();
+export const notificationTypes = [
+  "application",
+  "assignment",
+  "submission",
+  "rejection",
+  "payment",
+  "refund",
+  "dispute_opened",
+  "dispute_resolved",
+  "chain_failed",
+  "chain_expired",
+] as const;
+export type NotificationType = (typeof notificationTypes)[number];
+export const notificationId = z
+  .string()
+  .regex(/^[1-9][0-9]{0,18}$/)
+  .refine((id) => BigInt(id) <= 9223372036854775807n);
+export const notificationQuery = z.object({
+  cursor: notificationId.optional(),
+  limit: z.coerce.number().int().min(1).max(100).default(20),
+});
+export interface TaskNotification {
+  id: string;
+  taskId: string;
+  type: NotificationType;
+  title: string;
+  body: string;
+  createdAt: string;
+  readAt: string | null;
+}

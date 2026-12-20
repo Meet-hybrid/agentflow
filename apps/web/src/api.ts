@@ -46,6 +46,8 @@ export async function api<T = unknown>(method: string, path: string, body?: unkn
       json.error?.details,
     );
   }
+  if (method !== "GET" && typeof window !== "undefined")
+    window.dispatchEvent(new Event("agentflow:changed"));
   return json as T;
 }
 

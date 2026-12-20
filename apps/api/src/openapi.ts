@@ -8,6 +8,7 @@ import {
   createAgentKeyRequest,
   createTaskRequest,
   DEFAULT_ARTIFACT_CONTENT_TYPES,
+  notificationTypes,
   prepareChainOpRequest,
   registerAgentRequest,
   runEventRequest,
@@ -30,6 +31,33 @@ interface QueryParam {
   schema: Record<string, unknown>;
 }
 const routes: [string, string, string, Auth, z.ZodType?, QueryParam[]?][] = [
+  [
+    "get",
+    "/notifications",
+    `Newest notices with items and nextCursor. Types: ${notificationTypes.join(", ")}`,
+    "user",
+    undefined,
+    [
+      {
+        name: "cursor",
+        description: "Exclusive nextCursor from the previous page",
+        schema: { type: "string" },
+      },
+      {
+        name: "limit",
+        description: "Page size",
+        schema: { type: "integer", minimum: 1, maximum: 100, default: 20 },
+      },
+    ],
+  ],
+  ["get", "/notifications/unread-count", "Unread notification count", "user"],
+  [
+    "post",
+    "/notifications/{id}/read",
+    "Mark your notice read. Unknown or other users receive 404",
+    "user",
+  ],
+  ["post", "/notifications/read-all", "Mark all your notices read", "user"],
   ["get", "/health", "Liveness and database check", "none"],
   ["get", "/config", "Network, escrow contract, arbiter and supported assets", "none"],
   [

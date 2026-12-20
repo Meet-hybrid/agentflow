@@ -8,6 +8,8 @@ import {
   challengeRequest,
   createAgentKeyRequest,
   createTaskRequest,
+  notificationId,
+  notificationQuery,
   prepareChainOpRequest,
   registerAgentRequest,
   reputationReviewsQuery,
@@ -336,6 +338,48 @@ export function buildApp({ config, db, chain }: AppDeps) {
       user: { id: who.id, address: who.address, isArbiter: who.address === config.ARBITER_ADDRESS },
       agents: rows,
     };
+  });
+
+  app.get("/notifications", async (req) => {
+    const who = user(req);
+    const { cursor, limit } = parse(notificationQuery, req.query);
+    const { rows } = await db.query(
+      `select id,task_id as "taskId",type,title,body,created_at as "createdAt",read_at as "readAt"
+    from notifications where recipient_id=$1 and ($2::bigint is null or id<$2)
+    order by id desc limit $3`,
+      [who.id, cursor ?? null, limit + 1],
+    );
+    return {
+      items: rows.slice(0, limit),
+      nextCursor: rows.length > limit ? rows[limit - 1].id : null,
+    };
+  });
+  app.get(
+    "/notifications/unread-count",
+    async (req) =>
+      (
+        await db.query(
+          "select count(*)::int as count from notifications where recipient_id=$1 and read_at is null",
+          [user(req).id],
+        )
+      ).rows[0],
+  );
+  app.post("/notifications/:id/read", async (req) => {
+    const who = user(req);
+    const { id } = parse(z.object({ id: notificationId }), req.params);
+    const { rows } = await db.query(
+      'update notifications set read_at=coalesce(read_at,now()) where recipient_id=$1 and id=$2 returning id,read_at as "readAt"',
+      [who.id, id],
+    );
+    if (!rows.length) throw notFound("notification");
+    return rows[0];
+  });
+  app.post("/notifications/read-all", async (req) => {
+    const { rowCount } = await db.query(
+      "update notifications set read_at=now() where recipient_id=$1 and read_at is null",
+      [user(req).id],
+    );
+    return { updated: rowCount };
   });
 
   // ----- Agents ---------------------------------------------------------------
