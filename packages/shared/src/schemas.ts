@@ -132,8 +132,25 @@ const statusFilter = z
   .transform((v) => (Array.isArray(v) ? v : v.split(",")).map((x) => x.trim()).filter(Boolean))
   .pipe(z.array(z.enum(TASK_STATUSES)).min(1).max(TASK_STATUSES.length));
 
+export const TASK_SORTS = [
+  "newest",
+  "oldest",
+  "reward_desc",
+  "reward_asc",
+  "deadline_asc",
+  "deadline_desc",
+] as const;
+export type TaskSort = (typeof TASK_SORTS)[number];
+
+/** One sort key, or several (comma-separated or repeated) in priority order. */
+const sortFilter = z
+  .union([z.string(), z.array(z.string())])
+  .transform((v) => (Array.isArray(v) ? v : v.split(",")).map((x) => x.trim()).filter(Boolean))
+  .pipe(z.array(z.enum(TASK_SORTS)).min(1).max(TASK_SORTS.length));
+
 export const taskListQuery = z
   .object({
+    sort: sortFilter.optional(),
     status: statusFilter.optional(),
     taskType: z.enum(TASK_TYPES).optional(),
     asset: z.string().max(12).optional(),
