@@ -2,7 +2,7 @@
 //!
 //! The hand-written suite in `test.rs` pins behaviour on chosen values and
 //! boundaries. This suite tries to break the contract's money claims with
-//! generated inputs. It checks four properties against a real Stellar Asset
+//! generated inputs. It checks five properties against a real Stellar Asset
 //! Contract, so every balance is real token movement:
 //!
 //! **P1, conservation on every terminal path.** For random amounts, deadlines,
@@ -37,6 +37,14 @@
 //! reject, claim, refund after the deadline, refund after a rejection,
 //! settle after the dispute timeout) refuses one second early and allows
 //! exactly on time.
+//!
+//! **P5, seeded differential sequences.** A deterministic seeded PRNG
+//! (no extra dependency) generates call sequences that are run against the
+//! same reference model as P2, comparing outcome, balances, held amount and
+//! stored task after every operation. A divergence report carries the seed
+//! and the full failing sequence, so the case reproduces exactly; a
+//! planted-bug self-check proves the harness detects a one-stroop payout
+//! skim instead of passing silently.
 //!
 //! Authorization is mocked here (`mock_all_auths`); `test.rs` checks who must
 //! sign each call. Runs are deterministic: proptest uses a fixed seed unless
@@ -487,6 +495,10 @@ struct Model {
     tasks: [Option<MTask>; TASKS],
     balances: [i128; 4],
     held: i128,
+    /// Test-only corruption for the P5 self-check: skim one stroop from
+    /// every payee payout, mimicking an off-by-one payout bug. Always
+    /// `false` outside that self-check.
+    planted_bug: bool,
 }
 
 impl Model {
@@ -512,6 +524,14 @@ impl Model {
     }
 
     fn pay(&mut self, to: Who, amount: i128) {
+        // Planted bug (P5 self-check only): a payee payout lands one stroop
+        // short and the stroop stays held, as a buggy contract would leave
+        // it. The differential harness must report this, not pass.
+        let amount = if self.planted_bug && to != Who::Client && amount > 0 {
+            amount - 1
+        } else {
+            amount
+        };
         self.held -= amount;
         self.balances[to as usize] += amount;
     }
@@ -772,6 +792,7 @@ proptest! {
             tasks: [None, None, None],
             balances: [start_balance, 0, 0, 0],
             held: 0,
+            planted_bug: false,
         };
         let total = start_balance;
 
@@ -1015,5 +1036,364 @@ proptest! {
         prop_assert_eq!(w.balance(Who::PayeeA), 500);
         prop_assert_eq!(w.balance(Who::Client), 500);
         prop_assert_eq!(w.held(), 0);
+    }
+}
+
+// ---------------------------------------------------------------------------
+// P5: seeded model-based differential test (issue #174)
+// ---------------------------------------------------------------------------
+//
+// P2 above lets proptest generate (and shrink) call sequences. This section
+// is the complementary, dependency-free harness: a deterministic seeded
+// pseudo-random generator produces the sequence, the same reference `Model`
+// predicts every result, and the contract and the model are compared after
+// every operation — outcome/error, every balance, the amount held, and the
+// stored task state. Because the sequence is a pure function of the seed, a
+// failure is reproduced exactly by re-running that seed; the divergence
+// report therefore carries the seed and the full sequence up to and
+// including the diverging step, so a failing case can be pasted into a
+// regression test without re-deriving it.
+//
+// `planted_bug` exists only to prove the harness can fail: it makes the
+// reference model skim one stroop from every payee payout (see
+// `Model::pay`), mimicking an off-by-one payout bug in the contract. The
+// self-check below asserts that the harness reports that divergence, with
+// the sequence, instead of passing silently.
+
+use std::{string::String, vec::Vec};
+
+/// SplitMix64: tiny, deterministic, seedable PRNG. No new dependency, and
+/// the same seed yields the same sequence on every platform and run.
+struct Rng(u64);
+
+impl Rng {
+    fn next_u64(&mut self) -> u64 {
+        self.0 = self.0.wrapping_add(0x9e37_79b9_7f4a_7c15);
+        let mut z = self.0;
+        z = (z ^ (z >> 30)).wrapping_mul(0xbf58_476d_1ce4_e5b9);
+        z = (z ^ (z >> 27)).wrapping_mul(0x94d0_49bb_1331_11eb);
+        z ^ (z >> 31)
+    }
+
+    /// Uniform-enough value in `0..n` (`n > 0`); modulo bias is irrelevant
+    /// for test-case generation.
+    fn below(&mut self, n: u64) -> u64 {
+        self.next_u64() % n
+    }
+
+    fn range(&mut self, lo: u64, hi: u64) -> u64 {
+        lo + self.below(hi - lo + 1)
+    }
+
+    fn pick_task(&mut self) -> usize {
+        // Bias to task 0 so full lifecycles happen; the others check that
+        // tasks do not interfere (mirrors the P2 strategy weights).
+        match self.below(10) {
+            0..=5 => 0,
+            6..=8 => 1,
+            _ => 2,
+        }
+    }
+}
+
+/// Generates `len` operations from `seed`. Pure: same seed, same sequence.
+fn gen_ops(seed: u64, len: usize) -> Vec<Op> {
+    let mut rng = Rng(seed);
+    let mut ops = Vec::with_capacity(len);
+    for _ in 0..len {
+        let task = rng.pick_task();
+        let op = match rng.below(36) {
+            0..=2 => Op::Fund {
+                task,
+                // Mostly fundable amounts, sometimes invalid ones.
+                amount: if rng.below(10) == 0 {
+                    rng.range(0, 5) as i128 - 5
+                } else {
+                    rng.range(1, 1_000_000) as i128
+                },
+                deadline_in: match rng.below(10) {
+                    0 => 0,
+                    1 => rng.range(MAX_DEADLINE_SECS - 2, MAX_DEADLINE_SECS + 2),
+                    _ => rng.range(1, 200_000),
+                },
+            },
+            3..=5 => Op::Assign {
+                task,
+                to: match rng.below(6) {
+                    0 => Who::Client,
+                    1..=3 => Who::PayeeA,
+                    _ => Who::PayeeB,
+                },
+            },
+            6..=8 => Op::Submit { task },
+            9..=10 => Op::Reject { task },
+            11..=12 => Op::Approve { task },
+            13..=14 => Op::Claim { task },
+            15 => Op::Abandon { task },
+            16..=17 => Op::Refund { task },
+            18..=19 => Op::Dispute {
+                task,
+                by: match rng.below(4) {
+                    0 => Who::Client,
+                    1 => Who::PayeeA,
+                    2 => Who::PayeeB,
+                    _ => Who::Outsider,
+                },
+            },
+            20..=21 => Op::Resolve {
+                task,
+                bps: if rng.below(10) == 0 {
+                    BPS_DENOMINATOR + 1 + rng.below(10_000) as u32
+                } else {
+                    rng.below(BPS_DENOMINATOR as u64 + 1) as u32
+                },
+            },
+            22..=23 => Op::SettleAfterTimeout { task },
+            24 => Op::SetReviewWindow {
+                secs: match rng.below(10) {
+                    0 => rng.range(MIN_REVIEW_WINDOW_SECS - 1, MIN_REVIEW_WINDOW_SECS),
+                    1 => rng.range(MAX_REVIEW_WINDOW_SECS, MAX_REVIEW_WINDOW_SECS + 1),
+                    _ => rng.range(MIN_REVIEW_WINDOW_SECS, 7_200),
+                },
+            },
+            25 => Op::SetDisputeTimeout {
+                secs: match rng.below(10) {
+                    0 => rng.range(MIN_DISPUTE_TIMEOUT_SECS - 1, MIN_DISPUTE_TIMEOUT_SECS),
+                    1 => rng.range(MAX_DISPUTE_TIMEOUT_SECS, MAX_DISPUTE_TIMEOUT_SECS + 1),
+                    _ => rng.range(MIN_DISPUTE_TIMEOUT_SECS, MAX_DISPUTE_TIMEOUT_SECS),
+                },
+            },
+            26..=28 => Op::Advance {
+                secs: match rng.below(3) {
+                    0 => rng.range(1, 30),
+                    1 => rng.range(30, 4_000),
+                    _ => rng.range(50_000, 250_000),
+                },
+            },
+            _ => Op::AdvanceToEdge {
+                task,
+                edge: match rng.below(4) {
+                    0 => Edge::Deadline,
+                    1 => Edge::ReviewEnds,
+                    2 => Edge::DisputeWindowEnds,
+                    _ => Edge::DisputeTimeoutEnds,
+                },
+                early: rng.below(2) == 0,
+            },
+        };
+        ops.push(op);
+    }
+    ops
+}
+
+/// A contract/model mismatch, with everything needed to reproduce it: the
+/// seed that generated the sequence and the sequence itself, up to and
+/// including the diverging step.
+#[derive(Debug)]
+struct Divergence {
+    seed: u64,
+    step: usize,
+    detail: String,
+    sequence: Vec<Op>,
+}
+
+impl core::fmt::Display for Divergence {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        writeln!(
+            f,
+            "model/contract divergence at step {} (seed {}): {}",
+            self.step, self.seed, self.detail
+        )?;
+        writeln!(
+            f,
+            "reproduce with gen_ops({}, {}) — failing sequence:",
+            self.seed,
+            self.sequence.len()
+        )?;
+        for (i, op) in self.sequence.iter().enumerate() {
+            let marker = if i == self.step { " <-- diverges" } else { "" };
+            writeln!(f, "  {i}: {op:?}{marker}")?;
+        }
+        Ok(())
+    }
+}
+
+/// Runs `ops` against a fresh contract and the reference model, comparing
+/// the outcome, every balance, the held amount and each stored task after
+/// every operation. `planted_bug` corrupts the model (see the section
+/// header) and must only be set by the self-check.
+fn run_differential(seed: u64, ops: &[Op], planted_bug: bool) -> Result<(), Divergence> {
+    // Vary the review window with the seed, deterministically.
+    let window = MIN_REVIEW_WINDOW_SECS + seed % 7_140;
+    // Enough for every possible fund (3 tasks of at most 1_000_000 in the
+    // generator, plus the hand-written self-check), so a failed transfer
+    // never hides a contract bug.
+    let start_balance: i128 = 100_000_000;
+    let w = World::new(window, start_balance);
+    let mut m = Model {
+        window,
+        dispute_timeout: DEFAULT_DISPUTE_TIMEOUT_SECS,
+        tasks: [None, None, None],
+        balances: [start_balance, 0, 0, 0],
+        held: 0,
+        planted_bug,
+    };
+
+    let fail = |step: usize, detail: String| Divergence {
+        seed,
+        step,
+        detail,
+        sequence: ops[..=step].to_vec(),
+    };
+
+    for (i, op) in ops.iter().enumerate() {
+        let step = (i % 250) as u8 + 1;
+        let op = &match *op {
+            Op::AdvanceToEdge { task, edge, early } => Op::Advance {
+                secs: m.secs_to_edge(task, edge, early, w.now()),
+            },
+            ref other => other.clone(),
+        };
+        let expected = m.apply(op, w.now(), step);
+        let actual = run(&w, op, step);
+        if actual != expected {
+            return Err(fail(
+                i,
+                std::format!("{op:?}: contract returned {actual:?}, model predicted {expected:?}"),
+            ));
+        }
+        for who in [Who::Client, Who::PayeeA, Who::PayeeB, Who::Outsider] {
+            let (actual, expected) = (w.balance(who), m.balances[who as usize]);
+            if actual != expected {
+                return Err(fail(
+                    i,
+                    std::format!("{op:?}: {who:?} balance is {actual}, model says {expected}"),
+                ));
+            }
+        }
+        if w.held() != m.held {
+            return Err(fail(
+                i,
+                std::format!("{op:?}: contract holds {}, model says {}", w.held(), m.held),
+            ));
+        }
+        let open: i128 = m
+            .tasks
+            .iter()
+            .flatten()
+            .filter(|t| !ended(t.state))
+            .map(|t| t.amount)
+            .sum();
+        if w.held() != open {
+            return Err(fail(
+                i,
+                std::format!(
+                    "{op:?}: contract holds {}, open escrows sum to {open}",
+                    w.held()
+                ),
+            ));
+        }
+        for (n, mt) in m.tasks.iter().enumerate() {
+            match mt {
+                None => {
+                    if outcome(w.escrow.try_get_task(&w.tid(n))) != Err(Error::TaskNotFound) {
+                        return Err(fail(
+                            i,
+                            std::format!("{op:?}: task {n} exists on-chain, model has none"),
+                        ));
+                    }
+                }
+                Some(mt) => {
+                    let t = w.escrow.get_task(&w.tid(n));
+                    if t.state != mt.state
+                        || t.amount != mt.amount
+                        || t.deadline != mt.deadline
+                        || t.review_window != mt.window
+                        || t.payee != mt.payee.map(|p| w.addr(p).clone())
+                        || t.evidence != mt.evidence.map(|e| w.evidence(e))
+                        || t.submitted_at != mt.submitted_at
+                        || t.rejections != mt.rejections
+                        || t.rejected_at != mt.rejected_at
+                        || w.escrow.get_task_dispute_timeout(&w.tid(n)) != mt.dispute_timeout
+                        || w.escrow.get_disputed_at(&w.tid(n)) != mt.disputed_at
+                    {
+                        return Err(fail(
+                            i,
+                            std::format!(
+                                "{op:?}: stored task {n} is {t:?}, model says state={:?} \
+                                 amount={} deadline={} payee={:?} rejections={}",
+                                mt.state,
+                                mt.amount,
+                                mt.deadline,
+                                mt.payee,
+                                mt.rejections
+                            ),
+                        ));
+                    }
+                }
+            }
+        }
+    }
+    Ok(())
+}
+
+#[test]
+fn p5_seeded_random_sequences_match_the_model() {
+    // Fixed seed set: deterministic on every run, including the edge seeds
+    // 0 and u64::MAX. Each sequence is 64 operations across three tasks.
+    let seeds = (0u64..48).chain([u64::MAX, 0xdead_beef_cafe_f00d]);
+    for seed in seeds {
+        let ops = gen_ops(seed, 64);
+        if let Err(divergence) = run_differential(seed, &ops, false) {
+            panic!("{divergence}");
+        }
+    }
+}
+
+#[test]
+fn p5_generator_is_deterministic() {
+    // The reproduction promise in the divergence report rests on this.
+    let a = std::format!("{:?}", gen_ops(42, 64));
+    let b = std::format!("{:?}", gen_ops(42, 64));
+    assert_eq!(a, b);
+    assert_ne!(a, std::format!("{:?}", gen_ops(43, 64)));
+}
+
+#[test]
+fn p5_planted_bug_is_detected_and_reported() {
+    // A short lifecycle ending in a payee payout, where the planted
+    // one-stroop skim must show up as a balance/held divergence.
+    let ops = vec![
+        Op::Fund {
+            task: 0,
+            amount: 1_001,
+            deadline_in: 86_400,
+        },
+        Op::Assign {
+            task: 0,
+            to: Who::PayeeA,
+        },
+        Op::Submit { task: 0 },
+        Op::Approve { task: 0 },
+    ];
+
+    // The correct model passes the very same sequence...
+    run_differential(7, &ops, false).expect("correct model must match the contract");
+
+    // ...and the buggy model is caught, at the payout step, with a report
+    // naming the seed and showing the full failing sequence.
+    let divergence = run_differential(7, &ops, true)
+        .expect_err("planted bug must be detected, not pass silently");
+    assert_eq!(divergence.step, 3, "divergence must be at the payout");
+    let report = std::format!("{divergence}");
+    assert!(
+        report.contains("seed 7"),
+        "report must carry the seed:\n{report}"
+    );
+    for needle in ["Fund", "Assign", "Submit", "Approve", "diverges"] {
+        assert!(
+            report.contains(needle),
+            "report must show the failing sequence ({needle} missing):\n{report}"
+        );
     }
 }
