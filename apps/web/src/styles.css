@@ -451,6 +451,16 @@ td {
   }
 }
 
+.artifact-upload {
+  display: grid;
+  gap: 0.6rem;
+  margin-top: 1rem;
+  justify-items: start;
+}
+.artifact-upload progress {
+  width: min(320px, 70vw);
+}
+
 /* ── Accessibility utilities ─────────────────────────────────────────────── */
 
 /* Visually hidden but available to screen readers. */

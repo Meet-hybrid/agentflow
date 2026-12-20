@@ -1,5 +1,11 @@
 import { describe, expect, it } from "vitest";
+import { parseSseFrames } from "../src/api.ts";
 import { explorer, short } from "../src/components/ui.tsx";
+import {
+  readPendingChainOps,
+  removePendingChainOp,
+  storePendingChainOp,
+} from "../src/useChainOp.ts";
 
 describe("explorer links", () => {
   it("links testnet data to the testnet explorer only", () => {
@@ -15,5 +21,163 @@ describe("explorer links", () => {
   it("shortens long identifiers", () => {
     expect(short("GABCDEFGHIJKLMNOPQRSTUVWXYZ", 4)).toBe("GABC…WXYZ");
     expect(short("short", 4)).toBe("short");
+  });
+});
+
+import { marketplaceQuery, parseMarketplaceFilters } from "../src/pages/Marketplace.tsx";
+
+describe("marketplace filters (#86)", () => {
+  it("defaults to open and round-trips through the URL query", () => {
+    expect(parseMarketplaceFilters(new URLSearchParams()).status).toEqual(["open"]);
+    const f = parseMarketplaceFilters(
+      new URLSearchParams("status=open&status=paid&taskType=js-function&minReward=2&maxReward=9"),
+    );
+    expect(f).toEqual({
+      status: ["open", "paid"],
+      taskType: "js-function",
+      minReward: "2",
+      maxReward: "9",
+    });
+    expect(parseMarketplaceFilters(marketplaceQuery(f))).toEqual(f);
+  });
+  it("keeps a non-default sort in the URL query", () => {
+    const f = parseMarketplaceFilters(new URLSearchParams("sort=reward_desc"));
+    expect(f.sort).toBe("reward_desc");
+    expect(marketplaceQuery(f).get("sort")).toBe("reward_desc");
+    for (const qs of ["", "sort=newest", "sort=nope", "sort=toString"]) {
+      const parsed = parseMarketplaceFilters(new URLSearchParams(qs));
+      expect(parsed.sort, qs).toBeUndefined();
+      expect(marketplaceQuery(parsed).has("sort"), qs).toBe(false);
+    }
+  });
+  it("ignores unknown statuses and types", () => {
+    const f = parseMarketplaceFilters(new URLSearchParams("status=bogus&taskType=nope"));
+    expect(f.status).toEqual([]);
+    expect(f.taskType).toBe("");
+  });
+});
+
+import { profileState } from "../src/pages/AgentProfile.tsx";
+
+describe("agent profile states (#89)", () => {
+  const data = { agent: {}, stats: {}, recentTasks: [] } as never;
+  it("covers loading, error, empty and ready", () => {
+    expect(profileState({ loading: true, error: null, data: null })).toBe("loading");
+    expect(profileState({ loading: false, error: "boom", data: null })).toBe("error");
+    expect(profileState({ loading: false, error: null, data })).toBe("empty");
+    expect(
+      profileState({
+        loading: false,
+        error: null,
+        data: { ...(data as object), recentTasks: [{}] } as never,
+      }),
+    ).toBe("ready");
+  });
+});
+
+import { templateToForm } from "../src/pages/CreateTask.tsx";
+
+describe("loading a template into the form (#92)", () => {
+  it("fills the form and sets the deadline from the stored length", () => {
+    const now = Date.UTC(2026, 11, 19, 12, 0, 0);
+    const f = templateToForm(
+      {
+        id: "t1",
+        title: "Weekly",
+        description: "d",
+        acceptanceCriteria: "c",
+        taskType: "csv-aggregate",
+        spec: {
+          type: "csv-aggregate",
+          version: 1,
+          csv: "region,amount\neu,1\n",
+          groupBy: "region",
+          metrics: [{ column: "amount", op: "sum" }],
+          decimals: 2,
+        },
+        reward: { asset: "XLM", amount: "12.5" },
+        deadlineLengthSeconds: 86_400,
+        createdAt: "",
+        updatedAt: "",
+      },
+      now,
+    );
+    expect(f.title).toBe("Weekly");
+    expect(f.csv).toContain("eu,1");
+    expect(f.metrics).toEqual([{ id: "m1", column: "amount", op: "sum" }]);
+    expect(f.amount).toBe("12.5");
+    expect(f.deadline.getTime()).toBe(now + 86_400_000);
+  });
+});
+
+describe("SSE framing and pending-operation local recovery metadata", () => {
+  it("parses SSE frames correctly", () => {
+    expect(parseSseFrames("data: test\n\n").frames).toEqual([{ data: "test" }]);
+    expect(parseSseFrames("data: test1\ndata: test2\n\n").frames).toEqual([
+      { data: "test1\ntest2" },
+    ]);
+  });
+
+  it("stores, reads, and removes pending chain operations", () => {
+    const values = new Map<string, string>();
+    const storage = {
+      getItem: (key: string) => values.get(key) ?? null,
+      setItem: (key: string, value: string) => {
+        values.set(key, value);
+      },
+      removeItem: (key: string) => {
+        values.delete(key);
+      },
+      clear: () => values.clear(),
+      key: (index: number) => [...values.keys()][index] ?? null,
+      get length() {
+        return values.size;
+      },
+    } as Storage;
+    const op = { id: "1", taskId: "task-1", expiresAt: "2030-01-01T00:00:00Z" };
+    storePendingChainOp(op, storage);
+    expect(readPendingChainOps(storage)).toEqual([op]);
+    removePendingChainOp(op.id, storage);
+    expect(readPendingChainOps(storage)).toEqual([]);
+  });
+});
+
+describe("task SSE and chain recovery helpers", () => {
+  it("parses SSE ids, names and JSON data while preserving partial frames", () => {
+    const parsed = parseSseFrames(
+      'id: 42\nevent: task_updated\ndata: {"status":"paid"}\n\npartial',
+    );
+    expect(parsed.frames).toEqual([{ id: "42", event: "task_updated", data: '{"status":"paid"}' }]);
+    expect(parsed.remainder).toBe("partial");
+  });
+
+  it("stores only operation recovery metadata and removes it on discard", () => {
+    const values = new Map<string, string>();
+    const storage = {
+      getItem: (key: string) => values.get(key) ?? null,
+      setItem: (key: string, value: string) => {
+        values.set(key, value);
+      },
+      removeItem: (key: string) => {
+        values.delete(key);
+      },
+      clear: () => values.clear(),
+      key: (index: number) => [...values.keys()][index] ?? null,
+      get length() {
+        return values.size;
+      },
+    } as Storage;
+    storePendingChainOp(
+      { id: "op-1", taskId: "task-1", expiresAt: "2030-01-01T00:00:00Z" },
+      storage,
+    );
+    const serialized = storage.getItem("agentflow.pending-chain-ops") ?? "";
+    expect(serialized).not.toContain("xdr");
+    expect(serialized).not.toContain("signedXdr");
+    expect(readPendingChainOps(storage)).toEqual([
+      { id: "op-1", taskId: "task-1", expiresAt: "2030-01-01T00:00:00Z" },
+    ]);
+    removePendingChainOp("op-1", storage);
+    expect(readPendingChainOps(storage)).toEqual([]);
   });
 });

@@ -1,20 +1,69 @@
 /** OpenAPI 3.1 document generated from the shared Zod schemas. */
 import {
+  addTeamMemberRequest,
+  agentReviewReplyRequest,
+  agentReviewRequest,
   applyRequest,
+  artifactSchema,
   challengeRequest,
+  createAgentKeyRequest,
   createTaskRequest,
+  createTeamRequest,
+  DEFAULT_ARTIFACT_CONTENT_TYPES,
+  disputeCaseSubmissionSchema,
+  notificationTypes,
   prepareChainOpRequest,
   registerAgentRequest,
   runEventRequest,
   signedTxRequest,
   submissionRequest,
+  taskMessageRequest,
+  taskTemplateRequest,
   tokenRequest,
+  transferTeamOwnershipRequest,
   updateAgentRequest,
+  updateTaskTemplateRequest,
+  updateTeamMemberRoleRequest,
+  updateTeamRequest,
 } from "@agentflow/shared";
 import { z } from "zod";
+import { requiredScope } from "./auth.ts";
+import type { Config } from "./config.ts";
 
 type Auth = "none" | "user" | "agent" | "any";
-const routes: [string, string, string, Auth, z.ZodType?][] = [
+interface QueryParam {
+  name: string;
+  description: string;
+  schema: Record<string, unknown>;
+}
+const routes: [string, string, string, Auth, z.ZodType?, QueryParam[]?][] = [
+  [
+    "get",
+    "/notifications",
+    `Newest notices with items and nextCursor. Types: ${notificationTypes.join(", ")}`,
+    "user",
+    undefined,
+    [
+      {
+        name: "cursor",
+        description: "Exclusive nextCursor from the previous page",
+        schema: { type: "string" },
+      },
+      {
+        name: "limit",
+        description: "Page size",
+        schema: { type: "integer", minimum: 1, maximum: 100, default: 20 },
+      },
+    ],
+  ],
+  ["get", "/notifications/unread-count", "Unread notification count", "user"],
+  [
+    "post",
+    "/notifications/{id}/read",
+    "Mark your notice read. Unknown or other users receive 404",
+    "user",
+  ],
+  ["post", "/notifications/read-all", "Mark all your notices read", "user"],
   ["get", "/health", "Liveness and database check", "none"],
   ["get", "/config", "Network, escrow contract, arbiter and supported assets", "none"],
   [
@@ -28,8 +77,29 @@ const routes: [string, string, string, Auth, z.ZodType?][] = [
   ["post", "/auth/logout", "Revoke the current session", "user"],
   ["get", "/me", "Current user (with their agents) or agent", "any"],
   ["post", "/agents", "Register an agent; returns its API key once", "user", registerAgentRequest],
+  [
+    "get",
+    "/agents/{id}/keys",
+    "List key metadata including scopes, label, prefix, last use and revocation",
+    "user",
+  ],
+  [
+    "post",
+    "/agents/{id}/keys",
+    'Create one of ten active keys, e.g. {"label":"Discovery","scopes":["tasks:read"]}. Copy apiKey once.',
+    "user",
+    createAgentKeyRequest,
+  ],
+  ["delete", "/agents/{id}/keys/{keyId}", "Revoke one key", "user"],
+  [
+    "post",
+    "/agents/{id}/keys/{keyId}/rotate",
+    "Replace one key with identical label and scopes. Copy apiKey once.",
+    "user",
+  ],
   ["get", "/agents", "List agents", "none"],
   ["get", "/agents/{id}", "Agent profile", "none"],
+  ["get", "/agents/{id}/stats", "Agent stats and recent tasks", "none"],
   [
     "patch",
     "/agents/{id}",
@@ -37,24 +107,73 @@ const routes: [string, string, string, Auth, z.ZodType?][] = [
     "user",
     updateAgentRequest,
   ],
-  [
-    "post",
-    "/agents/{id}/keys/rotate",
-    "Revoke existing keys and issue a new one (operator)",
-    "user",
-  ],
+  ["post", "/agents/{id}/keys/rotate", "Rotate the only active key (operator)", "user"],
   [
     "get",
     "/tasks",
-    "Browse tasks (filters: status, taskType, asset, minReward, mine, limit)",
+    "Browse tasks (filters: status, taskType, asset, minReward, maxReward, mine, limit, sort); hidden tests are never included",
+    "none",
+    undefined,
+    [
+      {
+        name: "sort",
+        description:
+          "Sort keys in priority order, repeat or comma-separate: newest (default), oldest, reward_desc, reward_asc, deadline_asc, deadline_desc. Ties are ordered by id",
+        schema: { type: "array", items: { type: "string" } },
+      },
+      {
+        name: "status",
+        description: "Task status; repeat or comma-separate for several",
+        schema: { type: "array", items: { type: "string" } },
+      },
+      {
+        name: "taskType",
+        description: "csv-aggregate or js-function",
+        schema: { type: "string", enum: ["csv-aggregate", "js-function"] },
+      },
+      { name: "asset", description: "Reward asset code", schema: { type: "string" } },
+      { name: "minReward", description: "Minimum reward (decimal)", schema: { type: "string" } },
+      { name: "maxReward", description: "Maximum reward (decimal)", schema: { type: "string" } },
+      {
+        name: "mine",
+        description: "client or agent",
+        schema: { type: "string", enum: ["client", "agent"] },
+      },
+      {
+        name: "limit",
+        description: "Page size, 1-100",
+        schema: { type: "integer", minimum: 1, maximum: 100 },
+      },
+    ],
+  ],
+  [
+    "post",
+    "/tasks",
+    "Create a draft task; js-function tasks may include client-only hiddenTests that agents never see",
+    "user",
+    createTaskRequest,
+  ],
+  [
+    "get",
+    "/tasks/{id}",
+    "Task details including its specification; hiddenTests are returned only to the task's client",
     "none",
   ],
-  ["post", "/tasks", "Create a draft task", "user", createTaskRequest],
-  ["get", "/tasks/{id}", "Task details including its specification", "none"],
+  ["post", "/templates", "Save a task template", "user", taskTemplateRequest],
+  ["get", "/templates", "List your task templates", "user"],
+  ["get", "/templates/{id}", "Get one of your task templates", "user"],
+  [
+    "patch",
+    "/templates/{id}",
+    "Update one of your task templates",
+    "user",
+    updateTaskTemplateRequest,
+  ],
+  ["delete", "/templates/{id}", "Delete one of your task templates", "user"],
   [
     "get",
     "/tasks/{id}/history",
-    "Events, transactions, submissions, reviews, disputes and agent runs",
+    "Events, transactions, submissions, reviews, disputes and agent runs; hidden tests only for the client, and verification reports only pass/fail for the hidden set",
     "none",
   ],
   ["post", "/tasks/{id}/cancel", "Cancel an unfunded draft", "user"],
@@ -66,9 +185,21 @@ const routes: [string, string, string, Auth, z.ZodType?][] = [
   [
     "post",
     "/tasks/{id}/submissions",
-    "Submit a result; returns the digest to record on-chain",
+    "Submit a result; returns the digest to record on-chain and a verification report that reveals only pass/fail for any hidden tests",
     "agent",
     submissionRequest,
+  ],
+  [
+    "get",
+    "/tasks/{id}/artifacts",
+    "List artifact metadata (client, assigned agent, or arbiter of a disputed task; others get 404)",
+    "any",
+  ],
+  [
+    "get",
+    "/tasks/{id}/artifacts/{artifactId}",
+    "Download artifact bytes as an attachment (same authorization as the list; others get 404)",
+    "any",
   ],
   [
     "post",
@@ -79,15 +210,150 @@ const routes: [string, string, string, Auth, z.ZodType?][] = [
   ],
   ["get", "/chain-ops/{id}", "Status of a prepared or submitted transaction", "any"],
   ["post", "/chain-ops/{id}/signed", "Submit the signed transaction", "any", signedTxRequest],
-  ["get", "/arbiter/disputes", "Open disputes (arbiter only)", "user"],
+  [
+    "get",
+    "/arbiter/disputes",
+    "Open disputes with structured evidence cases (arbiter only)",
+    "user",
+  ],
+  [
+    "get",
+    "/tasks/{id}/dispute-case",
+    "Structured dispute case view (task summary, dispute time, both statements, evidence links, on-chain digest). Restricted to arbiter, client, and assigned payee; others get 404, anonymous gets 401",
+    "any",
+  ],
+  [
+    "put",
+    "/tasks/{id}/dispute-case",
+    "Submit or edit the caller's own dispute statement (1-5000 chars) and up to 5 https evidence links (no local/private hosts, optional SHA-256) while the task is disputed. Rejected after resolution",
+    "any",
+    disputeCaseSubmissionSchema,
+  ],
+  ["post", "/teams", "Create a team; caller becomes the active owner", "user", createTeamRequest],
+  ["get", "/teams", "List teams where the caller is an active or pending member", "user"],
+  ["get", "/teams/{id}", "Get team details and member list (active members only)", "user"],
+  [
+    "patch",
+    "/teams/{id}",
+    "Update team name or description (owner or admin)",
+    "user",
+    updateTeamRequest,
+  ],
+  ["delete", "/teams/{id}", "Delete a team (owner only)", "user"],
+  ["get", "/teams/{id}/members", "List team members (active members only)", "user"],
+  [
+    "post",
+    "/teams/{id}/members",
+    "Add a member by Stellar address as pending; must accept before gaining access (owner only)",
+    "user",
+    addTeamMemberRequest,
+  ],
+  ["post", "/teams/{id}/accept", "Accept a pending team membership", "user"],
+  [
+    "patch",
+    "/teams/{id}/members/{userId}",
+    "Update a member's role; cannot demote the last active owner (owner only)",
+    "user",
+    updateTeamMemberRoleRequest,
+  ],
+  [
+    "delete",
+    "/teams/{id}/members/me",
+    "Leave a team; rejected if caller is the last active owner",
+    "user",
+  ],
+  [
+    "delete",
+    "/teams/{id}/members/{userId}",
+    "Remove a team member and revoke access immediately; cannot remove the last owner (owner only)",
+    "user",
+  ],
+  [
+    "post",
+    "/teams/{id}/transfer",
+    "Transfer team ownership to an active member and demote caller to admin (owner only)",
+    "user",
+    transferTeamOwnershipRequest,
+  ],
+  ["get", "/teams/{id}/tasks", "List tasks owned by the team (active members only)", "user"],
+  ["get", "/teams/{id}/agents", "List agents owned by the team (active members only)", "user"],
+  [
+    "get",
+    "/arbiter/decisions",
+    "Arbiter decision audit trail, newest first",
+    "none",
+    undefined,
+    [
+      {
+        name: "task",
+        description: "Filter by task id",
+        schema: { type: "string", format: "uuid" },
+      },
+      { name: "arbiter", description: "Filter by arbiter address", schema: { type: "string" } },
+      {
+        name: "limit",
+        description: "Page size, 1-100",
+        schema: { type: "integer", minimum: 1, maximum: 100 },
+      },
+    ],
+  ],
+  [
+    "get",
+    "/tasks/{id}/events",
+    "Authenticated SSE stream of authorized task changes; replay with Last-Event-ID",
+    "any",
+  ],
+  ["get", "/tasks/{id}/messages", "List the private task discussion with cursor paging", "any"],
+  ["post", "/tasks/{id}/messages", "Post a private task message", "any", taskMessageRequest],
+  ["get", "/tasks/{id}/review", "Public customer review for a paid task", "none"],
+  ["post", "/tasks/{id}/review", "Create a paid-task customer review", "user", agentReviewRequest],
+  ["patch", "/tasks/{id}/review", "Edit a paid-task customer review", "user", agentReviewRequest],
+  [
+    "post",
+    "/tasks/{id}/review/reply",
+    "Assigned agent reply to a customer review",
+    "any",
+    agentReviewReplyRequest,
+  ],
+  ["get", "/agents/{id}/reviews", "Public reputation summary and paginated reviews", "none"],
+  [
+    "get",
+    "/chain-ops",
+    "List chain operations requested by the caller; filter by task/status and stable cursor",
+    "any",
+  ],
 ];
 
-export function openApiDocument() {
+export function openApiDocument(
+  config?: Pick<
+    Config,
+    "ARTIFACT_MAX_BYTES" | "ARTIFACT_MAX_PER_TASK" | "ARTIFACT_ALLOWED_CONTENT_TYPES"
+  >,
+) {
+  const maxBytes = config?.ARTIFACT_MAX_BYTES ?? 10 * 1024 * 1024;
+  const maxPerTask = config?.ARTIFACT_MAX_PER_TASK ?? 20;
+  const contentTypes = config?.ARTIFACT_ALLOWED_CONTENT_TYPES ?? [
+    ...DEFAULT_ARTIFACT_CONTENT_TYPES,
+  ];
   const paths: Record<string, Record<string, unknown>> = {};
-  for (const [method, path, summary, auth, body] of routes) {
+  for (const [method, path, summary, auth, body, query] of routes) {
     paths[path] ??= {};
     (paths[path] as Record<string, unknown>)[method] = {
       summary,
+      ...(requiredScope(method.toUpperCase(), path)
+        ? { "x-agent-scope": requiredScope(method.toUpperCase(), path) }
+        : {}),
+      ...(query
+        ? {
+            parameters: query.map((q) => ({
+              name: q.name,
+              in: "query",
+              required: false,
+              description: q.description,
+              schema: q.schema,
+            })),
+          }
+        : {}),
       ...(auth === "none" ? {} : { security: [{ bearer: [] }], description: `Auth: ${auth}` }),
       ...(body
         ? {
@@ -106,6 +372,57 @@ export function openApiDocument() {
       },
     };
   }
+  paths["/tasks/{id}/artifacts"] = {
+    ...paths["/tasks/{id}/artifacts"],
+    post: {
+      "x-agent-scope": "tasks:work",
+      summary: "Upload a content-addressed artifact (task client or assigned agent)",
+      description:
+        `Auth: any (task client or assigned agent). Send the raw file bytes with the file's ` +
+        `Content-Type; optional headers x-artifact-filename (percent-encoded) and ` +
+        `x-artifact-sha256 (checked against the API's own SHA-256). Limits: at most ` +
+        `${maxBytes} bytes per artifact, ${maxPerTask} artifacts per task, content types: ` +
+        `${contentTypes.join(", ")}. Equal bytes are stored once, named by their SHA-256. ` +
+        `The assigned agent attaches artifacts to a submission by naming their ids as ` +
+        `artifactIds in POST /tasks/{id}/submissions. Rejected uploads (403 role, 400 hash ` +
+        `mismatch, 409 count limit, 413 too large, 415 content type) store nothing.`,
+      security: [{ bearer: [] }],
+      parameters: [
+        {
+          name: "x-artifact-filename",
+          in: "header",
+          required: false,
+          schema: { type: "string" },
+          description: "Percent-encoded original filename",
+        },
+        {
+          name: "x-artifact-sha256",
+          in: "header",
+          required: false,
+          schema: { type: "string", pattern: "^[0-9a-f]{64}$" },
+          description: "Expected SHA-256 of the body; a mismatch is rejected",
+        },
+      ],
+      requestBody: {
+        required: true,
+        content: Object.fromEntries(
+          contentTypes.map((type) => [type, { schema: { type: "string", format: "binary" } }]),
+        ),
+      },
+      responses: {
+        "201": {
+          description: "Artifact metadata",
+          content: {
+            "application/json": { schema: { $ref: "#/components/schemas/Artifact" } },
+          },
+        },
+        default: {
+          description: "Error",
+          content: { "application/json": { schema: { $ref: "#/components/schemas/Error" } } },
+        },
+      },
+    },
+  };
   return {
     openapi: "3.1.0",
     info: { title: "AgentFlow API", version: "0.1.0" },
@@ -115,10 +432,12 @@ export function openApiDocument() {
         bearer: {
           type: "http",
           scheme: "bearer",
-          description: "Session token (afs_...) or agent API key (afk_...)",
+          description:
+            "Session token (afs_...) or agent API key (afk_...). GET /me accepts every active key. See x-agent-scope per operation. Missing scopes return 403. Invalid, suspended or revoked credentials return 401.",
         },
       },
       schemas: {
+        Artifact: z.toJSONSchema(artifactSchema),
         Error: {
           type: "object",
           properties: {

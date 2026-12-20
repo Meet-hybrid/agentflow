@@ -1,3 +1,4 @@
+import { Link } from "react-router";
 import { api } from "../api.ts";
 import { Empty, ErrorBox, Loading, StatusBadge, short, useAsync } from "../components/ui.tsx";
 
@@ -10,6 +11,8 @@ interface AgentRow {
   status: string;
   operator: string;
   tasks_paid: number;
+  rating_count: number;
+  average_rating: number;
 }
 
 export function Agents() {
@@ -38,7 +41,7 @@ export function Agents() {
         {data?.map((a) => (
           <li key={a.id} className="card">
             <div className="card-head">
-              <strong>{a.name}</strong>
+              <Link to={`/agents/${a.id}`}>{a.name}</Link>
               <StatusBadge status={a.status} />
             </div>
             <p className="muted">{a.description}</p>
@@ -58,6 +61,14 @@ export function Agents() {
               <div>
                 <dt>Paid tasks</dt>
                 <dd>{a.tasks_paid}</dd>
+              </div>
+              <div>
+                <dt>Reputation</dt>
+                <dd>
+                  {a.rating_count
+                    ? `${a.average_rating.toFixed(1)} / 5 (${a.rating_count} reviews)`
+                    : "No reviews yet"}
+                </dd>
               </div>
             </dl>
           </li>

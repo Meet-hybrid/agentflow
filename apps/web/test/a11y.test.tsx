@@ -106,6 +106,38 @@ vi.mock("../src/api.ts", () => {
     ApiError,
     api: vi.fn().mockResolvedValue([]),
     setToken: vi.fn(),
+    formatBytes: (bytes: number) =>
+      bytes < 1024
+        ? `${bytes} B`
+        : bytes < 1024 * 1024
+          ? `${(bytes / 1024).toFixed(1)} KiB`
+          : `${(bytes / (1024 * 1024)).toFixed(1)} MiB`,
+    validateArtifactFile: vi.fn(() => null),
+    listArtifacts: vi.fn(async () => []),
+    uploadArtifact: vi.fn(async () => ({})),
+    downloadArtifact: vi.fn(async () => {}),
+    openTaskStream: vi.fn(async () => () => {}),
+    getTaskReview: vi.fn(async () => null),
+    createTaskReview: vi.fn(async () => ({})),
+    editTaskReview: vi.fn(async () => ({})),
+    replyTaskReview: vi.fn(async () => ({})),
+    listTaskMessages: vi.fn(async () => ({ items: [], nextCursor: null })),
+    postTaskMessage: vi.fn(async () => ({})),
+    getDisputeCase: vi.fn(async () => null),
+    saveDisputeCase: vi.fn(async () => ({})),
+    listTeams: vi.fn(async () => []),
+    createTeam: vi.fn(async () => ({})),
+    getTeam: vi.fn(async () => null),
+    updateTeam: vi.fn(async () => ({})),
+    deleteTeam: vi.fn(async () => ({ deleted: true })),
+    addTeamMember: vi.fn(async () => ({})),
+    acceptTeamMembership: vi.fn(async () => ({})),
+    updateTeamMemberRole: vi.fn(async () => ({})),
+    removeTeamMember: vi.fn(async () => ({ removed: true })),
+    leaveTeam: vi.fn(async () => ({ removed: true })),
+    transferTeamOwnership: vi.fn(async () => ({})),
+    listTeamTasks: vi.fn(async () => []),
+    listTeamAgents: vi.fn(async () => []),
   };
 });
 
@@ -120,6 +152,11 @@ const baseConfig: AppConfig = {
   escrowContractId: `C${"A".repeat(55)}`,
   arbiter: `G${"A".repeat(55)}`,
   assets: [{ code: "XLM", contractId: `C${"B".repeat(55)}`, decimals: 7 }],
+  artifacts: {
+    maxBytes: 10 * 1024 * 1024,
+    maxPerTask: 20,
+    contentTypes: ["application/pdf", "image/png", "text/plain"],
+  },
 };
 
 const baseSession = {
@@ -256,16 +293,20 @@ describe("a11y: Arbiter page", () => {
       me: { user: { id: "u1", address: `G${"A".repeat(55)}`, isArbiter: true }, agents: [] },
     });
     const { api } = await import("../src/api.ts");
-    vi.mocked(api).mockResolvedValue([
-      {
-        id: "d1",
-        task_id: "t1",
-        title: "Test task",
-        reason: "Work not done",
-        opened_by_type: "client",
-        created_at: new Date().toISOString(),
-      },
-    ]);
+    vi.mocked(api).mockImplementation(async (_method, path) => {
+      if (String(path) === "/arbiter/disputes")
+        return [
+          {
+            id: "d1",
+            task_id: "t1",
+            title: "Test task",
+            reason: "Work not done",
+            opened_by_type: "client",
+            created_at: new Date().toISOString(),
+          },
+        ] as never;
+      return [] as never;
+    });
     const results = await renderAndAxe(<Arbiter />);
     expect(results).toHaveNoViolations();
   });

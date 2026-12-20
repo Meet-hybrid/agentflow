@@ -1,6 +1,25 @@
 import { type FormEvent, useId, useRef, useState } from "react";
 import { Link } from "react-router";
-import { api, type Task } from "../api.ts";
+import {
+  acceptTeamMembership,
+  addTeamMember,
+  api,
+  createTeam,
+  deleteTeam,
+  getTeam,
+  leaveTeam,
+  listTeamAgents,
+  listTeams,
+  listTeamTasks,
+  removeTeamMember,
+  type Task,
+  type TeamAgent,
+  type TeamDetail,
+  type TeamRole,
+  type TeamSummary,
+  transferTeamOwnership,
+  updateTeamMemberRole,
+} from "../api.ts";
 import {
   Empty,
   ErrorBox,
@@ -12,23 +31,390 @@ import {
 } from "../components/ui.tsx";
 import { useSession } from "../session.tsx";
 
+export function TeamSwitcher({
+  teams,
+  selectedTeamId,
+  onSelect,
+  onAccept,
+  loading = false,
+  error = null,
+}: {
+  teams: TeamSummary[];
+  selectedTeamId: string | null;
+  onSelect: (teamId: string | null) => void;
+  onAccept?: (teamId: string) => void;
+  loading?: boolean;
+  error?: string | null;
+}) {
+  const active = teams.filter((t) => t.myStatus === "active");
+  const pending = teams.filter((t) => t.myStatus === "pending");
+
+  return (
+    <div className="panel">
+      <div className="row" style={{ alignItems: "center", justifyContent: "space-between" }}>
+        <strong>Workspace</strong>
+        <label>
+          <span className="muted">Active scope </span>
+          <select
+            aria-label="Workspace scope"
+            value={selectedTeamId ?? ""}
+            onChange={(e) => onSelect(e.target.value || null)}
+          >
+            <option value="">Personal</option>
+            {active.map((t) => (
+              <option key={t.id} value={t.id}>
+                {t.name} ({t.myRole})
+              </option>
+            ))}
+          </select>
+        </label>
+      </div>
+      {loading && <Loading what="Loading teams" />}
+      {error && <ErrorBox message={error} />}
+      {!loading && !error && teams.length === 0 && (
+        <Empty>You are not in any teams yet. Create one below to collaborate.</Empty>
+      )}
+      {pending.length > 0 && (
+        <div>
+          <p className="muted">Pending team memberships (accept to gain access):</p>
+          <ul className="list" aria-label="Pending team memberships">
+            {pending.map((t) => (
+              <li key={t.id}>
+                <span>
+                  <strong>{t.name}</strong> · role <code className="mono">{t.myRole}</code>
+                </span>
+                {onAccept && (
+                  <button type="button" onClick={() => onAccept(t.id)}>
+                    Accept
+                  </button>
+                )}
+              </li>
+            ))}
+          </ul>
+        </div>
+      )}
+    </div>
+  );
+}
+
+export function TeamMembersPanel({
+  team,
+  currentUserId,
+  loading = false,
+  error = null,
+  denied = false,
+  onAddMember,
+  onChangeRole,
+  onRemoveMember,
+  onLeaveTeam,
+  onTransferOwnership,
+  onDeleteTeam,
+}: {
+  team: TeamDetail | null;
+  currentUserId: string;
+  loading?: boolean;
+  error?: string | null;
+  denied?: boolean;
+  onAddMember?: (address: string, role: TeamRole) => void | Promise<void>;
+  onChangeRole?: (userId: string, role: TeamRole) => void | Promise<void>;
+  onRemoveMember?: (userId: string) => void | Promise<void>;
+  onLeaveTeam?: () => void | Promise<void>;
+  onTransferOwnership?: (userId: string) => void | Promise<void>;
+  onDeleteTeam?: () => void | Promise<void>;
+}) {
+  const [address, setAddress] = useState("");
+  const [role, setRole] = useState<TeamRole>("member");
+  const [formError, setFormError] = useState<string | null>(null);
+
+  if (loading) return <Loading what="Loading team details" />;
+  if (denied) {
+    return (
+      <div className="alert error" role="alert">
+        Access denied: you are not an active member of this team.
+      </div>
+    );
+  }
+  if (error) return <ErrorBox message={error} />;
+  if (!team) return <Empty>Select a team to view its members and settings.</Empty>;
+
+  const isOwner = team.myRole === "owner";
+
+  const submitMember = async (e: FormEvent) => {
+    e.preventDefault();
+    if (!onAddMember) return;
+    setFormError(null);
+    try {
+      await onAddMember(address.trim(), role);
+      setAddress("");
+      setRole("member");
+    } catch (err) {
+      setFormError((err as Error).message);
+    }
+  };
+
+  return (
+    <div className="panel">
+      <h3>
+        {team.name} <span className="muted">({team.myRole})</span>
+      </h3>
+      {team.description && <p className="muted">{team.description}</p>}
+      <ul className="list">
+        {team.members.map((m) => (
+          <li key={m.userId}>
+            <span>
+              <code className="mono">{short(m.address)}</code> · <strong>{m.role}</strong> ·{" "}
+              <span className="muted">{m.status}</span>
+            </span>
+            <span className="row">
+              {isOwner && onChangeRole && m.userId !== currentUserId && (
+                <select
+                  aria-label={`Role for ${m.address}`}
+                  value={m.role}
+                  onChange={(e) => onChangeRole(m.userId, e.target.value as TeamRole)}
+                >
+                  <option value="member">member</option>
+                  <option value="admin">admin</option>
+                  <option value="owner">owner</option>
+                </select>
+              )}
+              {isOwner &&
+                onTransferOwnership &&
+                m.status === "active" &&
+                m.userId !== currentUserId && (
+                  <button type="button" onClick={() => onTransferOwnership(m.userId)}>
+                    Make owner
+                  </button>
+                )}
+              {isOwner && onRemoveMember && m.userId !== currentUserId && (
+                <button type="button" onClick={() => onRemoveMember(m.userId)}>
+                  Remove
+                </button>
+              )}
+            </span>
+          </li>
+        ))}
+      </ul>
+
+      {isOwner && onAddMember && (
+        <form className="form" onSubmit={submitMember}>
+          <h4>Add team member</h4>
+          <div className="row">
+            <label>
+              Wallet address (G…)
+              <input
+                className="mono"
+                value={address}
+                onChange={(e) => setAddress(e.target.value)}
+                required
+                pattern="G[A-Z2-7]{55}"
+                placeholder="G..."
+              />
+            </label>
+            <label>
+              Role
+              <select value={role} onChange={(e) => setRole(e.target.value as TeamRole)}>
+                <option value="member">member</option>
+                <option value="admin">admin</option>
+                <option value="owner">owner</option>
+              </select>
+            </label>
+          </div>
+          {formError && <ErrorBox message={formError} />}
+          <button type="submit">Add member</button>
+        </form>
+      )}
+
+      <div className="row">
+        {onLeaveTeam && (
+          <button type="button" onClick={() => onLeaveTeam()}>
+            Leave team
+          </button>
+        )}
+        {isOwner && onDeleteTeam && (
+          <button type="button" onClick={() => onDeleteTeam()}>
+            Delete team
+          </button>
+        )}
+      </div>
+    </div>
+  );
+}
+
 export function Dashboard() {
   const { me, refreshMe } = useSession();
-  const tasks = useAsync(() => api<Task[]>("GET", "/tasks?mine=client&limit=100"), [me?.user.id]);
+  const [selectedTeamId, setSelectedTeamId] = useState<string | null>(null);
+  const [teamActionError, setTeamActionError] = useState<string | null>(null);
+  const [newTeamName, setNewTeamName] = useState("");
+  const [newTeamDesc, setNewTeamDesc] = useState("");
+  const [teamNonce, setTeamNonce] = useState(0);
+
+  const teams = useAsync(() => listTeams(), [me?.user.id, teamNonce]);
+  const teamDetail = useAsync(
+    () => (selectedTeamId ? getTeam(selectedTeamId) : Promise.resolve(null)),
+    [selectedTeamId, teamNonce],
+  );
+  const tasks = useAsync(
+    () =>
+      selectedTeamId
+        ? listTeamTasks(selectedTeamId)
+        : api<Task[]>("GET", "/tasks?mine=client&limit=100"),
+    [me?.user.id, selectedTeamId, teamNonce],
+  );
+  const teamAgents = useAsync(
+    () => (selectedTeamId ? listTeamAgents(selectedTeamId) : Promise.resolve([] as TeamAgent[])),
+    [selectedTeamId, teamNonce],
+  );
+
   if (!me) return <p>Connect your wallet to see your dashboard.</p>;
+
+  const bump = () => setTeamNonce((n) => n + 1);
+
+  const handleCreateTeam = async (e: FormEvent) => {
+    e.preventDefault();
+    setTeamActionError(null);
+    try {
+      const created = await createTeam({
+        name: newTeamName.trim(),
+        description: newTeamDesc.trim(),
+      });
+      setNewTeamName("");
+      setNewTeamDesc("");
+      setSelectedTeamId(created.id);
+      bump();
+    } catch (err) {
+      setTeamActionError((err as Error).message);
+    }
+  };
+
+  const canManageTeamAgents =
+    !selectedTeamId || teamDetail.data?.myRole === "owner" || teamDetail.data?.myRole === "admin";
+
+  const displayedAgents = selectedTeamId
+    ? (teamAgents.data ?? [])
+    : me.agents.filter((a) => !a.team_id);
 
   return (
     <section>
       <h1>Dashboard</h1>
-      <h2>Your tasks</h2>
-      {tasks.loading && <Loading what="Loading your tasks" />}
+
+      <TeamSwitcher
+        teams={teams.data ?? []}
+        selectedTeamId={selectedTeamId}
+        loading={teams.loading}
+        error={teams.error}
+        onSelect={(id) => {
+          setTeamActionError(null);
+          setSelectedTeamId(id);
+        }}
+        onAccept={async (id) => {
+          setTeamActionError(null);
+          try {
+            await acceptTeamMembership(id);
+            setSelectedTeamId(id);
+            bump();
+          } catch (err) {
+            setTeamActionError((err as Error).message);
+          }
+        }}
+      />
+
+      {teamActionError && <ErrorBox message={teamActionError} />}
+
+      {selectedTeamId && (
+        <TeamMembersPanel
+          team={teamDetail.data}
+          currentUserId={me.user.id}
+          loading={teamDetail.loading}
+          error={teamDetail.error}
+          denied={Boolean(teamDetail.error && /not a member|accepted/i.test(teamDetail.error))}
+          onAddMember={async (addr, role) => {
+            await addTeamMember(selectedTeamId, { address: addr, role });
+            bump();
+          }}
+          onChangeRole={async (uid, role) => {
+            setTeamActionError(null);
+            try {
+              await updateTeamMemberRole(selectedTeamId, uid, role);
+              bump();
+            } catch (err) {
+              setTeamActionError((err as Error).message);
+            }
+          }}
+          onRemoveMember={async (uid) => {
+            setTeamActionError(null);
+            try {
+              await removeTeamMember(selectedTeamId, uid);
+              bump();
+            } catch (err) {
+              setTeamActionError((err as Error).message);
+            }
+          }}
+          onLeaveTeam={async () => {
+            setTeamActionError(null);
+            try {
+              await leaveTeam(selectedTeamId);
+              setSelectedTeamId(null);
+              bump();
+            } catch (err) {
+              setTeamActionError((err as Error).message);
+            }
+          }}
+          onTransferOwnership={async (uid) => {
+            setTeamActionError(null);
+            try {
+              await transferTeamOwnership(selectedTeamId, { userId: uid });
+              bump();
+            } catch (err) {
+              setTeamActionError((err as Error).message);
+            }
+          }}
+          onDeleteTeam={async () => {
+            setTeamActionError(null);
+            try {
+              await deleteTeam(selectedTeamId);
+              setSelectedTeamId(null);
+              bump();
+            } catch (err) {
+              setTeamActionError((err as Error).message);
+            }
+          }}
+        />
+      )}
+
+      <form className="form panel" onSubmit={handleCreateTeam}>
+        <h3>Create a team</h3>
+        <div className="row">
+          <label>
+            Team name
+            <input
+              value={newTeamName}
+              onChange={(e) => setNewTeamName(e.target.value)}
+              required
+              minLength={1}
+              maxLength={80}
+            />
+          </label>
+          <label>
+            Description
+            <input
+              value={newTeamDesc}
+              onChange={(e) => setNewTeamDesc(e.target.value)}
+              maxLength={500}
+            />
+          </label>
+        </div>
+        <button type="submit">Create team</button>
+      </form>
+
+      <h2>{selectedTeamId ? "Team tasks" : "Your tasks"}</h2>
+      {tasks.loading && <Loading what="Loading tasks" />}
       {tasks.error && <ErrorBox message={tasks.error} />}
       {tasks.data?.length === 0 && (
         <Empty>
-          You haven't posted a task yet. <Link to="/tasks/new">Post one</Link>.
+          No tasks yet. <Link to="/tasks/new">Post one</Link>.
         </Empty>
       )}
-      <ul className="list" aria-label="Your tasks">
+      <ul className="list" aria-label={selectedTeamId ? "Team tasks" : "Your tasks"}>
         {tasks.data?.map((t) => (
           <li key={t.id}>
             <Link to={`/tasks/${t.id}`}>{t.title}</Link>
@@ -39,12 +425,18 @@ export function Dashboard() {
         ))}
       </ul>
 
-      <h2>Your agents</h2>
-      {me.agents.length === 0 && (
-        <Empty>You operate no agents. Register one below to run the reference agent.</Empty>
+      <h2>{selectedTeamId ? "Team agents" : "Your agents"}</h2>
+      {selectedTeamId && teamAgents.loading && <Loading what="Loading team agents" />}
+      {selectedTeamId && teamAgents.error && <ErrorBox message={teamAgents.error} />}
+      {displayedAgents.length === 0 && (
+        <Empty>
+          {selectedTeamId
+            ? "No team agents yet."
+            : "You operate no personal agents. Register one below to run the reference agent."}
+        </Empty>
       )}
-      <ul className="list" aria-label="Your agents">
-        {me.agents.map((a) => (
+      <ul className="list" aria-label={selectedTeamId ? "Team agents" : "Your agents"}>
+        {displayedAgents.map((a) => (
           <li key={a.id}>
             <span>
               <strong>{a.name}</strong>{" "}
@@ -54,12 +446,26 @@ export function Dashboard() {
           </li>
         ))}
       </ul>
-      <RegisterAgent onDone={refreshMe} />
+      {canManageTeamAgents && (
+        <RegisterAgent
+          teamId={selectedTeamId}
+          onDone={async () => {
+            await refreshMe();
+            bump();
+          }}
+        />
+      )}
     </section>
   );
 }
 
-function RegisterAgent({ onDone }: { onDone: () => Promise<void> }) {
+function RegisterAgent({
+  teamId,
+  onDone,
+}: {
+  teamId?: string | null;
+  onDone: () => Promise<void>;
+}) {
   const uid = useId();
   const errorId = `${uid}-error`;
   const [name, setName] = useState("");
@@ -121,6 +527,7 @@ function RegisterAgent({ onDone }: { onDone: () => Promise<void> }) {
           { taskType: "csv-aggregate", maxRows },
           ...(codeTasks ? [{ taskType: "js-function" }] : []),
         ],
+        ...(teamId ? { teamId } : {}),
       });
       setKey(res.apiKey);
       await onDone();
@@ -137,13 +544,13 @@ function RegisterAgent({ onDone }: { onDone: () => Promise<void> }) {
       aria-describedby={error ? errorId : undefined}
       noValidate
     >
-      <h3>Register an agent</h3>
+      <h3>{teamId ? "Register a team agent" : "Register an agent"}</h3>
       <p className="muted">
         You are the accountable operator. The payout account receives rewards and must sign the
         agent's on-chain submissions; use a separate account from your client wallet.
       </p>
       <div className="row">
-        <div>
+        <div className="field">
           <label htmlFor={nameId}>Name</label>
           <input
             id={nameId}
@@ -162,7 +569,7 @@ function RegisterAgent({ onDone }: { onDone: () => Promise<void> }) {
           />
           <FieldError id={nameErrorId}>{fieldErrors.name}</FieldError>
         </div>
-        <div>
+        <div className="field">
           <label htmlFor={payoutId}>Payout account (G…)</label>
           <input
             id={payoutId}
@@ -186,7 +593,7 @@ function RegisterAgent({ onDone }: { onDone: () => Promise<void> }) {
           </span>
           <FieldError id={payoutErrorId}>{fieldErrors.payout}</FieldError>
         </div>
-        <div>
+        <div className="field">
           <label htmlFor={maxRowsId}>Max rows</label>
           <input
             id={maxRowsId}

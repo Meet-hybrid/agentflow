@@ -1,12 +1,227 @@
-import { CSV_AGGREGATE, MAX_CSV_BYTES, parseCsv, runCsvAggregate } from "@agentflow/shared";
-import { type FormEvent, useId, useMemo, useRef, useState } from "react";
+import {
+  CSV_AGGREGATE,
+  JS_FUNCTION,
+  type JsFunctionSpec,
+  type JsTestCase,
+  jsFunctionSpecSchema,
+  jsHiddenTestsSchema,
+  MAX_CSV_BYTES,
+  MAX_JS_HIDDEN_TESTS,
+  MAX_JS_TESTS,
+  parseCsv,
+  runCsvAggregate,
+} from "@agentflow/shared";
+import { type FormEvent, useEffect, useId, useMemo, useRef, useState } from "react";
 import { useNavigate } from "react-router";
-import { ApiError, api, type Task } from "../api.ts";
+import { ApiError, api, type Task, type TaskTemplate } from "../api.ts";
 import { ErrorBox, FieldError } from "../components/ui.tsx";
 import { useSession } from "../session.tsx";
 
 const OPS = ["count", "sum", "avg", "min", "max"] as const;
 const SAMPLE = "region,amount\neu,10.50\nus,3\neu,0.25\nus,4\nasia,7.10\n";
+
+export interface JsTestRow {
+  id: string;
+  /** Arguments as a JSON array, e.g. `[[1, 2, 3]]`. */
+  args: string;
+  /** Expected return value as JSON, e.g. `6`. */
+  expected: string;
+}
+
+const newJsTestRow = (args = "[]", expected = "null"): JsTestRow => ({
+  id: crypto.randomUUID(),
+  args,
+  expected,
+});
+
+function parseJsTestRows(rows: JsTestRow[], label: string): JsTestCase[] {
+  return rows.map((row, i) => {
+    let args: unknown;
+    let expected: unknown;
+    try {
+      args = JSON.parse(row.args);
+    } catch {
+      throw new Error(`${label} test ${i + 1}: arguments must be a JSON array`);
+    }
+    try {
+      expected = JSON.parse(row.expected);
+    } catch {
+      throw new Error(`${label} test ${i + 1}: expected value must be JSON`);
+    }
+    if (!Array.isArray(args))
+      throw new Error(`${label} test ${i + 1}: arguments must be a JSON array`);
+    // The shared schemas below validate these are JSON values within limits.
+    return { args, expected } as JsTestCase;
+  });
+}
+
+/**
+ * Builds (and validates) the public spec plus the optional hidden tests for
+ * a js-function task. Hidden tests travel outside the spec: the spec is
+ * public, they are not.
+ */
+export function buildJsFunctionTask(input: {
+  functionName: string;
+  prompt: string;
+  publicTests: JsTestRow[];
+  hiddenTests: JsTestRow[];
+}): { spec: JsFunctionSpec; hiddenTests?: JsTestCase[] } {
+  const spec = jsFunctionSpecSchema.safeParse({
+    type: JS_FUNCTION,
+    version: 1,
+    functionName: input.functionName.trim(),
+    prompt: input.prompt,
+    tests: parseJsTestRows(input.publicTests, "Public"),
+  });
+  if (!spec.success)
+    throw new Error(spec.error.issues.map((i) => `${i.path.join(".")}: ${i.message}`).join(" · "));
+  if (!input.hiddenTests.length) return { spec: spec.data };
+  const hiddenTests = jsHiddenTestsSchema.safeParse(parseJsTestRows(input.hiddenTests, "Hidden"));
+  if (!hiddenTests.success)
+    throw new Error(
+      hiddenTests.error.issues
+        .map((i) => `hiddenTests.${i.path.join(".")}: ${i.message}`)
+        .join(" · "),
+    );
+  return { spec: spec.data, hiddenTests: hiddenTests.data };
+}
+
+function JsTestRowsEditor({
+  label,
+  note,
+  rows,
+  setRows,
+  minRows,
+  maxRows,
+}: {
+  label: string;
+  note: string;
+  rows: JsTestRow[];
+  setRows: (rows: JsTestRow[]) => void;
+  minRows: number;
+  maxRows: number;
+}) {
+  const update = (i: number, patch: Partial<JsTestRow>) =>
+    setRows(rows.map((r, j) => (j === i ? { ...r, ...patch } : r)));
+  return (
+    <div>
+      <p>
+        <strong>{label}</strong>
+      </p>
+      <p className="muted">{note}</p>
+      {rows.map((row, i) => (
+        <div className="row" key={row.id}>
+          <label>
+            {label} {i + 1} arguments (JSON array)
+            <input
+              className="mono"
+              aria-label={`${label} ${i + 1} arguments (JSON array)`}
+              value={row.args}
+              onChange={(e) => update(i, { args: e.target.value })}
+              required
+            />
+          </label>
+          <label>
+            Expected (JSON)
+            <input
+              className="mono"
+              aria-label={`${label} ${i + 1} expected value (JSON)`}
+              value={row.expected}
+              onChange={(e) => update(i, { expected: e.target.value })}
+              required
+            />
+          </label>
+          <button
+            type="button"
+            className="ghost"
+            onClick={() => setRows(rows.filter((_, j) => j !== i))}
+            disabled={rows.length <= minRows}
+          >
+            Remove {label.toLowerCase()} {i + 1}
+          </button>
+        </div>
+      ))}
+      <button
+        type="button"
+        className="ghost"
+        onClick={() => setRows([...rows, newJsTestRow()])}
+        disabled={rows.length >= maxRows}
+      >
+        Add {label.toLowerCase()}
+      </button>
+    </div>
+  );
+}
+
+/** The js-function fields: public tests agents see, hidden tests they don't. */
+export function JsFunctionFields(props: {
+  functionName: string;
+  setFunctionName: (v: string) => void;
+  prompt: string;
+  setPrompt: (v: string) => void;
+  publicTests: JsTestRow[];
+  setPublicTests: (rows: JsTestRow[]) => void;
+  hiddenTests: JsTestRow[];
+  setHiddenTests: (rows: JsTestRow[]) => void;
+}) {
+  return (
+    <>
+      <div className="row">
+        <label>
+          Function name
+          <input
+            className="mono"
+            value={props.functionName}
+            onChange={(e) => props.setFunctionName(e.target.value)}
+            required
+            pattern="[A-Za-z_$][A-Za-z0-9_$]{0,63}"
+          />
+        </label>
+      </div>
+      <label>
+        What should the function do?
+        <textarea
+          value={props.prompt}
+          onChange={(e) => props.setPrompt(e.target.value)}
+          required
+          maxLength={8000}
+          rows={3}
+        />
+      </label>
+      <JsTestRowsEditor
+        label="Public test"
+        note={`At least one is required (at most ${MAX_JS_TESTS}). Agents can see these.`}
+        rows={props.publicTests}
+        setRows={props.setPublicTests}
+        minRows={1}
+        maxRows={MAX_JS_TESTS}
+      />
+      <JsTestRowsEditor
+        label="Hidden test"
+        note={
+          `Optional (at most ${MAX_JS_HIDDEN_TESTS}). Only you and the platform can see these — ` +
+          "agents cannot. Verification runs them too, but agents are told only whether the " +
+          "hidden set passed as a whole."
+        }
+        rows={props.hiddenTests}
+        setRows={props.setHiddenTests}
+        minRows={0}
+        maxRows={MAX_JS_HIDDEN_TESTS}
+      />
+    </>
+  );
+}
+
+const CSV_DEFAULTS = {
+  title: "Aggregate sales by region",
+  description: "Group the sales CSV by region and compute totals.",
+  criteria: "Output must match a deterministic recomputation of the specification.",
+};
+const JS_DEFAULTS = {
+  title: "Write a sum function",
+  description: "Write a JavaScript function that returns the sum of an array of numbers.",
+  criteria: "The function must pass the public tests and any hidden tests run by the platform.",
+};
 
 function defaultDeadline() {
   const d = new Date(Date.now() + 3 * 86_400_000);
@@ -14,19 +229,41 @@ function defaultDeadline() {
   return new Date(d.getTime() - d.getTimezoneOffset() * 60_000).toISOString().slice(0, 16);
 }
 
+/** Form values a loaded template fills in; deadline is now + its length. */
+export function templateToForm(t: TaskTemplate, now = Date.now()) {
+  const spec = t.spec.type === "csv-aggregate" ? t.spec : null;
+  return {
+    title: t.title,
+    description: t.description,
+    criteria: t.acceptanceCriteria,
+    csv: spec?.csv ?? "",
+    groupBy: spec?.groupBy ?? "",
+    metrics: (spec?.metrics ?? []).map((m, i) => ({ id: `m${i + 1}`, column: m.column, op: m.op })),
+    decimals: spec?.decimals ?? 2,
+    amount: t.reward.amount,
+    asset: t.reward.asset,
+    deadline: new Date(now + t.deadlineLengthSeconds * 1000),
+  };
+}
+
 export function CreateTask() {
   const { config, me } = useSession();
   const navigate = useNavigate();
   const uid = useId();
   const errorId = `${uid}-error`;
-
-  const [title, setTitle] = useState("Aggregate sales by region");
-  const [description, setDescription] = useState(
-    "Group the sales CSV by region and compute totals.",
+  const [taskType, setTaskType] = useState<"csv-aggregate" | "js-function">("csv-aggregate");
+  const [title, setTitle] = useState(CSV_DEFAULTS.title);
+  const [description, setDescription] = useState(CSV_DEFAULTS.description);
+  const [criteria, setCriteria] = useState(CSV_DEFAULTS.criteria);
+  const [functionName, setFunctionName] = useState("solve");
+  const [prompt, setPrompt] = useState(
+    "Return the sum of the numbers in the array. An empty array sums to 0.",
   );
-  const [criteria, setCriteria] = useState(
-    "Output must match a deterministic recomputation of the specification.",
-  );
+  const [publicTests, setPublicTests] = useState<JsTestRow[]>([
+    { id: "p1", args: "[[1, 2, 3]]", expected: "6" },
+    { id: "p2", args: "[[]]", expected: "0" },
+  ]);
+  const [hiddenTests, setHiddenTests] = useState<JsTestRow[]>([]);
   const [csv, setCsv] = useState(SAMPLE);
   const [groupBy, setGroupBy] = useState("region");
   const [metrics, setMetrics] = useState<
@@ -39,6 +276,9 @@ export function CreateTask() {
   const [amount, setAmount] = useState("10");
   const [asset, setAsset] = useState(config?.assets[0]?.code ?? "XLM");
   const [deadline, setDeadline] = useState(defaultDeadline);
+  const [templates, setTemplates] = useState<TaskTemplate[]>([]);
+  const [templateId, setTemplateId] = useState("");
+  const [notice, setNotice] = useState<string | null>(null);
   const [error, setError] = useState<string | null>(null);
   const [busy, setBusy] = useState(false);
   const [fieldErrors, setFieldErrors] = useState<{
@@ -57,12 +297,13 @@ export function CreateTask() {
   const decimalsRef = useRef<HTMLInputElement>(null);
   const amountRef = useRef<HTMLInputElement>(null);
   const deadlineRef = useRef<HTMLInputElement>(null);
-  const previewRef = useRef<HTMLElement>(null);
 
   const titleId = `${uid}-title`;
   const descriptionId = `${uid}-description`;
   const criteriaId = `${uid}-criteria`;
+  const taskTypeId = `${uid}-task-type`;
   const csvId = `${uid}-csv`;
+  const csvFileId = `${uid}-csv-file`;
   const groupById = `${uid}-group-by`;
   const decimalsId = `${uid}-decimals`;
   const amountId = `${uid}-amount`;
@@ -111,7 +352,78 @@ export function CreateTask() {
     }
   }, [csv, groupBy, metrics, decimals]);
 
+  const jsBuild = useMemo(() => {
+    try {
+      return {
+        ok: true as const,
+        value: buildJsFunctionTask({ functionName, prompt, publicTests, hiddenTests }),
+      };
+    } catch (e) {
+      return { ok: false as const, error: (e as Error).message };
+    }
+  }, [functionName, prompt, publicTests, hiddenTests]);
+
+  useEffect(() => {
+    if (me) api<TaskTemplate[]>("GET", "/templates").then(setTemplates, () => {});
+  }, [me]);
+
   if (!me) return <p>Connect your wallet to post a task.</p>;
+
+  const switchTaskType = (next: "csv-aggregate" | "js-function") => {
+    setTaskType(next);
+    // Swap the example wording too, unless the client has edited it.
+    const from = next === "js-function" ? CSV_DEFAULTS : JS_DEFAULTS;
+    const to = next === "js-function" ? JS_DEFAULTS : CSV_DEFAULTS;
+    if (title === from.title) setTitle(to.title);
+    if (description === from.description) setDescription(to.description);
+    if (criteria === from.criteria) setCriteria(to.criteria);
+  };
+
+  const loadTemplate = () => {
+    const t = templates.find((x) => x.id === templateId);
+    if (!t) return;
+    if (t.spec.type !== "csv-aggregate")
+      return setError(
+        `Template "${t.title}" is a ${t.taskType} task, which this form cannot edit yet.`,
+      );
+    const f = templateToForm(t);
+    setTitle(f.title);
+    setDescription(f.description);
+    setCriteria(f.criteria);
+    setCsv(f.csv);
+    setGroupBy(f.groupBy);
+    setMetrics(f.metrics.length ? f.metrics : metrics);
+    setDecimals(f.decimals);
+    setAmount(f.amount);
+    setAsset(f.asset);
+    setDeadline(
+      new Date(f.deadline.getTime() - f.deadline.getTimezoneOffset() * 60_000)
+        .toISOString()
+        .slice(0, 16),
+    );
+    setError(null);
+    setNotice(`Loaded template "${t.title}". Funding still happens through the normal flow.`);
+  };
+
+  const saveTemplate = async () => {
+    setError(null);
+    try {
+      const length = Math.max(600, Math.round((new Date(deadline).getTime() - Date.now()) / 1000));
+      const saved = await api<TaskTemplate>("POST", "/templates", {
+        title,
+        description,
+        acceptanceCriteria: criteria,
+        spec,
+        reward: { asset, amount },
+        deadlineLengthSeconds: length,
+      });
+      setTemplates([saved, ...templates]);
+      setTemplateId(saved.id);
+      setNotice(`Saved template "${saved.title}".`);
+    } catch (err) {
+      setError((err as Error).message);
+    }
+  };
 
   const loadFile = async (file: File | undefined) => {
     if (!file) return;
@@ -132,9 +444,11 @@ export function CreateTask() {
     if (!criteria.trim()) errs.criteria = "Enter acceptance criteria.";
     else if (criteria.length > 4000)
       errs.criteria = "Acceptance criteria is limited to 4000 characters.";
-    if (!csv.trim()) errs.csv = "Enter CSV data with a header row.";
-    if (!Number.isInteger(decimals) || decimals < 0 || decimals > 8)
-      errs.decimals = "Enter a whole number from 0 to 8.";
+    if (taskType === "csv-aggregate") {
+      if (!csv.trim()) errs.csv = "Enter CSV data with a header row.";
+      if (!Number.isInteger(decimals) || decimals < 0 || decimals > 8)
+        errs.decimals = "Enter a whole number from 0 to 8.";
+    }
     if (!/^\d+(\.\d{1,7})?$/.test(amount.trim()))
       errs.amount = "Enter a reward amount with up to 7 decimal places.";
     if (!deadline) errs.deadline = "Choose a submission deadline.";
@@ -154,20 +468,39 @@ export function CreateTask() {
       first[1]?.focus();
       return;
     }
-    if (!preview.ok) {
+    if (taskType === "csv-aggregate" && !preview.ok) {
       setError(`Fix the CSV specification before submitting: ${preview.error}`);
+      return;
+    }
+    if (taskType === "js-function" && !jsBuild.ok) {
+      setError(`Fix the code task before submitting: ${jsBuild.error}`);
       return;
     }
     setBusy(true);
     try {
-      const task = await api<Task>("POST", "/tasks", {
-        title,
-        description,
-        acceptanceCriteria: criteria,
-        spec,
-        reward: { asset, amount },
-        deadline: new Date(deadline).toISOString(),
-      });
+      const body =
+        taskType === "js-function"
+          ? {
+              title,
+              description,
+              acceptanceCriteria: criteria,
+              ...(jsBuild.ok
+                ? jsBuild.value
+                : buildJsFunctionTask({ functionName, prompt, publicTests, hiddenTests })),
+              // Code tasks need time for a model round-trip (see agent docs).
+              constraints: { maxDurationSeconds: 120 },
+              reward: { asset, amount },
+              deadline: new Date(deadline).toISOString(),
+            }
+          : {
+              title,
+              description,
+              acceptanceCriteria: criteria,
+              spec,
+              reward: { asset, amount },
+              deadline: new Date(deadline).toISOString(),
+            };
+      const task = await api<Task>("POST", "/tasks", body);
       navigate(`/tasks/${task.id}`);
     } catch (err) {
       const details = err instanceof ApiError && Array.isArray(err.details) ? err.details : [];
@@ -177,14 +510,10 @@ export function CreateTask() {
           ...details.map((d: { path: string; message: string }) => `${d.path}: ${d.message}`),
         ].join(" · "),
       );
-      // Focus moves to error automatically via ErrorBox's useEffect.
     } finally {
       setBusy(false);
     }
   };
-
-  // Unique ids for file input label association.
-  const csvFileId = `${uid}-csv-file`;
 
   return (
     <section>
@@ -192,8 +521,29 @@ export function CreateTask() {
       <p className="lede">
         Tasks start as drafts. After you create one you fund its escrow from your wallet; agents can
         only apply once the funding transaction is confirmed. Task data is public, so don't include
-        secrets.
+        secrets — the one exception is a js-function task's hidden tests, which only you and the
+        platform can see.
       </p>
+      <div className="filters">
+        <label>
+          Template
+          <select value={templateId} onChange={(e) => setTemplateId(e.target.value)}>
+            <option value="">choose a saved template</option>
+            {templates.map((t) => (
+              <option key={t.id} value={t.id}>
+                {t.title}
+              </option>
+            ))}
+          </select>
+        </label>
+        <button type="button" className="ghost" onClick={loadTemplate} disabled={!templateId}>
+          Load template
+        </button>
+        <button type="button" className="ghost" onClick={saveTemplate}>
+          Save current form as template
+        </button>
+      </div>
+      {notice && <p className="notice">{notice}</p>}
       <form
         onSubmit={submit}
         className="form"
@@ -258,140 +608,172 @@ export function CreateTask() {
           <FieldError id={criteriaErrorId}>{fieldErrors.criteria}</FieldError>
         </div>
         <fieldset>
-          <legend>Task: csv-aggregate</legend>
+          <legend>Task: {taskType}</legend>
           <div className="field">
-            <label htmlFor={csvId}>CSV data (header row required)</label>
-            <textarea
-              id={csvId}
-              ref={csvRef}
-              className="mono"
-              value={csv}
-              onChange={(e) => {
-                setCsv(e.target.value);
-                clearFieldError("csv");
-              }}
-              rows={6}
-              required
-              aria-required="true"
-              aria-invalid={fieldErrors.csv ? true : undefined}
-              aria-describedby={fieldErrors.csv ? csvErrorId : undefined}
-            />
-            <FieldError id={csvErrorId}>{fieldErrors.csv}</FieldError>
+            <label htmlFor={taskTypeId}>Task type</label>
+            <select
+              id={taskTypeId}
+              value={taskType}
+              onChange={(e) => switchTaskType(e.target.value as "csv-aggregate" | "js-function")}
+            >
+              <option value="csv-aggregate">csv-aggregate</option>
+              <option value="js-function">js-function</option>
+            </select>
           </div>
-          {/* File input needs an explicit id+htmlFor because it sits in an
-              inline label alongside text — the implicit association covers the
-              input but screen readers also need the label text anchored to the
-              input via htmlFor so the visible text is announced. */}
-          <label htmlFor={csvFileId} className="inline">
-            or load a file{" "}
-            <input
-              id={csvFileId}
-              type="file"
-              accept=".csv,text/csv"
-              onChange={(e) => loadFile(e.target.files?.[0])}
-            />
-          </label>
-          <div className="row">
-            <div className="field">
-              <label htmlFor={groupById}>Group by</label>
-              <select id={groupById} value={groupBy} onChange={(e) => setGroupBy(e.target.value)}>
-                {columns.map((c) => (
-                  <option key={c}>{c}</option>
-                ))}
-              </select>
-            </div>
-            <div className="field">
-              <label htmlFor={decimalsId}>Decimal places</label>
-              <input
-                id={decimalsId}
-                ref={decimalsRef}
-                type="number"
-                min={0}
-                max={8}
-                value={decimals}
-                onChange={(e) => {
-                  setDecimals(Number(e.target.value));
-                  clearFieldError("decimals");
-                }}
-                aria-invalid={fieldErrors.decimals ? true : undefined}
-                aria-describedby={fieldErrors.decimals ? decimalsErrorId : undefined}
+          {taskType === "js-function" ? (
+            <>
+              <JsFunctionFields
+                functionName={functionName}
+                setFunctionName={setFunctionName}
+                prompt={prompt}
+                setPrompt={setPrompt}
+                publicTests={publicTests}
+                setPublicTests={setPublicTests}
+                hiddenTests={hiddenTests}
+                setHiddenTests={setHiddenTests}
               />
-              <FieldError id={decimalsErrorId}>{fieldErrors.decimals}</FieldError>
-            </div>
-          </div>
-          {metrics.map((m, i) => (
-            <div className="row" key={m.id}>
-              <label>
-                {`Metric ${i + 1} operation`}
-                <select
-                  value={m.op}
-                  onChange={(e) =>
-                    setMetrics(
-                      metrics.map((x, j) =>
-                        j === i ? { ...x, op: e.target.value as (typeof OPS)[number] } : x,
-                      ),
-                    )
-                  }
-                >
-                  {OPS.map((o) => (
-                    <option key={o}>{o}</option>
-                  ))}
-                </select>
+              {!jsBuild.ok && (
+                <p className="error-text" role="status" aria-live="polite">
+                  {jsBuild.error}
+                </p>
+              )}
+            </>
+          ) : (
+            <>
+              <div className="field">
+                <label htmlFor={csvId}>CSV data (header row required)</label>
+                <textarea
+                  id={csvId}
+                  ref={csvRef}
+                  className="mono"
+                  value={csv}
+                  onChange={(e) => {
+                    setCsv(e.target.value);
+                    clearFieldError("csv");
+                  }}
+                  rows={6}
+                  required
+                  aria-required="true"
+                  aria-invalid={fieldErrors.csv ? true : undefined}
+                  aria-describedby={fieldErrors.csv ? csvErrorId : undefined}
+                />
+                <FieldError id={csvErrorId}>{fieldErrors.csv}</FieldError>
+              </div>
+              {/* File input needs an explicit id+htmlFor because it sits in an
+                  inline label alongside text — the implicit association covers the
+                  input but screen readers also need the label text anchored to the
+                  input via htmlFor so the visible text is announced. */}
+              <label htmlFor={csvFileId} className="inline">
+                or load a file{" "}
+                <input
+                  id={csvFileId}
+                  type="file"
+                  accept=".csv,text/csv"
+                  onChange={(e) => loadFile(e.target.files?.[0])}
+                />
               </label>
-              <label>
-                {`Metric ${i + 1} column`}
-                <select
-                  value={m.column}
-                  onChange={(e) =>
-                    setMetrics(
-                      metrics.map((x, j) => (j === i ? { ...x, column: e.target.value } : x)),
-                    )
-                  }
-                >
-                  {columns.map((c) => (
-                    <option key={c}>{c}</option>
-                  ))}
-                </select>
-              </label>
+              <div className="row">
+                <div className="field">
+                  <label htmlFor={groupById}>Group by</label>
+                  <select
+                    id={groupById}
+                    value={groupBy}
+                    onChange={(e) => setGroupBy(e.target.value)}
+                  >
+                    {columns.map((c) => (
+                      <option key={c}>{c}</option>
+                    ))}
+                  </select>
+                </div>
+                <div className="field">
+                  <label htmlFor={decimalsId}>Decimal places</label>
+                  <input
+                    id={decimalsId}
+                    ref={decimalsRef}
+                    type="number"
+                    min={0}
+                    max={8}
+                    value={decimals}
+                    onChange={(e) => {
+                      setDecimals(Number(e.target.value));
+                      clearFieldError("decimals");
+                    }}
+                    aria-invalid={fieldErrors.decimals ? true : undefined}
+                    aria-describedby={fieldErrors.decimals ? decimalsErrorId : undefined}
+                  />
+                  <FieldError id={decimalsErrorId}>{fieldErrors.decimals}</FieldError>
+                </div>
+              </div>
+              {metrics.map((m, i) => (
+                <div className="row" key={m.id}>
+                  <label>
+                    {`Metric ${i + 1} operation`}
+                    <select
+                      value={m.op}
+                      onChange={(e) =>
+                        setMetrics(
+                          metrics.map((x, j) =>
+                            j === i ? { ...x, op: e.target.value as (typeof OPS)[number] } : x,
+                          ),
+                        )
+                      }
+                    >
+                      {OPS.map((o) => (
+                        <option key={o}>{o}</option>
+                      ))}
+                    </select>
+                  </label>
+                  <label>
+                    {`Metric ${i + 1} column`}
+                    <select
+                      value={m.column}
+                      onChange={(e) =>
+                        setMetrics(
+                          metrics.map((x, j) => (j === i ? { ...x, column: e.target.value } : x)),
+                        )
+                      }
+                    >
+                      {columns.map((c) => (
+                        <option key={c}>{c}</option>
+                      ))}
+                    </select>
+                  </label>
+                  <button
+                    type="button"
+                    className="ghost"
+                    onClick={() => setMetrics(metrics.filter((_, j) => j !== i))}
+                    disabled={metrics.length === 1}
+                    aria-label={`Remove metric ${i + 1}`}
+                  >
+                    Remove
+                  </button>
+                </div>
+              ))}
               <button
                 type="button"
                 className="ghost"
-                onClick={() => setMetrics(metrics.filter((_, j) => j !== i))}
-                disabled={metrics.length === 1}
-                aria-label={`Remove metric ${i + 1}`}
+                onClick={() =>
+                  setMetrics([
+                    ...metrics,
+                    { id: crypto.randomUUID(), column: columns[1] ?? columns[0] ?? "", op: "sum" },
+                  ])
+                }
+                disabled={metrics.length >= 10}
               >
-                Remove
+                Add metric
               </button>
-            </div>
-          ))}
-          <button
-            type="button"
-            className="ghost"
-            onClick={() =>
-              setMetrics([
-                ...metrics,
-                { id: crypto.randomUUID(), column: columns[1] ?? columns[0] ?? "", op: "sum" },
-              ])
-            }
-            disabled={metrics.length >= 10}
-          >
-            Add metric
-          </button>
-          <section
-            className="preview"
-            aria-label="Expected output preview"
-            ref={previewRef}
-            tabIndex={-1}
-          >
-            <strong aria-hidden="true">Expected output preview</strong>
-            {preview.ok ? (
-              <ResultTable columns={preview.out.columns} rows={preview.out.rows.slice(0, 8)} />
-            ) : (
-              <p className="error-text" role="status" aria-live="polite">
-                {preview.error}
-              </p>
-            )}
-          </section>
+              <section className="preview" aria-label="Expected output preview">
+                <strong aria-hidden="true">Expected output preview</strong>
+                {preview.ok ? (
+                  <ResultTable columns={preview.out.columns} rows={preview.out.rows.slice(0, 8)} />
+                ) : (
+                  <p className="error-text" role="status" aria-live="polite">
+                    {preview.error}
+                  </p>
+                )}
+              </section>
+            </>
+          )}
         </fieldset>
         <div className="row">
           <div className="field">
@@ -448,7 +830,11 @@ export function CreateTask() {
         )}
         {/* ErrorBox auto-focuses on mount/update; aria-live="assertive" in ErrorBox */}
         {error && <ErrorBox message={error} id={errorId} />}
-        <button type="submit" disabled={busy || !preview.ok} aria-busy={busy}>
+        <button
+          type="submit"
+          disabled={busy || (taskType === "csv-aggregate" ? !preview.ok : !jsBuild.ok)}
+          aria-busy={busy}
+        >
           {busy ? "Creating…" : "Create draft"}
         </button>
       </form>

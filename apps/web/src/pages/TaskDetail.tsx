@@ -1,7 +1,37 @@
-import type { JsFunctionSpec } from "@agentflow/shared";
+import {
+  DEFAULT_ARTIFACT_CONTENT_TYPES,
+  DISPUTE_MAX_LINKS,
+  DISPUTE_STATEMENT_MAX,
+  type DisputeCaseSubmission,
+  type DisputeCaseView,
+  type DisputeEvidenceLink,
+  isSafeEvidenceUrl,
+  type JsFunctionSpec,
+  type JsTestCase,
+} from "@agentflow/shared";
 import { useCallback, useEffect, useId, useRef, useState } from "react";
-import { useParams } from "react-router";
-import { api, type Task } from "../api.ts";
+import { Link, useParams } from "react-router";
+import {
+  type Artifact,
+  type ArtifactLimits,
+  api,
+  type ChainOp,
+  createTaskReview,
+  downloadArtifact,
+  editTaskReview,
+  formatBytes,
+  getDisputeCase,
+  getTaskReview,
+  listArtifacts,
+  listTaskMessages,
+  openTaskStream,
+  postTaskMessage,
+  replyTaskReview,
+  saveDisputeCase,
+  type Task,
+  uploadArtifact,
+  validateArtifactFile,
+} from "../api.ts";
 import {
   Empty,
   ErrorBox,
@@ -15,7 +45,7 @@ import {
   useAsync,
 } from "../components/ui.tsx";
 import { useSession } from "../session.tsx";
-import { useChainOp } from "../useChainOp.ts";
+import { type Step, useChainOp } from "../useChainOp.ts";
 import { ResultTable } from "./CreateTask.tsx";
 
 interface History {
@@ -48,13 +78,17 @@ interface History {
       | { language: "javascript"; code: string };
     output_sha256: string;
     digest: string;
+    evidence?: { artifactSha256?: string[] };
     verification: {
       matches: boolean;
       expectedOutputSha256?: string;
       error?: string;
       method: string;
+      // test-suite (js-function)
       passed?: number;
       total?: number;
+      /** Pass/fail for the whole hidden set; no per-test detail exists. */
+      hiddenTestsPassed?: boolean;
       failures?: { test: number; error?: string; actual?: unknown; expected?: unknown }[];
     };
     created_at: string;
@@ -81,29 +115,11 @@ interface Application {
   status: string;
 }
 
-const LIVE = new Set([
-  "draft",
-  "open",
-  "assigned",
-  "in_progress",
-  "submitted",
-  "under_review",
-  "approved",
-  "rejected",
-  "disputed",
-]);
-
 export function TaskDetail() {
   const { id = "" } = useParams();
   const { config, me } = useSession();
   const history = useAsync(() => api<History>("GET", `/tasks/${id}/history`), [id, me?.user.id]);
   const status = history.data?.task.status;
-
-  useEffect(() => {
-    if (!status || !LIVE.has(status)) return;
-    const t = setInterval(() => void history.reload(), 8000);
-    return () => clearInterval(t);
-  }, [status, history.reload]);
 
   // Announce task status changes caused by polling or actions.
   const [statusAnnouncement, setStatusAnnouncement] = useState("");
@@ -115,6 +131,38 @@ export function TaskDetail() {
     }
     previousStatus.current = status;
   }, [status]);
+
+  // Keep the page current while the task is active (agents work asynchronously).
+  useEffect(() => {
+    if (!status || ["paid", "resolved", "refunded", "cancelled"].includes(status)) return;
+    let closed = false;
+    let fallback: ReturnType<typeof setInterval> | null = null;
+    let closeStream: (() => void) | null = null;
+    let lastEventId: string | undefined;
+    const start = async () => {
+      closeStream = await openTaskStream(
+        id,
+        {
+          onEvent: (frame) => {
+            if (frame.id) lastEventId = frame.id;
+            void history.reload();
+          },
+          onError: () => {
+            if (closed) return;
+            if (!fallback) fallback = setInterval(() => void history.reload(), 8000);
+            window.setTimeout(() => void start(), 3000);
+          },
+        },
+        lastEventId,
+      );
+    };
+    void start();
+    return () => {
+      closed = true;
+      closeStream?.();
+      if (fallback) clearInterval(fallback);
+    };
+  }, [id, status, history.reload]);
 
   if (history.loading && !history.data) return <Loading what="Loading task" />;
   if (history.error && !history.data) return <ErrorBox message={history.error} />;
@@ -165,7 +213,9 @@ export function TaskDetail() {
               </details>
             </>
           )}
-          {task.spec?.type === "js-function" && <JsFunctionSpecView spec={task.spec} />}
+          {task.spec?.type === "js-function" && (
+            <JsFunctionSpecView spec={task.spec} hiddenTests={task.hiddenTests} />
+          )}
         </div>
         <aside className="panel" aria-label="Escrow details">
           <h2>Escrow</h2>
@@ -192,12 +242,18 @@ export function TaskDetail() {
               <dt>Task id on-chain</dt>
               <dd className="mono">{short(task.onchainId, 8)}</dd>
             </div>
+            {task.teamId && (
+              <div>
+                <dt>Team</dt>
+                <dd className="mono">{short(task.teamId, 8)}</dd>
+              </div>
+            )}
             {task.assignedAgent && (
               <div>
                 <dt>Assigned agent</dt>
                 <dd>
-                  {task.assignedAgent.name} (
-                  <span className="mono">{short(task.assignedAgent.payoutAddress ?? "")}</span>)
+                  <Link to={`/agents/${task.assignedAgent.id}`}>{task.assignedAgent.name}</Link> (
+                  <span className="mono">{short(task.assignedAgent.payoutAddress)}</span>)
                 </dd>
               </div>
             )}
@@ -232,9 +288,71 @@ export function TaskDetail() {
         />
       )}
 
+      {(role === "client" || (role === "arbiter" && task.status === "disputed")) && (
+        <Artifacts task={task} role={role} limits={config.artifacts} />
+      )}
+
       <Submissions history={history.data} />
       <Timeline history={history.data} network={network} />
+      {(role === "client" ||
+        role === "agent" ||
+        (role === "arbiter" && task.status === "disputed")) && <TaskDiscussion task={task} />}
+      {(role === "client" || role === "agent" || role === "arbiter") &&
+        (task.status === "disputed" ||
+          task.status === "resolved" ||
+          history.data.disputes.length > 0) && <DisputeCaseSection taskId={task.id} />}
+      {(role === "client" || role === "agent") && task.status === "paid" && (
+        <TaskReviewSection task={task} role={role} />
+      )}
     </article>
+  );
+}
+
+function PendingOperationPanel({
+  op,
+  step,
+  resume,
+  discard,
+}: {
+  op: ChainOp;
+  step: Step;
+  resume: () => Promise<void>;
+  discard: () => void;
+}) {
+  const [now, setNow] = useState(Date.now());
+  useEffect(() => {
+    const timer = setInterval(() => setNow(Date.now()), 1000);
+    return () => clearInterval(timer);
+  }, []);
+  const remaining = Math.max(0, Math.ceil((new Date(op.expiresAt).getTime() - now) / 1000));
+  const expired = remaining === 0;
+  return (
+    <div className="alert info" role="status">
+      <strong>Pending chain operation</strong>
+      {op.status === "prepared" && !expired && (
+        <p>
+          Prepared for signing · expires in {Math.floor(remaining / 60)}m {remaining % 60}s
+        </p>
+      )}
+      {op.status === "submitted" && <p>Submitted transaction is awaiting network confirmation.</p>}
+      {expired && <p>This prepared operation expired and can no longer be signed.</p>}
+      <div className="btns">
+        {op.status === "prepared" && !expired && (
+          <button
+            type="button"
+            onClick={() => void resume()}
+            disabled={step === "signing" || step === "submitting"}
+          >
+            Sign and submit
+          </button>
+        )}
+        {expired && (
+          <button type="button" className="ghost" onClick={discard}>
+            Discard expired operation
+          </button>
+        )}
+      </div>
+    </div>
   );
 }
 
@@ -255,7 +373,8 @@ function Actions({
   const reasonId = `${uid}-reason`;
   const rulingId = `${uid}-ruling`;
   const bpsId = `${uid}-bps`;
-
+  const reasonErrorId = `${uid}-reason-error`;
+  const rulingErrorId = `${uid}-ruling-error`;
   const op = useChainOp(
     task.id,
     useCallback(() => void reload(), [reload]),
@@ -265,9 +384,6 @@ function Actions({
   const [bps, setBps] = useState(5000);
   const reasonRef = useRef<HTMLTextAreaElement>(null);
   const rulingRef = useRef<HTMLTextAreaElement>(null);
-  const reasonErrorId = `${uid}-reason-error`;
-  const rulingErrorId = `${uid}-ruling-error`;
-
   const apps = useAsync(
     () =>
       role === "client" && task.status === "open"
@@ -277,7 +393,6 @@ function Actions({
   );
   const pastDeadline = Date.now() > new Date(task.deadline).getTime();
   const s = task.status;
-
   /** Validates the reason/ruling is present before running fn; otherwise focuses the field. */
   const needReason = (field: "reason" | "ruling", fn: () => void) => () => {
     if (!reason.trim()) {
@@ -295,9 +410,19 @@ function Actions({
   };
 
   return (
-    <section className="panel actions" aria-label="Task actions">
+    <section className="panel actions">
       <h2>Actions</h2>
       <TxProgress step={op.step} error={op.error} txHash={op.op?.txHash} network={network} />
+      {op.op &&
+        (["prepared", "submitted"].includes(op.op.status) ||
+          (op.step === "failed" && op.op.status === "expired")) && (
+          <PendingOperationPanel
+            op={op.op}
+            step={op.step}
+            resume={op.resume}
+            discard={op.discard}
+          />
+        )}
 
       {role === "client" && s === "draft" && (
         <div className="btns">
@@ -326,7 +451,7 @@ function Actions({
             {apps.data?.map((a) => (
               <li key={a.id}>
                 <div>
-                  <strong>{a.agent_name}</strong>{" "}
+                  <Link to={`/agents/${a.agent_id}`}>{a.agent_name}</Link>{" "}
                   <span className="mono muted">{short(a.payout_address)}</span>
                   <p className="muted">{a.message || a.agent_description}</p>
                 </div>
@@ -496,36 +621,180 @@ function Actions({
   );
 }
 
-function JsFunctionSpecView({ spec }: { spec: JsFunctionSpec }) {
+function Artifacts({
+  task,
+  role,
+  limits: configured,
+}: {
+  task: Task;
+  role: string;
+  limits?: ArtifactLimits;
+}) {
+  const limits: ArtifactLimits = configured ?? {
+    maxBytes: 10 * 1024 * 1024,
+    maxPerTask: 20,
+    contentTypes: [...DEFAULT_ARTIFACT_CONTENT_TYPES],
+  };
+  const artifacts = useAsync(() => listArtifacts(task.id), [task.id]);
+  const [file, setFile] = useState<File | null>(null);
+  const [progress, setProgress] = useState<number | null>(null);
+  const [error, setError] = useState<string | null>(null);
+  const [downloading, setDownloading] = useState<string | null>(null);
+  const input = useRef<HTMLInputElement>(null);
+  const uploading = progress !== null;
+
+  const upload = async () => {
+    if (!file) return;
+    const invalid = validateArtifactFile(file, limits);
+    if (invalid) return setError(invalid);
+    if ((artifacts.data?.length ?? 0) >= limits.maxPerTask) {
+      return setError(`This task already has the maximum of ${limits.maxPerTask} artifacts.`);
+    }
+    setError(null);
+    setProgress(0);
+    try {
+      await uploadArtifact(task.id, file, setProgress);
+      setFile(null);
+      if (input.current) input.current.value = "";
+      await artifacts.reload();
+    } catch (e) {
+      setError((e as Error).message);
+    } finally {
+      setProgress(null);
+    }
+  };
+
+  const download = async (artifact: Artifact) => {
+    setError(null);
+    setDownloading(artifact.id);
+    try {
+      await downloadArtifact(task.id, artifact);
+    } catch (e) {
+      setError((e as Error).message);
+    } finally {
+      setDownloading(null);
+    }
+  };
+
+  return (
+    <section className="panel">
+      <h2>Artifacts</h2>
+      <p className="muted small">
+        Files attached to this task, stored by their SHA-256. Up to {limits.maxPerTask} per task,
+        each at most {formatBytes(limits.maxBytes)}; allowed types: {limits.contentTypes.join(", ")}
+        .{role === "arbiter" && " As arbiter of this disputed task you can download them."}
+      </p>
+      {artifacts.loading && !artifacts.data && <Loading what="Loading artifacts" />}
+      {artifacts.error && <ErrorBox message={artifacts.error} />}
+      {error && <ErrorBox message={error} />}
+      {artifacts.data?.length === 0 && <Empty>No artifacts yet.</Empty>}
+      <ul className="list" aria-label="Task artifacts">
+        {artifacts.data?.map((a) => (
+          <li key={a.id}>
+            <div>
+              <strong>{a.filename}</strong>{" "}
+              {a.submissionId && <span className="badge">submission</span>}
+              <p className="muted small">
+                {formatBytes(a.sizeBytes)} · {a.contentType} · uploaded by the {a.uploaderRole} ·{" "}
+                {fmtDate(a.createdAt)} · sha256 <span className="mono">{short(a.sha256, 10)}</span>
+              </p>
+            </div>
+            <button
+              type="button"
+              className="ghost"
+              onClick={() => void download(a)}
+              disabled={downloading === a.id}
+            >
+              {downloading === a.id ? "Downloading…" : "Download"}
+            </button>
+          </li>
+        ))}
+      </ul>
+      {role === "client" && (
+        <div className="artifact-upload">
+          <label>
+            Attach a file to this task
+            <input
+              ref={input}
+              type="file"
+              accept={limits.contentTypes.join(",")}
+              disabled={uploading}
+              onChange={(e) => {
+                setFile(e.target.files?.[0] ?? null);
+                setError(null);
+              }}
+            />
+          </label>
+          <button type="button" onClick={() => void upload()} disabled={!file || uploading}>
+            {uploading ? "Uploading…" : "Upload artifact"}
+          </button>
+          {progress !== null && (
+            <p role="status" aria-live="polite">
+              <progress value={progress} max={100} /> {progress}%
+            </p>
+          )}
+        </div>
+      )}
+    </section>
+  );
+}
+
+/**
+ * Public spec for everyone; `hiddenTests` is only ever present in the API
+ * response for the task's client, and is marked as invisible to agents.
+ */
+export function JsFunctionSpecView({
+  spec,
+  hiddenTests,
+}: {
+  spec: JsFunctionSpec;
+  hiddenTests?: JsTestCase[];
+}) {
+  const lines = (tests: JsTestCase[]) =>
+    tests
+      .map(
+        (t) => `${spec.functionName}(...${JSON.stringify(t.args)}) → ${JSON.stringify(t.expected)}`,
+      )
+      .join("\n");
   return (
     <>
       <h3>Specification (js-function)</h3>
       <p className="muted">
         Write <code>{spec.functionName}</code> in JavaScript. Checked by running {spec.tests.length}{" "}
-        tests in an isolated interpreter.
+        public tests in an isolated interpreter.
       </p>
       <p className="prewrap">{spec.prompt}</p>
       <details>
-        <summary>Tests</summary>
-        <pre className="mono scroll">
-          {spec.tests
-            .map(
-              (t) =>
-                `${spec.functionName}(...${JSON.stringify(t.args)}) → ${JSON.stringify(t.expected)}`,
-            )
-            .join("\n")}
-        </pre>
+        <summary>Public tests (agents can see these)</summary>
+        <pre className="mono scroll">{lines(spec.tests)}</pre>
       </details>
+      {hiddenTests?.length ? (
+        <details>
+          <summary>Hidden tests — only you can see these; agents cannot</summary>
+          <p className="muted">
+            The platform runs these at verification time. Agents are told only whether the hidden
+            set passed as a whole, never the inputs, expected values or which test failed.
+          </p>
+          <pre className="mono scroll">{lines(hiddenTests)}</pre>
+        </details>
+      ) : null}
     </>
   );
 }
 
-function verificationText(v: History["submissions"][number]["verification"]): string {
+export function verificationText(v: History["submissions"][number]["verification"]): string {
   if (v.method === "test-suite") {
-    if (v.matches) return `Verified: passes all ${v.total} tests, run by the platform.`;
+    const hidden =
+      v.hiddenTestsPassed === undefined
+        ? ""
+        : v.hiddenTestsPassed
+          ? " Hidden tests: passed."
+          : " Hidden tests: failed.";
+    if (v.matches)
+      return `Verified: passes all ${v.total} public tests, run by the platform.${hidden}`;
     const first = v.failures?.[0];
     const why = first?.error ?? (first ? `test ${first.test} returned a different value` : "");
-    return `Passes ${v.passed ?? 0} of ${v.total ?? 0} tests${why ? ` (${why})` : ""}.`;
+    return `Passes ${v.passed ?? 0} of ${v.total ?? 0} public tests${why ? ` (${why})` : ""}.${hidden}`;
   }
   return v.matches
     ? "Verified: matches an independent deterministic recomputation."
@@ -535,7 +804,7 @@ function verificationText(v: History["submissions"][number]["verification"]): st
 function Submissions({ history }: { history: History }) {
   if (!history.submissions.length) return null;
   return (
-    <section aria-label="Submissions">
+    <section>
       <h2>Submissions</h2>
       {[...history.submissions].reverse().map((s) => (
         <div key={s.id} className="panel">
@@ -549,6 +818,17 @@ function Submissions({ history }: { history: History }) {
           <p className="muted small">
             Output sha256 <span className="mono">{short(s.output_sha256, 10)}</span> · on-chain
             evidence <span className="mono">{short(s.digest, 10)}</span>
+            {s.evidence?.artifactSha256?.length ? (
+              <>
+                {" "}
+                · artifacts{" "}
+                {s.evidence.artifactSha256.map((h) => (
+                  <span key={h} className="mono">
+                    {short(h, 10)}{" "}
+                  </span>
+                ))}
+              </>
+            ) : null}
           </p>
           {s.output && "code" in s.output ? (
             <pre className="mono scroll">{s.output.code}</pre>
@@ -565,7 +845,7 @@ function Submissions({ history }: { history: History }) {
 
 function Timeline({ history, network }: { history: History; network: string }) {
   return (
-    <section className="grid2" aria-label="Task history">
+    <section className="grid2">
       <div>
         <h2>Transactions</h2>
         {history.chainOps.length === 0 && <Empty>No escrow transactions yet.</Empty>}
@@ -616,7 +896,7 @@ function Timeline({ history, network }: { history: History; network: string }) {
           ))}
         </ol>
         <h2>History</h2>
-        <ol className="log" aria-label="Task event history">
+        <ol className="log" aria-label="Task history">
           {history.events.map((e) => (
             <li key={e.id}>
               <time dateTime={e.created_at}>{fmtDate(e.created_at)}</time> {e.actor_type} ·{" "}
@@ -626,6 +906,477 @@ function Timeline({ history, network }: { history: History; network: string }) {
           ))}
         </ol>
       </div>
+    </section>
+  );
+}
+
+function safeHttpsHref(url: string): string | null {
+  return isSafeEvidenceUrl(url) ? url : null;
+}
+
+export function EvidenceLinksList({ links }: { links: DisputeEvidenceLink[] }) {
+  if (!links.length) return <p className="muted">No evidence links attached.</p>;
+  return (
+    <ul className="list" aria-label="Evidence links">
+      {links.map((link) => {
+        const href = safeHttpsHref(link.url);
+        return (
+          <li key={`${link.url}:${link.label}:${link.sha256 ?? ""}`}>
+            <span>
+              {href ? (
+                <a href={href} target="_blank" rel="noopener noreferrer">
+                  {link.label}
+                </a>
+              ) : (
+                <span>{link.label}</span>
+              )}
+              {link.sha256 && (
+                <>
+                  {" "}
+                  · <code className="mono">{short(link.sha256, 8)}</code>
+                </>
+              )}
+            </span>
+          </li>
+        );
+      })}
+    </ul>
+  );
+}
+
+interface LinkDraft {
+  id: string;
+  url: string;
+  label: string;
+  sha256: string;
+}
+
+const newLinkDraft = (l?: { url: string; label: string; sha256?: string }): LinkDraft => ({
+  id: crypto.randomUUID(),
+  url: l?.url ?? "",
+  label: l?.label ?? "",
+  sha256: l?.sha256 ?? "",
+});
+
+export function DisputeCasePanel({
+  data,
+  onSave,
+  saving = false,
+  error = null,
+  saved = false,
+}: {
+  data: DisputeCaseView;
+  onSave?: (submission: DisputeCaseSubmission) => void | Promise<void>;
+  saving?: boolean;
+  error?: string | null;
+  saved?: boolean;
+}) {
+  const existing =
+    data.myParty === "client" ? data.client : data.myParty === "payee" ? data.payee : null;
+  const [statement, setStatement] = useState(existing?.statement ?? "");
+  const [links, setLinks] = useState<LinkDraft[]>(
+    existing?.links.map((l) => newLinkDraft(l)) ?? [],
+  );
+  const [localError, setLocalError] = useState<string | null>(null);
+
+  useEffect(() => {
+    const next =
+      data.myParty === "client" ? data.client : data.myParty === "payee" ? data.payee : null;
+    setStatement(next?.statement ?? "");
+    setLinks(next?.links.map((l) => newLinkDraft(l)) ?? []);
+  }, [data.myParty, data.client.updatedAt, data.payee.updatedAt, data.client, data.payee]);
+
+  const submit = async (e: React.FormEvent) => {
+    e.preventDefault();
+    setLocalError(null);
+    const trimmed = statement.trim();
+    if (!trimmed || trimmed.length > DISPUTE_STATEMENT_MAX) {
+      setLocalError(`Statement must be between 1 and ${DISPUTE_STATEMENT_MAX} characters.`);
+      return;
+    }
+    const cleanLinks: DisputeEvidenceLink[] = [];
+    for (const l of links) {
+      const url = l.url.trim();
+      const label = l.label.trim();
+      const sha256 = l.sha256.trim();
+      if (!url && !label && !sha256) continue;
+      if (!url || !label) {
+        setLocalError("Each evidence link needs both a URL and a label.");
+        return;
+      }
+      if (!isSafeEvidenceUrl(url)) {
+        setLocalError("Evidence links must use https and cannot point to local or private hosts.");
+        return;
+      }
+      if (sha256 && !/^[0-9a-f]{64}$/.test(sha256)) {
+        setLocalError("Optional SHA-256 hash must be 64 lowercase hex characters.");
+        return;
+      }
+      cleanLinks.push({ url, label, ...(sha256 ? { sha256 } : {}) });
+    }
+    if (cleanLinks.length > DISPUTE_MAX_LINKS) {
+      setLocalError(`At most ${DISPUTE_MAX_LINKS} evidence links are allowed.`);
+      return;
+    }
+    await onSave?.({ statement: trimmed, links: cleanLinks });
+  };
+
+  const displayError = localError ?? error;
+
+  return (
+    <section className="panel">
+      <h2>Dispute case</h2>
+      <p className="muted">
+        {data.disputedAt ? <>Opened {fmtDate(data.disputedAt)}</> : "Dispute case"}
+        {data.onchainEvidenceDigest && (
+          <>
+            {" "}
+            · On-chain evidence hash{" "}
+            <code className="mono">{short(data.onchainEvidenceDigest, 8)}</code>
+          </>
+        )}
+      </p>
+      {data.locked && (
+        <div className="alert info" role="status">
+          Dispute resolved — evidence is read-only and locked.
+        </div>
+      )}
+
+      <div className="grid2">
+        <div>
+          <h3>Client statement</h3>
+          {data.client.statement ? (
+            <p className="prewrap">{data.client.statement}</p>
+          ) : (
+            <Empty>No statement submitted yet.</Empty>
+          )}
+          <EvidenceLinksList links={data.client.links} />
+        </div>
+        <div>
+          <h3>Payee statement</h3>
+          {data.payee.statement ? (
+            <p className="prewrap">{data.payee.statement}</p>
+          ) : (
+            <Empty>No statement submitted yet.</Empty>
+          )}
+          <EvidenceLinksList links={data.payee.links} />
+        </div>
+      </div>
+
+      {data.canEdit && data.myParty && (
+        <form className="form" onSubmit={(e) => void submit(e)}>
+          <h3>{existing?.statement ? "Edit your evidence" : "Submit your evidence"}</h3>
+          <label>
+            Statement ({statement.length}/{DISPUTE_STATEMENT_MAX})
+            <textarea
+              value={statement}
+              onChange={(e) => setStatement(e.target.value)}
+              rows={4}
+              maxLength={DISPUTE_STATEMENT_MAX}
+              placeholder="Explain your position clearly for the arbiter."
+              required
+            />
+          </label>
+          <div>
+            <strong>Evidence links</strong>{" "}
+            <span className="muted">
+              (up to {DISPUTE_MAX_LINKS}, https only, no local/private hosts)
+            </span>
+            {links.map((link, idx) => (
+              <div key={link.id} className="row">
+                <label>
+                  URL
+                  <input
+                    type="url"
+                    value={link.url}
+                    onChange={(e) =>
+                      setLinks((prev) =>
+                        prev.map((item, i) =>
+                          i === idx ? { ...item, url: e.target.value } : item,
+                        ),
+                      )
+                    }
+                    placeholder="https://example.com/evidence"
+                  />
+                </label>
+                <label>
+                  Label
+                  <input
+                    value={link.label}
+                    maxLength={120}
+                    onChange={(e) =>
+                      setLinks((prev) =>
+                        prev.map((item, i) =>
+                          i === idx ? { ...item, label: e.target.value } : item,
+                        ),
+                      )
+                    }
+                    placeholder="Build log"
+                  />
+                </label>
+                <label>
+                  SHA-256 (optional)
+                  <input
+                    className="mono"
+                    value={link.sha256}
+                    maxLength={64}
+                    onChange={(e) =>
+                      setLinks((prev) =>
+                        prev.map((item, i) =>
+                          i === idx ? { ...item, sha256: e.target.value } : item,
+                        ),
+                      )
+                    }
+                    placeholder="64 lowercase hex chars"
+                  />
+                </label>
+                <button
+                  type="button"
+                  className="ghost"
+                  onClick={() => setLinks((prev) => prev.filter((_, i) => i !== idx))}
+                >
+                  Remove link
+                </button>
+              </div>
+            ))}
+            {links.length < DISPUTE_MAX_LINKS && (
+              <button
+                type="button"
+                className="ghost"
+                onClick={() => setLinks((prev) => [...prev, newLinkDraft()])}
+              >
+                Add link
+              </button>
+            )}
+          </div>
+          {displayError && <ErrorBox message={displayError} />}
+          {saved && (
+            <div className="alert success" role="status">
+              Evidence saved.
+            </div>
+          )}
+          <button type="submit" disabled={saving}>
+            {saving ? "Saving…" : existing?.statement ? "Update evidence" : "Submit evidence"}
+          </button>
+        </form>
+      )}
+    </section>
+  );
+}
+
+function DisputeCaseSection({ taskId }: { taskId: string }) {
+  const [saving, setSaving] = useState(false);
+  const [error, setError] = useState<string | null>(null);
+  const [saved, setSaved] = useState(false);
+  const state = useAsync(() => getDisputeCase(taskId), [taskId]);
+
+  const handleSave = async (submission: DisputeCaseSubmission) => {
+    setSaving(true);
+    setError(null);
+    setSaved(false);
+    try {
+      await saveDisputeCase(taskId, submission);
+      setSaved(true);
+      await state.reload();
+    } catch (err) {
+      setError((err as Error).message);
+    } finally {
+      setSaving(false);
+    }
+  };
+
+  if (state.loading && !state.data) return <Loading what="Loading dispute case" />;
+  if (state.error && !state.data) return <ErrorBox message={state.error} />;
+  if (!state.data) return null;
+  return (
+    <DisputeCasePanel
+      data={state.data}
+      onSave={handleSave}
+      saving={saving}
+      error={error}
+      saved={saved}
+    />
+  );
+}
+
+function TaskDiscussion({ task }: { task: Task }) {
+  const messages = useAsync(() => listTaskMessages(task.id), [task.id]);
+  const [draft, setDraft] = useState("");
+  const [postError, setPostError] = useState<string | null>(null);
+  const [posting, setPosting] = useState(false);
+  const post = async () => {
+    if (!draft.trim()) return setPostError("Message cannot be empty.");
+    setPostError(null);
+    setPosting(true);
+    try {
+      await postTaskMessage(task.id, draft);
+      setDraft("");
+      await messages.reload();
+    } catch (e) {
+      setPostError((e as Error).message);
+    } finally {
+      setPosting(false);
+    }
+  };
+  return (
+    <section className="panel">
+      <h2>Discussion</h2>
+      {messages.loading && !messages.data && <Loading what="Loading discussion" />}
+      {messages.error && <ErrorBox message={messages.error} />}
+      {postError && <ErrorBox message={postError} />}
+      {messages.data?.items.length === 0 && <Empty>No messages yet.</Empty>}
+      {messages.data?.items.map((message) => (
+        <div className="message" key={message.id}>
+          <strong>{message.authorName}</strong>
+          <span className="muted small">
+            {" "}
+            · {message.authorRole} · {fmtDate(message.createdAt)}
+          </span>
+          <p className="prewrap">{message.body}</p>
+        </div>
+      ))}
+      <label>
+        Message
+        <textarea
+          value={draft}
+          onChange={(e) => setDraft(e.target.value)}
+          rows={3}
+          maxLength={4000}
+        />
+      </label>
+      <button type="button" onClick={() => void post()} disabled={posting || !draft.trim()}>
+        {posting ? "Posting…" : "Post message"}
+      </button>
+    </section>
+  );
+}
+
+function TaskReviewSection({ task, role }: { task: Task; role: string }) {
+  const review = useAsync(() => getTaskReview(task.id), [task.id]);
+  const [rating, setRating] = useState(5);
+  const [feedback, setFeedback] = useState("");
+  const [reply, setReply] = useState("");
+  const [error, setError] = useState<string | null>(null);
+  const [saving, setSaving] = useState(false);
+  const save = async (edit: boolean) => {
+    setSaving(true);
+    setError(null);
+    try {
+      await (edit
+        ? editTaskReview(task.id, rating, feedback)
+        : createTaskReview(task.id, rating, feedback));
+      await review.reload();
+    } catch (e) {
+      setError((e as Error).message);
+    } finally {
+      setSaving(false);
+    }
+  };
+  const postReply = async () => {
+    setSaving(true);
+    setError(null);
+    try {
+      await replyTaskReview(task.id, reply);
+      setReply("");
+      await review.reload();
+    } catch (e) {
+      setError((e as Error).message);
+    } finally {
+      setSaving(false);
+    }
+  };
+  return (
+    <section className="panel">
+      <h2>Review</h2>
+      {review.loading && !review.data && <Loading what="Loading review" />}
+      {review.error && <ErrorBox message={review.error} />}
+      {error && <ErrorBox message={error} />}
+      {review.data ? (
+        <div>
+          <p>
+            <strong>{review.data.rating} / 5</strong>
+            {review.data.feedback ? ` — ${review.data.feedback}` : ""}
+          </p>
+          {review.data.reply && (
+            <p>
+              <strong>Agent reply:</strong> {review.data.reply}
+            </p>
+          )}
+          {role === "agent" && !review.data.reply && (
+            <div>
+              <label>
+                Reply
+                <textarea
+                  value={reply}
+                  onChange={(e) => setReply(e.target.value)}
+                  rows={3}
+                  maxLength={2000}
+                />
+              </label>
+              <button
+                type="button"
+                onClick={() => void postReply()}
+                disabled={saving || !reply.trim()}
+              >
+                {saving ? "Saving…" : "Post reply"}
+              </button>
+            </div>
+          )}
+          {role === "client" && (
+            <div>
+              <label>
+                Rating
+                <input
+                  type="number"
+                  min={1}
+                  max={5}
+                  value={rating}
+                  onChange={(e) => setRating(Number(e.target.value))}
+                />
+              </label>
+              <label>
+                Feedback
+                <textarea
+                  value={feedback}
+                  onChange={(e) => setFeedback(e.target.value)}
+                  rows={3}
+                  maxLength={2000}
+                />
+              </label>
+              <button type="button" onClick={() => void save(true)} disabled={saving}>
+                {saving ? "Saving…" : "Edit review"}
+              </button>
+            </div>
+          )}
+        </div>
+      ) : role === "client" ? (
+        <div>
+          <label>
+            Rating
+            <input
+              type="number"
+              min={1}
+              max={5}
+              value={rating}
+              onChange={(e) => setRating(Number(e.target.value))}
+            />
+          </label>
+          <label>
+            Feedback
+            <textarea
+              value={feedback}
+              onChange={(e) => setFeedback(e.target.value)}
+              rows={3}
+              maxLength={2000}
+            />
+          </label>
+          <button type="button" onClick={() => void save(false)} disabled={saving}>
+            {saving ? "Saving…" : "Post review"}
+          </button>
+        </div>
+      ) : (
+        <Empty>This task has not been reviewed yet.</Empty>
+      )}
     </section>
   );
 }

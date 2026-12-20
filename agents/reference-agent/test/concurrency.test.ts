@@ -239,7 +239,6 @@ describe("reference agent: concurrency", () => {
 
     // Inject a failing executor that throws for a specific task type marker.
     // We simulate a crash by overriding the executor for tasks we hijack.
-    const badId = succeeding[0];
     const realExecutors = (agent as unknown as { executors: Record<string, unknown> }).executors;
     const original = realExecutors["csv-aggregate"] as { execute: () => Promise<unknown> };
     let callCount = 0;
@@ -255,16 +254,21 @@ describe("reference agent: concurrency", () => {
       },
     };
 
-    const errorsBefore = logs.filter((l) => l.event === "task_error").length;
+    const errorsBefore = logs.filter(
+      (l) => l.event === "execution_failed" || l.event === "task_error",
+    ).length;
     await agent.runOnce();
 
-    // The crash should be caught by guard()
-    const newErrors = logs.filter((l) => l.event === "task_error").length - errorsBefore;
-    // At least one execution_failed or task_error was logged
+    // The crash should be caught by guard() or logged by the executor path.
+    const newErrors =
+      logs.filter((l) => l.event === "execution_failed" || l.event === "task_error").length -
+      errorsBefore;
     const execFailed = logs.some(
-      (l) => (l.event === "execution_failed" || l.event === "task_error") && l.taskId === badId,
+      (l) =>
+        (l.event === "execution_failed" || l.event === "task_error") &&
+        (l.taskId === succeeding[0] || l.taskId === succeeding[1]),
     );
-    expect(execFailed || newErrors > 0).toBe(true);
+    expect(execFailed && newErrors > 0).toBe(true);
 
     // The other task should have progressed (applied, or moved to under_review if assigned)
     const goodId = succeeding[1];

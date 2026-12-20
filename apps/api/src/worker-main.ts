@@ -19,7 +19,13 @@ const line = (level: string) => (obj: unknown, msg?: string) =>
     }),
   );
 const log = { info: line("info"), warn: line("warn"), error: line("error") };
-const stop = startWorker({ db, chain, events: chain.client, log });
+const stop = startWorker({
+  db,
+  chain,
+  events: chain.client,
+  log,
+  arbiterAddress: config.ARBITER_ADDRESS,
+});
 log.info({}, "worker started");
 process.on("SIGTERM", () => {
   stop();

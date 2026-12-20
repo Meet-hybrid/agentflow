@@ -20,6 +20,7 @@
  */
 import { mkdir, readFile, rename, writeFile } from "node:fs/promises";
 import { join } from "node:path";
+import { setTimeout as delay } from "node:timers/promises";
 import { assertEscrowTx, inspectEscrowTx, type Signer } from "@agentflow/stellar";
 import { ApiClient, ApiRequestError } from "./api-client.ts";
 import { createExecutors, type TaskExecutor } from "./executors/index.ts";
@@ -27,6 +28,7 @@ import { SandboxError } from "./sandbox.ts";
 import { evaluateTaskRules, parseTaskRules, type TaskRules } from "./task-rules.ts";
 
 export interface AgentConfig {
+  wait?: (ms: number, signal?: AbortSignal) => Promise<void>;
   apiUrl: string;
   apiKey: string;
   /** Signs with the agent's payout account (keyring alias or in-memory key). */
@@ -82,7 +84,13 @@ interface ChainOp {
   error?: string | null;
 }
 
+interface Submission {
+  id: string;
+  status: string;
+  verification: { matches: boolean };
+}
 interface State {
+  abandoning?: Record<string, boolean>;
   applied: Record<string, string>;
   declined: Record<string, string[]>;
   attempts: Record<string, number>;
@@ -96,10 +104,6 @@ function positiveInteger(value: number, name: string): number {
     throw new RangeError(`${name} must be a positive integer, got ${value}`);
   }
   return value;
-}
-
-function delay(ms: number): Promise<void> {
-  return new Promise((resolve) => setTimeout(resolve, ms));
 }
 
 // ---------------------------------------------------------------------------
@@ -320,9 +324,8 @@ export class ReferenceAgent {
           await pass;
         }
         if (signal?.aborted) break;
-        await Promise.race([delay(pollSeconds * 1000), aborted]);
+        await Promise.race([this.wait(pollSeconds * 1000, signal), aborted]);
       }
-
       // Graceful shutdown: wait for in-flight tasks, up to the timeout.
       this.acceptingWork = false;
       const timeoutMs = this.cfg.shutdownTimeoutMs ?? 30_000;
@@ -423,6 +426,18 @@ export class ReferenceAgent {
     const task = await this.api.get<Task>(`/tasks/${summary.id}`);
     const executor = this.executors[task.taskType] as TaskExecutor;
     const key = `${task.id}:r${task.rejections}`;
+    // A create response can be lost before we save anything locally.
+    const history = await this.api.get<{ submissions: Submission[] }>(`/tasks/${task.id}/history`);
+    const previous = history.submissions.at(-1);
+    if (previous?.status === "pending_chain") {
+      if (previous.verification.matches) await this.submit(task, previous);
+      return;
+    }
+    if (
+      this.state.abandoning?.[key] ||
+      (this.state.attempts[key] ?? 0) >= this.cfg.maxExecutionAttempts
+    )
+      return this.abandon(task);
     const attempts = (this.state.attempts[key] ?? 0) + 1;
     this.state.attempts[key] = attempts;
     await this.saveState();
@@ -445,8 +460,10 @@ export class ReferenceAgent {
       });
       // Invalid input never succeeds; transient failures are retried a few times.
       if (kind === "task_error" || attempts >= this.cfg.maxExecutionAttempts) {
-        await this.chainOp(task, { action: "abandon" }, "abandon");
-        await this.run(task.id, "declined", "abandoned the task after execution failures");
+        this.state.abandoning ??= {};
+        this.state.abandoning[key] = true;
+        await this.saveState();
+        await this.abandon(task);
       }
       return;
     }
@@ -475,6 +492,16 @@ export class ReferenceAgent {
       this.log({ level: "error", event: "verification_mismatch", taskId: task.id });
       return;
     }
+    await this.submit(task, submission);
+  }
+
+  private async abandon(task: Task) {
+    const op = await this.chainOp(task, { action: "abandon" }, "abandon");
+    if (op?.status === "confirmed")
+      await this.run(task.id, "declined", "abandoned the task after execution failures");
+  }
+
+  private async submit(task: Task, submission: Submission) {
     if (submission.status !== "pending_chain") return; // already recorded on-chain
     const op = await this.chainOp(
       task,
@@ -564,7 +591,7 @@ export class ReferenceAgent {
     let current = await this.api.post<ChainOp>(`/chain-ops/${op.id}/signed`, { signedXdr });
     const until = Date.now() + 120_000;
     while (current.status === "submitted" && Date.now() < until) {
-      await new Promise((r) => setTimeout(r, 3000));
+      await this.wait(3000);
       current = await this.api.get<ChainOp>(`/chain-ops/${op.id}`);
     }
     this.log({
@@ -580,6 +607,15 @@ export class ReferenceAgent {
   }
 
   // ----- Helpers -----------------------------------------------------------------
+
+  private async wait(ms: number, signal?: AbortSignal) {
+    if (this.cfg.wait) return this.cfg.wait(ms, signal);
+    try {
+      await delay(ms, undefined, { signal });
+    } catch (e) {
+      if (!signal?.aborted) throw e;
+    }
+  }
 
   private async guard(taskId: string, fn: () => Promise<void>) {
     try {
