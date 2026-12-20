@@ -66,7 +66,9 @@ interface History {
     status: string;
     output?:
       | { columns: string[]; rows: string[][]; inputRows: number }
-      | { language: "javascript"; code: string };
+      | { language: "javascript"; code: string }
+      | { stdout: string; stderr: string; exitCode: number }
+      | { response: string };
     output_sha256: string;
     digest: string;
     evidence?: { artifactSha256?: string[] };
@@ -191,6 +193,26 @@ export function TaskDetail() {
           )}
           {task.spec?.type === "js-function" && (
             <JsFunctionSpecView spec={task.spec} hiddenTests={task.hiddenTests} />
+          )}
+          {task.spec?.type === "python" && (
+            <>
+              <h3>Python source</h3>
+              <pre className="mono scroll">{task.spec.code}</pre>
+            </>
+          )}
+          {task.spec?.type === "rubric-review" && (
+            <>
+              <h3>Review prompt</h3>
+              <p className="prewrap">{task.spec.prompt}</p>
+              <h3>Rubric</h3>
+              <ul>
+                {task.spec.criteria.map((criterion) => (
+                  <li key={criterion.id}>
+                    <strong>{criterion.title}</strong>: {criterion.description}
+                  </li>
+                ))}
+              </ul>
+            </>
           )}
         </div>
         <aside className="panel">
@@ -682,6 +704,11 @@ export function JsFunctionSpecView({
 }
 
 export function verificationText(v: History["submissions"][number]["verification"]): string {
+  if (v.method === "output-schema") {
+    return v.matches
+      ? "Output matches the required format; its quality requires human review."
+      : "Output does not match the required format.";
+  }
   if (v.method === "test-suite") {
     const hidden =
       v.hiddenTestsPassed === undefined
@@ -731,10 +758,16 @@ function Submissions({ history }: { history: History }) {
           </p>
           {s.output && "code" in s.output ? (
             <pre className="mono scroll">{s.output.code}</pre>
-          ) : s.output ? (
+          ) : s.output && "stdout" in s.output ? (
+            <pre className="mono scroll">
+              {`stdout:\n${s.output.stdout}\nstderr:\n${s.output.stderr}\nexit code: ${s.output.exitCode}`}
+            </pre>
+          ) : s.output && "response" in s.output ? (
+            <pre className="mono scroll">{s.output.response}</pre>
+          ) : s.output && "columns" in s.output ? (
             <ResultTable columns={s.output.columns} rows={s.output.rows.slice(0, 50)} />
           ) : (
-            <p className="muted">Output is visible to the task's parties.</p>
+            <p className="muted">Output is hidden for your role.</p>
           )}
         </div>
       ))}

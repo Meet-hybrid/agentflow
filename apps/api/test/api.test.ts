@@ -1,3 +1,4 @@
+import { hashJson, type RubricReviewSpec } from "@agentflow/shared";
 import { encodeArgs } from "@agentflow/stellar";
 import { Account, BASE_FEE, Contract, Keypair, TransactionBuilder } from "@stellar/stellar-sdk";
 import { afterAll, beforeAll, describe, expect, it } from "vitest";
@@ -19,6 +20,15 @@ import {
 let h: Harness;
 const log = { info() {}, warn() {}, error() {} };
 const worker = () => pollSubmittedOps({ db: h.db, chain: h.chain, log });
+const RUBRIC_SPEC: RubricReviewSpec = {
+  type: "rubric-review",
+  version: 1,
+  prompt: "Write a concise summary of the proposal.",
+  criteria: [
+    { id: "accuracy", title: "Accuracy", description: "The summary reflects the source." },
+    { id: "clarity", title: "Clarity", description: "The summary is clear and concise." },
+  ],
+};
 
 beforeAll(async () => {
   h = await setup();
@@ -34,13 +44,16 @@ interface Agent {
   operator: Who;
 }
 
-async function registerAgent(name = `agent-${crypto.randomUUID().slice(0, 8)}`): Promise<Agent> {
+async function registerAgent(
+  name = `agent-${crypto.randomUUID().slice(0, 8)}`,
+  taskType: "csv-aggregate" | "rubric-review" = "csv-aggregate",
+): Promise<Agent> {
   const operator = await signIn(h);
   const payout = Keypair.random();
   const res = await call(h, "POST", "/agents", operator, {
     name,
     payoutAddress: payout.publicKey(),
-    capabilities: [{ taskType: "csv-aggregate" }],
+    capabilities: [{ taskType }],
   });
   expect(res.status).toBe(201);
   return { id: res.body.agent.id, key: res.body.apiKey, payout, operator };
@@ -155,9 +168,154 @@ describe("task creation", () => {
     const cancelled = await call(h, "POST", `/tasks/${draft.body.id}/cancel`, client);
     expect(cancelled.body.status).toBe("cancelled");
   });
+
+  it("accepts valid rubric tasks and rejects duplicate criterion ids", async () => {
+    const client = await signIn(h);
+    const valid = await call(
+      h,
+      "POST",
+      "/tasks",
+      client,
+      taskBody({
+        spec: RUBRIC_SPEC,
+        title: "Review a proposal",
+        acceptanceCriteria: "Provide a concise response that addresses both rubric criteria.",
+      }),
+    );
+    expect(valid.status).toBe(201);
+    expect(valid.body.taskType).toBe("rubric-review");
+
+    const invalid = await call(
+      h,
+      "POST",
+      "/tasks",
+      client,
+      taskBody({
+        spec: {
+          ...RUBRIC_SPEC,
+          criteria: [
+            { id: "accuracy", title: "First", description: "First criterion." },
+            { id: "accuracy", title: "Second", description: "Second criterion." },
+          ],
+        },
+      }),
+    );
+    expect(invalid.status).toBe(400);
+  });
 });
 
 describe("full task-to-payment workflow", () => {
+  it("collects one score per reviewer and stores the arithmetic mean", async () => {
+    const client = await signIn(h);
+    const created = await call(
+      h,
+      "POST",
+      "/tasks",
+      client,
+      taskBody({
+        spec: RUBRIC_SPEC,
+        title: "Review a proposal",
+        acceptanceCriteria: "Provide a concise response that addresses both rubric criteria.",
+      }),
+    );
+    expect(created.status).toBe(201);
+    const id = created.body.id as string;
+    await chainOp(h, id, client, { action: "fund" });
+    await worker();
+
+    const agent = await registerAgent(undefined, "rubric-review");
+    const application = await call(h, "POST", `/tasks/${id}/applications`, agent.key, {
+      message: "I can complete this proposal review",
+    });
+    const accepted = await chainOp(h, id, client, {
+      action: "accept_application",
+      applicationId: application.body.id,
+    });
+    expect(accepted.status).toBe(200);
+    await worker();
+
+    const output = { response: "A clear and accurate proposal summary." };
+    const submission = await call(h, "POST", `/tasks/${id}/submissions`, agent.key, {
+      idempotencyKey: crypto.randomUUID(),
+      output,
+      evidence: {
+        executor: "test",
+        specSha256: await hashJson(RUBRIC_SPEC),
+        outputSha256: await hashJson(output),
+        startedAt: new Date().toISOString(),
+        finishedAt: new Date().toISOString(),
+        durationMs: 1,
+      },
+    });
+    expect(submission.status).toBe(201);
+    const submitted = await chainOp(h, id, agentWho(agent), {
+      action: "submit",
+      submissionId: submission.body.id,
+    });
+    expect(submitted.status).toBe(200);
+    await worker();
+    expect((await call(h, "GET", `/tasks/${id}`)).body.status).toBe("under_review");
+
+    const firstReviewer = await signIn(h);
+    const firstScores = [
+      { criterionId: "accuracy", score: 5 },
+      { criterionId: "clarity", score: 4 },
+    ];
+    const first = await call(h, "POST", `/tasks/${id}/rubric-reviews`, firstReviewer, {
+      submissionId: submission.body.id,
+      scores: firstScores,
+    });
+    expect(first.status).toBe(201);
+    expect(first.body.finalScore).toBe(4.5);
+    expect(first.body.reviewCount).toBe(1);
+
+    expect(
+      (
+        await call(h, "POST", `/tasks/${id}/rubric-reviews`, firstReviewer, {
+          submissionId: submission.body.id,
+          scores: [{ criterionId: "unknown", score: 5 }],
+        })
+      ).status,
+    ).toBe(400);
+    expect(
+      (
+        await call(h, "POST", `/tasks/${id}/rubric-reviews`, firstReviewer, {
+          submissionId: submission.body.id,
+          scores: firstScores,
+        })
+      ).status,
+    ).toBe(409);
+    expect(
+      (
+        await call(h, "POST", `/tasks/${id}/rubric-reviews`, client, {
+          submissionId: submission.body.id,
+          scores: firstScores,
+        })
+      ).status,
+    ).toBe(403);
+
+    const secondReviewer = await signIn(h);
+    const second = await call(h, "POST", `/tasks/${id}/rubric-reviews`, secondReviewer, {
+      submissionId: submission.body.id,
+      scores: [
+        { criterionId: "accuracy", score: 3 },
+        { criterionId: "clarity", score: 2 },
+      ],
+    });
+    expect(second.status).toBe(201);
+    expect(second.body.finalScore).toBe(3.5);
+    expect(second.body.reviewCount).toBe(2);
+
+    const history = await call(h, "GET", `/tasks/${id}/history`, secondReviewer);
+    expect(history.body.submissions[0].output).toEqual(output);
+    expect(history.body.submissions[0].rubric_final_score).toBeUndefined();
+    expect(history.body.rubricReviews).toEqual([]);
+    const clientHistory = await call(h, "GET", `/tasks/${id}/history`, client);
+    expect(clientHistory.body.submissions[0].rubric_final_score).toBe("3.50");
+    expect(clientHistory.body.submissions[0].rubric_review_count).toBe(2);
+    expect(clientHistory.body.rubricReviews).toHaveLength(2);
+  });
+
   it("funds, assigns, executes, submits, approves and pays", async () => {
     const t = await submittedTask();
     const history = await call(h, "GET", `/tasks/${t.id}/history`, t.client);

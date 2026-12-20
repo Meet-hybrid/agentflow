@@ -12,7 +12,12 @@ export const MARKETPLACE_STATUSES = [
   "disputed",
   "resolved",
 ] as const;
-export const MARKETPLACE_TYPES = ["csv-aggregate", "js-function"] as const;
+export const MARKETPLACE_TYPES = [
+  "csv-aggregate",
+  "js-function",
+  "python",
+  "rubric-review",
+] as const;
 
 export interface MarketplaceFilters {
   status: string[];

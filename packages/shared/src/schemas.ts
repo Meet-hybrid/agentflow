@@ -7,6 +7,7 @@ import {
   jsHiddenTestsSchema,
 } from "./js-function.ts";
 import { pythonOutputSchema, pythonSpecSchema } from "./python.ts";
+import { rubricReviewOutputSchema, rubricReviewSpecSchema } from "./rubric-review.ts";
 import { TASK_STATUSES } from "./lifecycle.ts";
 
 export const stellarAddress = z
@@ -28,7 +29,7 @@ export const tokenRequest = z.object({ transaction: z.string().min(1).max(10_000
 
 // ----- Agents -----------------------------------------------------------------
 
-export const TASK_TYPES = ["csv-aggregate", "js-function", "python"] as const;
+export const TASK_TYPES = ["csv-aggregate", "js-function", "python", "rubric-review"] as const;
 export type TaskType = (typeof TASK_TYPES)[number];
 
 export const capabilitySchema = z.discriminatedUnion("taskType", [
@@ -38,6 +39,7 @@ export const capabilitySchema = z.discriminatedUnion("taskType", [
   }),
   z.object({ taskType: z.literal("js-function") }),
   z.object({ taskType: z.literal("python") }),
+  z.object({ taskType: z.literal("rubric-review") }),
 ]);
 
 /** A task's input, by task type. */
@@ -45,6 +47,7 @@ export const taskSpecSchema = z.discriminatedUnion("type", [
   csvAggregateSpecSchema,
   jsFunctionSpecSchema,
   pythonSpecSchema,
+  rubricReviewSpecSchema,
 ]);
 export type TaskSpec = z.infer<typeof taskSpecSchema>;
 
@@ -59,6 +62,7 @@ export const OUTPUT_SCHEMAS = {
   "csv-aggregate": csvAggregateSubmissionOutput,
   "js-function": jsFunctionOutputSchema,
   python: pythonOutputSchema,
+  "rubric-review": rubricReviewOutputSchema,
 } as const;
 
 export const registerAgentRequest = z.object({

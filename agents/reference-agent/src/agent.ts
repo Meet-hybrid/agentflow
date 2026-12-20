@@ -69,7 +69,7 @@ interface ChainOp {
 interface Submission {
   id: string;
   status: string;
-  verification: { matches: boolean };
+  verification: { matches: boolean; method?: string };
 }
 interface State {
   abandoning?: Record<string, boolean>;
@@ -299,7 +299,7 @@ export class ReferenceAgent {
     const submission = await this.api.post<{
       id: string;
       status: string;
-      verification: { matches: boolean };
+      verification: { matches: boolean; method?: string };
     }>(`/tasks/${task.id}/submissions`, {
       idempotencyKey: key,
       output: result.output,
@@ -338,13 +338,17 @@ export class ReferenceAgent {
 
   private async onRejected(task: Task) {
     const history = await this.api.get<{
-      submissions: { status: string; verification: { matches: boolean } }[];
+      submissions: { status: string; verification: { matches: boolean; method?: string } }[];
       reviews: { decision: string; reason: string }[];
     }>(`/tasks/${task.id}/history`);
     const last = history.submissions.filter((s) => s.status === "rejected").at(-1);
     const reason = history.reviews.filter((r) => r.decision === "rejected").at(-1)?.reason ?? "";
     this.log({ level: "info", event: "rejected", taskId: task.id, reason });
-    if (last?.verification.matches && !this.state.disputed[task.id]) {
+    if (
+      last?.verification.matches &&
+      last.verification.method !== "output-schema" &&
+      !this.state.disputed[task.id]
+    ) {
       // Output the platform verified: resubmitting the same result is
       // pointless, so ask the arbiter instead.
       const op = await this.chainOp(

@@ -9,6 +9,9 @@ import {
   jsHiddenTestsSchema,
   type NotificationType,
   OUTPUT_SCHEMAS,
+  rubricReviewRequest,
+  rubricReviewSpecSchema,
+  rubricScoresSchema,
   type Role,
   runCsvAggregate,
   submissionDigest,
@@ -583,9 +586,17 @@ const VERIFY_TIMEOUT_MS = 30_000;
 /**
  * Independent check of a submission, by task type:
  * - csv-aggregate: deterministic re-execution, compared by output hash;
- * - js-function: the client's tests, run in an isolated interpreter.
+ * - js-function: the client's tests, run in an isolated interpreter;
+ * - python and rubric-review: the submitted output's schema is validated.
  */
 async function verify(task: TaskRow, output: unknown, outputSha256: string) {
+  if (task.task_type === "python" || task.task_type === "rubric-review") {
+    return {
+      method: "output-schema",
+      matches: true,
+      outputSha256,
+    };
+  }
   if (task.task_type === "js-function") {
     const spec = task.spec as JsFunctionSpec;
     const code = (output as { code: string }).code;
@@ -874,12 +885,102 @@ function reviewView(row: Record<string, unknown>) {
   };
 }
 
+export async function createRubricReview(
+  db: Db,
+  reviewer: UserPrincipal,
+  taskId: string,
+  req: z.infer<typeof rubricReviewRequest>,
+) {
+  return withTx(db, async (tx) => {
+    const task = await lockTask(tx, taskId);
+    if (task.task_type !== "rubric-review") throw notFound("rubric review");
+    if (task.client_id === reviewer.id) throw forbidden("the task client cannot score the rubric");
+    if (task.status !== "under_review") {
+      throw conflict("INVALID_STATE", "rubric reviews require a submission under review");
+    }
+
+    const rubric = rubricReviewSpecSchema.safeParse(task.spec);
+    if (!rubric.success) throw badRequest("stored rubric is invalid");
+    const scores = rubricScoresSchema.safeParse(req.scores);
+    if (!scores.success) {
+      throw badRequest(
+        "scores do not match the rubric format",
+        scores.error.issues.map((issue) => ({
+          path: issue.path.join("."),
+          message: issue.message,
+        })),
+      );
+    }
+    const expected = new Set(rubric.data.criteria.map((criterion) => criterion.id));
+    const submitted = new Set(scores.data.map((score) => score.criterionId));
+    if (expected.size !== submitted.size || [...expected].some((id) => !submitted.has(id))) {
+      throw badRequest("scores must include every rubric criterion exactly once");
+    }
+
+    const { rows: submissions } = await tx.query<{ id: string }>(
+      `select id from submissions
+       where id=$1 and task_id=$2 and status='submitted'
+       for update`,
+      [req.submissionId, taskId],
+    );
+    if (!submissions[0]) throw notFound("submission");
+
+    try {
+      await tx.query(
+        `insert into rubric_reviews (task_id, submission_id, reviewer_id, scores)
+         values ($1,$2,$3,$4)`,
+        [taskId, req.submissionId, reviewer.id, JSON.stringify(scores.data)],
+      );
+    } catch (error) {
+      if (isUniqueViolation(error, "rubric_reviews_submission_reviewer_key")) {
+        throw conflict("DUPLICATE_RUBRIC_REVIEW", "you have already scored this submission");
+      }
+      throw error;
+    }
+
+    const { rows: aggregate } = await tx.query<{
+      final_score: string;
+      review_count: number;
+    }>(
+      `select round(avg((score.value ->> 'score')::numeric), 2)::text as final_score,
+              count(distinct review.reviewer_id)::int as review_count
+       from rubric_reviews review
+       cross join lateral jsonb_array_elements(review.scores) as score(value)
+       where review.submission_id=$1`,
+      [req.submissionId],
+    );
+    const finalScore = aggregate[0]?.final_score;
+    const reviewCount = aggregate[0]?.review_count;
+    if (finalScore === undefined || reviewCount === undefined) {
+      throw new Error("rubric review aggregate returned no result");
+    }
+    await tx.query(
+      `update submissions set rubric_final_score=$2, rubric_review_count=$3 where id=$1`,
+      [req.submissionId, finalScore, reviewCount],
+    );
+    await recordEvent(tx, {
+      taskId,
+      actor: { type: "user", id: reviewer.id },
+      action: "rubric_review_submitted",
+      detail: { submissionId: req.submissionId, finalScore, reviewCount },
+    });
+    return {
+      taskId,
+      submissionId: req.submissionId,
+      reviewerId: reviewer.id,
+      scores: scores.data,
+      finalScore: Number(finalScore),
+      reviewCount,
+    };
+  });
+}
+
 // ----- History ----------------------------------------------------------------
 
 export async function taskHistory(db: Db, config: Config, who: Principal | null, taskId: string) {
   const task = await getTask(db, taskId);
   const role = who ? roleOn(config, task, who) : null;
-  const [events, ops, submissions, reviews, disputes, runs] = await Promise.all([
+  const [events, ops, submissions, reviews, rubricReviews, disputes, runs] = await Promise.all([
     db.query(
       "select id, actor_type, actor_id, action, from_status, to_status, detail, created_at from task_events where task_id=$1 order by id",
       [taskId],
@@ -890,12 +991,17 @@ export async function taskHistory(db: Db, config: Config, who: Principal | null,
       [taskId],
     ),
     db.query(
-      `select id, agent_id, attempt, status, output, evidence, output_sha256, digest, verification, created_at
+      `select id, agent_id, attempt, status, output, evidence, output_sha256, digest, verification,
+              rubric_final_score, rubric_review_count, created_at
        from submissions where task_id=$1 order by attempt`,
       [taskId],
     ),
     db.query(
       "select id, submission_id, decision, reason, created_at from reviews where task_id=$1 order by created_at",
+      [taskId],
+    ),
+    db.query(
+      "select id, submission_id, reviewer_id, scores, created_at from rubric_reviews where task_id=$1 order by created_at",
       [taskId],
     ),
     db.query(
@@ -908,7 +1014,13 @@ export async function taskHistory(db: Db, config: Config, who: Principal | null,
       [taskId],
     ),
   ]);
-  const canSeeOutput = role !== null;
+  const canSeeOutput =
+    role !== null ||
+    (who?.kind === "user" &&
+      who.id !== task.client_id &&
+      task.task_type === "rubric-review" &&
+      task.status === "under_review");
+  const canSeeRubricScores = role !== null || task.status !== "under_review";
   const isClient = role === "client";
   const scrub = <T>(rows: T[]): T[] => (isClient ? rows : rows.map(redactHiddenTests));
   return {
@@ -917,9 +1029,15 @@ export async function taskHistory(db: Db, config: Config, who: Principal | null,
     events: scrub(events.rows),
     chainOps: ops.rows,
     submissions: scrub(
-      submissions.rows.map((s) => (canSeeOutput ? s : { ...s, output: undefined })),
+      submissions.rows.map((s) => {
+        const row = canSeeOutput ? s : { ...s, output: undefined };
+        return canSeeRubricScores
+          ? row
+          : { ...row, rubric_final_score: undefined, rubric_review_count: undefined };
+      }),
     ),
     reviews: scrub(reviews.rows),
+    rubricReviews: canSeeRubricScores ? rubricReviews.rows : [],
     disputes: scrub(disputes.rows),
     agentRuns: scrub(runs.rows),
   };
