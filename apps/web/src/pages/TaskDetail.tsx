@@ -1,5 +1,11 @@
 import {
   DEFAULT_ARTIFACT_CONTENT_TYPES,
+  DISPUTE_MAX_LINKS,
+  DISPUTE_STATEMENT_MAX,
+  type DisputeCaseSubmission,
+  type DisputeCaseView,
+  type DisputeEvidenceLink,
+  isSafeEvidenceUrl,
   type JsFunctionSpec,
   type JsTestCase,
 } from "@agentflow/shared";
@@ -17,6 +23,7 @@ import {
   downloadArtifact,
   editTaskReview,
   formatBytes,
+  getDisputeCase,
   getTaskReview,
   listArtifacts,
   listTaskInvitations,
@@ -25,6 +32,7 @@ import {
   postTaskMessage,
   replyTaskReview,
   revokeTaskInvitation,
+  saveDisputeCase,
   type Task,
   type TaskInvitation,
   updateTaskPrivacy,
@@ -228,6 +236,12 @@ export function TaskDetail() {
               <dt>Task id on-chain</dt>
               <dd className="mono">{short(task.onchainId, 8)}</dd>
             </div>
+            {task.teamId && (
+              <div>
+                <dt>Team</dt>
+                <dd className="mono">{short(task.teamId, 8)}</dd>
+              </div>
+            )}
             {task.assignedAgent && (
               <div>
                 <dt>Assigned agent</dt>
@@ -286,6 +300,10 @@ export function TaskDetail() {
       {(role === "client" ||
         role === "agent" ||
         (role === "arbiter" && task.status === "disputed")) && <TaskDiscussion task={task} />}
+      {(role === "client" || role === "agent" || role === "arbiter") &&
+        (task.status === "disputed" ||
+          task.status === "resolved" ||
+          history.data.disputes.length > 0) && <DisputeCaseSection taskId={task.id} />}
       {(role === "client" || role === "agent") && task.status === "paid" && (
         <TaskReviewSection task={task} role={role} />
       )}
@@ -1044,6 +1062,295 @@ function Timeline({ history, network }: { history: History; network: string }) {
         </ol>
       </div>
     </section>
+  );
+}
+
+function safeHttpsHref(url: string): string | null {
+  return isSafeEvidenceUrl(url) ? url : null;
+}
+
+export function EvidenceLinksList({ links }: { links: DisputeEvidenceLink[] }) {
+  if (!links.length) return <p className="muted">No evidence links attached.</p>;
+  return (
+    <ul className="list">
+      {links.map((link) => {
+        const href = safeHttpsHref(link.url);
+        return (
+          <li key={`${link.url}:${link.label}:${link.sha256 ?? ""}`}>
+            <span>
+              {href ? (
+                <a href={href} target="_blank" rel="noopener noreferrer">
+                  {link.label}
+                </a>
+              ) : (
+                <span>{link.label}</span>
+              )}
+              {link.sha256 && (
+                <>
+                  {" "}
+                  · <code className="mono">{short(link.sha256, 8)}</code>
+                </>
+              )}
+            </span>
+          </li>
+        );
+      })}
+    </ul>
+  );
+}
+
+interface LinkDraft {
+  id: string;
+  url: string;
+  label: string;
+  sha256: string;
+}
+
+const newLinkDraft = (l?: { url: string; label: string; sha256?: string }): LinkDraft => ({
+  id: crypto.randomUUID(),
+  url: l?.url ?? "",
+  label: l?.label ?? "",
+  sha256: l?.sha256 ?? "",
+});
+
+export function DisputeCasePanel({
+  data,
+  onSave,
+  saving = false,
+  error = null,
+  saved = false,
+}: {
+  data: DisputeCaseView;
+  onSave?: (submission: DisputeCaseSubmission) => void | Promise<void>;
+  saving?: boolean;
+  error?: string | null;
+  saved?: boolean;
+}) {
+  const existing =
+    data.myParty === "client" ? data.client : data.myParty === "payee" ? data.payee : null;
+  const [statement, setStatement] = useState(existing?.statement ?? "");
+  const [links, setLinks] = useState<LinkDraft[]>(
+    existing?.links.map((l) => newLinkDraft(l)) ?? [],
+  );
+  const [localError, setLocalError] = useState<string | null>(null);
+
+  useEffect(() => {
+    const next =
+      data.myParty === "client" ? data.client : data.myParty === "payee" ? data.payee : null;
+    setStatement(next?.statement ?? "");
+    setLinks(next?.links.map((l) => newLinkDraft(l)) ?? []);
+  }, [data.myParty, data.client.updatedAt, data.payee.updatedAt, data.client, data.payee]);
+
+  const submit = async (e: React.FormEvent) => {
+    e.preventDefault();
+    setLocalError(null);
+    const trimmed = statement.trim();
+    if (!trimmed || trimmed.length > DISPUTE_STATEMENT_MAX) {
+      setLocalError(`Statement must be between 1 and ${DISPUTE_STATEMENT_MAX} characters.`);
+      return;
+    }
+    const cleanLinks: DisputeEvidenceLink[] = [];
+    for (const l of links) {
+      const url = l.url.trim();
+      const label = l.label.trim();
+      const sha256 = l.sha256.trim();
+      if (!url && !label && !sha256) continue;
+      if (!url || !label) {
+        setLocalError("Each evidence link needs both a URL and a label.");
+        return;
+      }
+      if (!isSafeEvidenceUrl(url)) {
+        setLocalError("Evidence links must use https and cannot point to local or private hosts.");
+        return;
+      }
+      if (sha256 && !/^[0-9a-f]{64}$/.test(sha256)) {
+        setLocalError("Optional SHA-256 hash must be 64 lowercase hex characters.");
+        return;
+      }
+      cleanLinks.push({ url, label, ...(sha256 ? { sha256 } : {}) });
+    }
+    if (cleanLinks.length > DISPUTE_MAX_LINKS) {
+      setLocalError(`At most ${DISPUTE_MAX_LINKS} evidence links are allowed.`);
+      return;
+    }
+    await onSave?.({ statement: trimmed, links: cleanLinks });
+  };
+
+  const displayError = localError ?? error;
+
+  return (
+    <section className="panel">
+      <h2>Dispute case</h2>
+      <p className="muted">
+        {data.disputedAt ? <>Opened {fmtDate(data.disputedAt)}</> : "Dispute case"}
+        {data.onchainEvidenceDigest && (
+          <>
+            {" "}
+            · On-chain evidence hash{" "}
+            <code className="mono">{short(data.onchainEvidenceDigest, 8)}</code>
+          </>
+        )}
+      </p>
+      {data.locked && (
+        <div className="alert info" role="status">
+          Dispute resolved — evidence is read-only and locked.
+        </div>
+      )}
+
+      <div className="grid2">
+        <div>
+          <h3>Client statement</h3>
+          {data.client.statement ? (
+            <p className="prewrap">{data.client.statement}</p>
+          ) : (
+            <Empty>No statement submitted yet.</Empty>
+          )}
+          <EvidenceLinksList links={data.client.links} />
+        </div>
+        <div>
+          <h3>Payee statement</h3>
+          {data.payee.statement ? (
+            <p className="prewrap">{data.payee.statement}</p>
+          ) : (
+            <Empty>No statement submitted yet.</Empty>
+          )}
+          <EvidenceLinksList links={data.payee.links} />
+        </div>
+      </div>
+
+      {data.canEdit && data.myParty && (
+        <form className="form" onSubmit={(e) => void submit(e)}>
+          <h3>{existing?.statement ? "Edit your evidence" : "Submit your evidence"}</h3>
+          <label>
+            Statement ({statement.length}/{DISPUTE_STATEMENT_MAX})
+            <textarea
+              value={statement}
+              onChange={(e) => setStatement(e.target.value)}
+              rows={4}
+              maxLength={DISPUTE_STATEMENT_MAX}
+              placeholder="Explain your position clearly for the arbiter."
+              required
+            />
+          </label>
+          <div>
+            <strong>Evidence links</strong>{" "}
+            <span className="muted">
+              (up to {DISPUTE_MAX_LINKS}, https only, no local/private hosts)
+            </span>
+            {links.map((link, idx) => (
+              <div key={link.id} className="row">
+                <label>
+                  URL
+                  <input
+                    type="url"
+                    value={link.url}
+                    onChange={(e) =>
+                      setLinks((prev) =>
+                        prev.map((item, i) =>
+                          i === idx ? { ...item, url: e.target.value } : item,
+                        ),
+                      )
+                    }
+                    placeholder="https://example.com/evidence"
+                  />
+                </label>
+                <label>
+                  Label
+                  <input
+                    value={link.label}
+                    maxLength={120}
+                    onChange={(e) =>
+                      setLinks((prev) =>
+                        prev.map((item, i) =>
+                          i === idx ? { ...item, label: e.target.value } : item,
+                        ),
+                      )
+                    }
+                    placeholder="Build log"
+                  />
+                </label>
+                <label>
+                  SHA-256 (optional)
+                  <input
+                    className="mono"
+                    value={link.sha256}
+                    maxLength={64}
+                    onChange={(e) =>
+                      setLinks((prev) =>
+                        prev.map((item, i) =>
+                          i === idx ? { ...item, sha256: e.target.value } : item,
+                        ),
+                      )
+                    }
+                    placeholder="64 lowercase hex chars"
+                  />
+                </label>
+                <button
+                  type="button"
+                  className="ghost"
+                  onClick={() => setLinks((prev) => prev.filter((_, i) => i !== idx))}
+                >
+                  Remove link
+                </button>
+              </div>
+            ))}
+            {links.length < DISPUTE_MAX_LINKS && (
+              <button
+                type="button"
+                className="ghost"
+                onClick={() => setLinks((prev) => [...prev, newLinkDraft()])}
+              >
+                Add link
+              </button>
+            )}
+          </div>
+          {displayError && <ErrorBox message={displayError} />}
+          {saved && (
+            <div className="alert success" role="status">
+              Evidence saved.
+            </div>
+          )}
+          <button type="submit" disabled={saving}>
+            {saving ? "Saving…" : existing?.statement ? "Update evidence" : "Submit evidence"}
+          </button>
+        </form>
+      )}
+    </section>
+  );
+}
+
+function DisputeCaseSection({ taskId }: { taskId: string }) {
+  const [saving, setSaving] = useState(false);
+  const [error, setError] = useState<string | null>(null);
+  const [saved, setSaved] = useState(false);
+  const state = useAsync(() => getDisputeCase(taskId), [taskId]);
+
+  const handleSave = async (submission: DisputeCaseSubmission) => {
+    setSaving(true);
+    setError(null);
+    setSaved(false);
+    try {
+      await saveDisputeCase(taskId, submission);
+      setSaved(true);
+      await state.reload();
+    } catch (err) {
+      setError((err as Error).message);
+    } finally {
+      setSaving(false);
+    }
+  };
+
+  if (state.loading && !state.data) return <Loading what="Loading dispute case" />;
+  if (state.error && !state.data) return <ErrorBox message={state.error} />;
+  if (!state.data) return null;
+  return (
+    <DisputeCasePanel
+      data={state.data}
+      onSave={handleSave}
+      saving={saving}
+      error={error}
+      saved={saved}
+    />
   );
 }
 

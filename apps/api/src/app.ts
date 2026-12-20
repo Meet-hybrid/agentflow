@@ -1,5 +1,6 @@
 import { createReadStream } from "node:fs";
 import {
+  addTeamMemberRequest,
   agentReviewReplyRequest,
   agentReviewRequest,
   applyRequest,
@@ -10,6 +11,8 @@ import {
   createAgentKeyRequest,
   createTaskInvitesRequest,
   createTaskRequest,
+  createTeamRequest,
+  disputeCaseSubmissionSchema,
   notificationId,
   notificationQuery,
   prepareChainOpRequest,
@@ -23,9 +26,12 @@ import {
   taskMessagesQuery,
   taskTemplateRequest,
   tokenRequest,
+  transferTeamOwnershipRequest,
   updateAgentRequest,
   updateTaskPrivacyRequest,
   updateTaskTemplateRequest,
+  updateTeamMemberRoleRequest,
+  updateTeamRequest,
   uuid,
 } from "@agentflow/shared";
 import { createChallenge, type Sep10Config, verifyChallenge } from "@agentflow/stellar";
@@ -65,7 +71,12 @@ import {
 } from "./errors.ts";
 import { openApiDocument } from "./openapi.ts";
 import { agentStats } from "./services/agents.ts";
-import { listArbiterDecisions } from "./services/arbiter.ts";
+import {
+  getDisputeCase,
+  listArbiterDecisions,
+  listOpenDisputesWithCases,
+  upsertDisputeCase,
+} from "./services/arbiter.ts";
 import {
   artifactForDownload,
   contentDisposition,
@@ -117,6 +128,22 @@ import {
   taskHistory,
   taskView,
 } from "./services/tasks.ts";
+import {
+  acceptTeamMembership,
+  addTeamMember,
+  createTeam,
+  deleteTeam,
+  getTeam,
+  listMyTeams,
+  listTeamAgents,
+  listTeamMembers,
+  listTeamTasks,
+  removeTeamMember,
+  requireActiveTeamRole,
+  transferTeamOwnership,
+  updateTeam,
+  updateTeamMemberRole,
+} from "./services/teams.ts";
 import {
   createTemplate,
   deleteTemplate,
@@ -220,7 +247,7 @@ export function buildApp({ config, db, chain }: AppDeps) {
   app.register(helmet);
   app.register(cors, {
     origin: [config.WEB_ORIGIN],
-    methods: ["GET", "POST", "PATCH", "DELETE"],
+    methods: ["GET", "POST", "PUT", "PATCH", "DELETE"],
     allowedHeaders: ["authorization", "content-type", "x-artifact-filename", "x-artifact-sha256"],
     exposedHeaders: ["content-disposition", "content-length"],
   });
@@ -440,7 +467,11 @@ export function buildApp({ config, db, chain }: AppDeps) {
     if (who.kind === "agent")
       return { kind: "agent", scopes: who.scopes, agent: await agentView(db, who.id) };
     const { rows } = await db.query(
-      "select id, name, payout_address, status, capabilities, created_at from agents where operator_id = $1 order by created_at",
+      `select id, name, payout_address, status, capabilities, team_id, created_at
+       from agents
+       where operator_id = $1
+          or team_id in (select team_id from team_members where user_id = $1 and status = 'active')
+       order by created_at`,
       [who.id],
     );
     return {
@@ -497,13 +528,17 @@ export function buildApp({ config, db, chain }: AppDeps) {
   app.post("/agents", async (req, reply) => {
     const operator = user(req);
     const body = parse(registerAgentRequest, req.body);
+    if (body.teamId) {
+      await requireActiveTeamRole(db, body.teamId, operator.id, ["owner", "admin"]);
+    }
     try {
       const { id, apiKey } = await withTx(db, async (tx) => {
         const { rows } = await tx.query<{ id: string }>(
-          `insert into agents (operator_id, name, description, payout_address, capabilities)
-         values ($1, $2, $3, $4, $5) returning id`,
+          `insert into agents (operator_id, team_id, name, description, payout_address, capabilities)
+           values ($1, $2, $3, $4, $5, $6) returning id`,
           [
             operator.id,
+            body.teamId ?? null,
             body.name,
             body.description,
             body.payoutAddress,
@@ -524,7 +559,7 @@ export function buildApp({ config, db, chain }: AppDeps) {
 
   app.get("/agents", async () => {
     const { rows } = await db.query(
-      `select a.id, a.name, a.description, a.payout_address, a.capabilities, a.status, u.stellar_address as operator,
+      `select a.id, a.name, a.description, a.payout_address, a.capabilities, a.status, a.team_id, u.stellar_address as operator,
          (select count(*) from tasks t where t.assigned_agent_id = a.id and t.status = 'paid')::int as tasks_paid,
          (select count(*) from agent_reviews r where r.agent_id = a.id)::int as rating_count,
          coalesce((select round(avg(r.rating)::numeric, 1)::float8 from agent_reviews r where r.agent_id = a.id), 0)::float8 as average_rating
@@ -543,17 +578,12 @@ export function buildApp({ config, db, chain }: AppDeps) {
     const operator = user(req);
     const { id } = parse(idParams, req.params);
     const body = parse(updateAgentRequest, req.body);
-    const { rowCount } = await db.query(
-      `update agents set description = coalesce($3, description), capabilities = coalesce($4, capabilities),
-         updated_at = now() where id = $1 and operator_id = $2`,
-      [
-        id,
-        operator.id,
-        body.description ?? null,
-        body.capabilities ? JSON.stringify(body.capabilities) : null,
-      ],
+    await requireAgentManager(db, id, operator.id);
+    await db.query(
+      `update agents set description = coalesce($2, description), capabilities = coalesce($3, capabilities),
+         updated_at = now() where id = $1`,
+      [id, body.description ?? null, body.capabilities ? JSON.stringify(body.capabilities) : null],
     );
-    if (!rowCount) throw notFound("agent");
     return agentView(db, id);
   });
 
@@ -562,11 +592,7 @@ export function buildApp({ config, db, chain }: AppDeps) {
     const operator = user(req);
     const { id } = parse(idParams, req.params);
     return withTx(db, async (tx) => {
-      const owned = await tx.query(
-        "select id from agents where id=$1 and operator_id=$2 for update",
-        [id, operator.id],
-      );
-      if (!owned.rowCount) throw notFound("agent");
+      await requireAgentManager(tx, id, operator.id, true);
       return fn(tx, id);
     });
   }
@@ -867,12 +893,101 @@ export function buildApp({ config, db, chain }: AppDeps) {
   app.get("/arbiter/disputes", async (req) => {
     const who = user(req);
     if (who.address !== config.ARBITER_ADDRESS) throw forbidden("arbiter only");
-    const { rows } = await db.query(
-      `select d.id, d.task_id, d.reason, d.opened_by_type, d.created_at, t.title, t.amount, t.asset_code
-       from disputes d join tasks t on t.id = d.task_id where d.status = 'open' order by d.created_at`,
-    );
-    return rows;
+    return listOpenDisputesWithCases(db, config);
   });
+
+  // ----- Dispute evidence cases (#135) ----------------------------------------
+
+  app.get("/tasks/:id/dispute-case", async (req) =>
+    getDisputeCase(db, config, anyone(req), parse(idParams, req.params).id),
+  );
+
+  app.put("/tasks/:id/dispute-case", async (req) =>
+    upsertDisputeCase(
+      db,
+      config,
+      anyone(req),
+      parse(idParams, req.params).id,
+      parse(disputeCaseSubmissionSchema, req.body),
+    ),
+  );
+
+  // ----- Teams (#136) ---------------------------------------------------------
+
+  app.post("/teams", async (req, reply) => {
+    const team = await createTeam(db, user(req), parse(createTeamRequest, req.body));
+    reply.status(201);
+    return team;
+  });
+
+  app.get("/teams", async (req) => listMyTeams(db, user(req)));
+
+  app.get("/teams/:id", async (req) => getTeam(db, user(req), parse(idParams, req.params).id));
+
+  app.patch("/teams/:id", async (req) =>
+    updateTeam(db, user(req), parse(idParams, req.params).id, parse(updateTeamRequest, req.body)),
+  );
+
+  app.delete("/teams/:id", async (req) =>
+    deleteTeam(db, user(req), parse(idParams, req.params).id),
+  );
+
+  app.get("/teams/:id/members", async (req) =>
+    listTeamMembers(db, user(req), parse(idParams, req.params).id),
+  );
+
+  app.post("/teams/:id/members", async (req, reply) => {
+    const members = await addTeamMember(
+      db,
+      user(req),
+      parse(idParams, req.params).id,
+      parse(addTeamMemberRequest, req.body),
+    );
+    reply.status(201);
+    return members;
+  });
+
+  app.post("/teams/:id/accept", async (req) =>
+    acceptTeamMembership(db, user(req), parse(idParams, req.params).id),
+  );
+
+  app.patch("/teams/:id/members/:userId", async (req) => {
+    const { id, userId } = parse(z.object({ id: uuid, userId: uuid }), req.params);
+    return updateTeamMemberRole(
+      db,
+      user(req),
+      id,
+      userId,
+      parse(updateTeamMemberRoleRequest, req.body),
+    );
+  });
+
+  app.delete("/teams/:id/members/me", async (req) => {
+    const who = user(req);
+    return removeTeamMember(db, who, parse(idParams, req.params).id, who.id);
+  });
+
+  app.delete("/teams/:id/members/:userId", async (req) => {
+    const { id, userId } = parse(z.object({ id: uuid, userId: uuid }), req.params);
+    return removeTeamMember(db, user(req), id, userId);
+  });
+
+  app.post("/teams/:id/transfer", async (req) =>
+    transferTeamOwnership(
+      db,
+      user(req),
+      parse(idParams, req.params).id,
+      parse(transferTeamOwnershipRequest, req.body),
+    ),
+  );
+
+  app.get("/teams/:id/tasks", async (req) =>
+    listTeamTasks(db, config, user(req), parse(idParams, req.params).id),
+  );
+
+  app.get("/teams/:id/agents", async (req) =>
+    listTeamAgents(db, user(req), parse(idParams, req.params).id),
+  );
 
   // ----- Task messages and reviews ------------------------------------------------
 
@@ -1046,9 +1161,28 @@ export function buildApp({ config, db, chain }: AppDeps) {
   return app;
 }
 
+async function requireAgentManager(
+  db: Db | Tx,
+  agentId: string,
+  userId: string,
+  forUpdate = false,
+) {
+  const { rows } = await db.query<{ id: string; operator_id: string; team_id: string | null }>(
+    `select id, operator_id, team_id from agents where id = $1${forUpdate ? " for update" : ""}`,
+    [agentId],
+  );
+  const agent = rows[0];
+  if (!agent) throw notFound("agent");
+  if (agent.team_id) {
+    await requireActiveTeamRole(db, agent.team_id, userId, ["owner", "admin"]);
+  } else if (agent.operator_id !== userId) {
+    throw notFound("agent");
+  }
+}
+
 async function agentView(db: Db, id: string) {
   const { rows } = await db.query(
-    `select a.id, a.name, a.description, a.payout_address, a.capabilities, a.status, a.created_at,
+    `select a.id, a.name, a.description, a.payout_address, a.capabilities, a.status, a.team_id, a.created_at,
        u.stellar_address as operator
      from agents a join users u on u.id = a.operator_id where a.id = $1`,
     [id],
