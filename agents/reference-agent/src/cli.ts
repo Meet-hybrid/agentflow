@@ -2,8 +2,13 @@
 /**
  * AgentFlow reference agent.
  *
- *   node src/cli.ts run    # poll forever
- *   node src/cli.ts once   # a single discovery/work pass
+ *   node src/cli.ts run [--concurrency N] [--shutdown-timeout-ms MS]
+ *   node src/cli.ts once [--concurrency N]
+ *
+ * Options:
+ *   --concurrency N            maximum tasks running at the same time (default 1)
+ *   --shutdown-timeout-ms MS   how long to wait for running tasks on shutdown
+ *                              (default 30000 ms)
  *
  * Configuration (environment):
  *   AGENTFLOW_API_URL          API base URL (default http://127.0.0.1:8787)
@@ -19,6 +24,8 @@
  *                              (see agent.config.example.json; validated at
  *                              start-up, a bad config stops the agent)
  *   AGENT_POLL_SECONDS         poll interval for `run` (default 15)
+ *   AGENT_CONCURRENCY          default for --concurrency (default 1)
+ *   AGENT_SHUTDOWN_TIMEOUT_MS  default for --shutdown-timeout-ms (default 30000 ms)
  *   AGENT_STATE_DIR            local state directory (default ./.agent-state)
  *   AGENT_MAX_FEE_STROOPS      highest fee the agent will sign (default 50000000 = 5 XLM)
  *   AGENT_CODE_MODEL           Claude model that writes js-function code (default claude-opus-5-5)
@@ -29,6 +36,7 @@
  */
 import { cliSigner, keypairSigner, resolveSecret, type Signer } from "@agentflow/stellar";
 import { ReferenceAgent } from "./agent.ts";
+import { type CliOptions, parseCliOptions } from "./cli-options.ts";
 import { ClaudeCodeWriter } from "./executors/claude-writer.ts";
 import { createExecutors } from "./executors/index.ts";
 import { loadTaskRulesFile, type TaskRules } from "./task-rules.ts";
@@ -45,7 +53,16 @@ function payoutSigner(): Signer {
   return keypairSigner(secret);
 }
 
-const command = process.argv[2] ?? "run";
+function readOptions(): CliOptions {
+  try {
+    return parseCliOptions(process.argv.slice(2), process.env);
+  } catch (e) {
+    console.error(e instanceof Error ? e.message : String(e));
+    process.exit(2);
+  }
+}
+
+const { command, concurrency, shutdownTimeoutMs } = readOptions();
 const key = process.env.AGENTFLOW_AGENT_KEY;
 if (!key) {
   console.error("AGENTFLOW_AGENT_KEY is required");
@@ -73,6 +90,8 @@ const agent = new ReferenceAgent({
   stateDir: process.env.AGENT_STATE_DIR ?? ".agent-state",
   maxExecutionAttempts: 3,
   maxFeeStroops: BigInt(process.env.AGENT_MAX_FEE_STROOPS ?? "50000000"),
+  concurrency,
+  shutdownTimeoutMs,
   executors: createExecutors({
     writer: new ClaudeCodeWriter({ model: process.env.AGENT_CODE_MODEL || undefined }),
   }),
@@ -85,7 +104,4 @@ if (command === "once") {
   process.on("SIGINT", () => controller.abort());
   process.on("SIGTERM", () => controller.abort());
   await agent.runForever(Number(process.env.AGENT_POLL_SECONDS ?? 15), controller.signal);
-} else {
-  console.error(`unknown command ${command}; use run or once`);
-  process.exit(2);
 }
