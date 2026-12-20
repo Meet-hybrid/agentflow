@@ -15,6 +15,8 @@ import {
   reputationReviewsQuery,
   runEventRequest,
   signedTxRequest,
+  spendingCapPeriod,
+  spendingCapRequest,
   submissionRequest,
   taskListQuery,
   taskMessageRequest,
@@ -57,6 +59,12 @@ import {
 import { openApiDocument } from "./openapi.ts";
 import { agentStats } from "./services/agents.ts";
 import { listArbiterDecisions } from "./services/arbiter.ts";
+import {
+  listSpendingCaps,
+  projectSpending,
+  removeSpendingCap,
+  setSpendingCap,
+} from "./services/caps.ts";
 import {
   artifactForDownload,
   contentDisposition,
@@ -193,7 +201,7 @@ export function buildApp({ config, db, chain }: AppDeps) {
   app.register(helmet);
   app.register(cors, {
     origin: [config.WEB_ORIGIN],
-    methods: ["GET", "POST", "PATCH", "DELETE"],
+    methods: ["GET", "POST", "PUT", "PATCH", "DELETE"],
     allowedHeaders: ["authorization", "content-type", "x-artifact-filename", "x-artifact-sha256"],
     exposedHeaders: ["content-disposition", "content-length"],
   });
@@ -520,6 +528,25 @@ export function buildApp({ config, db, chain }: AppDeps) {
   app.get("/tasks", async (req) =>
     listTasks(db, config, req.principal, parse(taskListQuery, req.query)),
   );
+
+  app.get("/spending-caps", async (req) => listSpendingCaps(db, config, user(req)));
+  app.get("/spending-caps/projection", async (req) => {
+    const query = parse(
+      z.object({ asset: z.string().min(1).max(12), amount: z.string().min(1).max(40) }),
+      req.query,
+    );
+    return projectSpending(db, config, user(req), query.asset, query.amount);
+  });
+  app.put("/spending-caps", async (req) =>
+    setSpendingCap(db, config, user(req), parse(spendingCapRequest, req.body)),
+  );
+  app.delete("/spending-caps/:asset/:period", async (req) => {
+    const params = parse(
+      z.object({ asset: z.string().min(1).max(12), period: spendingCapPeriod }),
+      req.params,
+    );
+    return removeSpendingCap(db, config, user(req), params.asset, params.period);
+  });
 
   app.post("/tasks", async (req, reply) => {
     const client = user(req);

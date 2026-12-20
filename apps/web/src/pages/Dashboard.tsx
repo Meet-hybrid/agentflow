@@ -1,8 +1,16 @@
 import { type FormEvent, useState } from "react";
 import { Link } from "react-router";
-import { api, type Task } from "../api.ts";
+import { api, type SpendingCapEntry, type Task } from "../api.ts";
 import { Empty, ErrorBox, Loading, StatusBadge, short, useAsync } from "../components/ui.tsx";
 import { useSession } from "../session.tsx";
+
+export function validSpendingCapInput(value: string) {
+  return /^(?:0|[1-9]\d*)(?:\.\d{1,7})?$/.test(value);
+}
+
+export function spendingCapUsageLabel(entry: SpendingCapEntry) {
+  return `Used: ${entry.usage} · Remaining: ${entry.remaining ?? "uncapped"}`;
+}
 
 export function Dashboard() {
   const { me, refreshMe } = useSession();
@@ -31,6 +39,8 @@ export function Dashboard() {
         ))}
       </ul>
 
+      <SpendingCaps />
+
       <h2>Your agents</h2>
       {me.agents.length === 0 && (
         <Empty>You operate no agents. Register one below to run the reference agent.</Empty>
@@ -47,6 +57,94 @@ export function Dashboard() {
         ))}
       </ul>
       <RegisterAgent onDone={refreshMe} />
+    </section>
+  );
+}
+
+function SpendingCaps() {
+  const caps = useAsync(() => api<SpendingCapEntry[]>("GET", "/spending-caps"), []);
+  const [values, setValues] = useState<Record<string, string>>({});
+  const [error, setError] = useState<string | null>(null);
+  const save = async (entry: SpendingCapEntry) => {
+    const key = `${entry.asset}:${entry.period}`;
+    const amount = values[key] ?? entry.cap ?? "";
+    if (!amount) {
+      if (entry.cap !== null) await remove(entry);
+      return;
+    }
+    if (!validSpendingCapInput(amount)) {
+      setError("Enter a non-negative decimal amount with at most seven decimal places.");
+      return;
+    }
+    setError(null);
+    try {
+      await api("PUT", "/spending-caps", { asset: entry.asset, period: entry.period, amount });
+      await caps.reload();
+      setValues((current) => ({ ...current, [key]: amount }));
+    } catch (e) {
+      setError((e as Error).message);
+    }
+  };
+  const remove = async (entry: SpendingCapEntry) => {
+    setError(null);
+    try {
+      await api(
+        "DELETE",
+        `/spending-caps/${encodeURIComponent(entry.asset)}/${entry.period}`,
+      );
+      await caps.reload();
+      setValues((current) => ({ ...current, [`${entry.asset}:${entry.period}`]: "" }));
+    } catch (e) {
+      setError((e as Error).message);
+    }
+  };
+
+  return (
+    <section>
+      <h2>Reward spending caps</h2>
+      <p className="muted">
+        Caps cover task rewards, not network fees. The AgentFlow API enforces them before preparing
+        a funding transaction; the escrow contract does not enforce client spending caps.
+      </p>
+      {caps.loading && <Loading what="Loading spending caps" />}
+      {caps.error && <ErrorBox message={caps.error} />}
+      {error && <ErrorBox message={error} />}
+      {caps.data?.map((entry) => {
+        const key = `${entry.asset}:${entry.period}`;
+        const value = values[key] ?? entry.cap ?? "";
+        return (
+          <form
+            className="row panel"
+            key={key}
+            onSubmit={(event) => {
+              event.preventDefault();
+              void save(entry);
+            }}
+          >
+            <strong>{entry.asset} · {entry.period}</strong>
+            <span>{spendingCapUsageLabel(entry)}</span>
+            <label>
+              Cap amount
+              <input
+                inputMode="decimal"
+                aria-label={`${entry.asset} ${entry.period} cap`}
+                value={value}
+                onChange={(event) =>
+                  setValues((current) => ({ ...current, [key]: event.target.value }))
+                }
+                pattern="(?:0|[1-9]\d*)(?:\.\d{1,7})?"
+                placeholder="No cap"
+              />
+            </label>
+            <button type="submit">Save cap</button>
+            {entry.cap !== null && (
+              <button type="button" className="ghost" onClick={() => void remove(entry)}>
+                Remove
+              </button>
+            )}
+          </form>
+        );
+      })}
     </section>
   );
 }

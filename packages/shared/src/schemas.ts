@@ -20,6 +20,18 @@ export const decimalAmount = z
   .regex(/^\d+(\.\d{1,7})?$/, "amount must be a decimal with at most 7 places")
   .refine((s) => /[1-9]/.test(s), "amount must be greater than zero");
 
+export const capAmount = z
+  .string()
+  .regex(/^(?:0|[1-9]\d*)(?:\.\d{1,7})?$/, "amount must be a decimal with at most 7 places")
+  .refine((value) => value.split(".")[0]!.length <= 32, "amount exceeds the supported range");
+
+export const spendingCapPeriod = z.enum(["daily", "weekly", "total"]);
+export const spendingCapRequest = z.object({
+  asset: z.string().min(1).max(12),
+  period: spendingCapPeriod,
+  amount: capAmount,
+});
+
 // ----- Auth -------------------------------------------------------------------
 
 export const challengeRequest = z.object({ address: stellarAddress });

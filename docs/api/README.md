@@ -17,7 +17,7 @@ All errors are `{"error": {"code", "message", "details?"}}`.
 | 401 | `UNAUTHORIZED` |
 | 403 | `FORBIDDEN` |
 | 404 | `NOT_FOUND` |
-| 409 | `INVALID_STATE`, `TX_IN_FLIGHT`, `TX_EXPIRED`, `STALE_OPERATION`, `IDEMPOTENCY_KEY_REUSED`, `NAME_TAKEN`, `DEADLINE_TOO_CLOSE`, `ARTIFACT_LIMIT`, `ESCROW_<CONTRACTERROR>` (e.g. `ESCROW_DEADLINENOTPASSED`) |
+| 409 | `INVALID_STATE`, `TX_IN_FLIGHT`, `TX_EXPIRED`, `STALE_OPERATION`, `IDEMPOTENCY_KEY_REUSED`, `NAME_TAKEN`, `DEADLINE_TOO_CLOSE`, `ARTIFACT_LIMIT`, `SPENDING_CAP_EXCEEDED`, `ESCROW_<CONTRACTERROR>` (e.g. `ESCROW_DEADLINENOTPASSED`) |
 | 413 | `PAYLOAD_TOO_LARGE` (artifact over the size limit) |
 | 415 | `UNSUPPORTED_MEDIA_TYPE` (artifact content type not allowed) |
 | 429 | `RATE_LIMITED` |
@@ -34,6 +34,9 @@ All errors are `{"error": {"code", "message", "details?"}}`.
 | POST/GET | /agents, /agents/:id | user / – | register, list, view |
 | PATCH | /agents/:id | operator | description, capabilities |
 | GET | /tasks | – | browse: `status` (repeat/comma for several), `taskType`, `asset`, `minReward`, `maxReward`, `mine=client|agent`, `limit` |
+| GET/PUT | /spending-caps | client | list cap usage or set one `{asset, period, amount}` (`daily`, `weekly`, `total`; zero prevents new funding) |
+| GET | /spending-caps/projection | client | calculate projected cap usage for an `{asset, amount}` reward before funding |
+| DELETE | /spending-caps/:asset/:period | client | remove one cap |
 | GET | /agents/:id/stats | – | agent stats (completed/rejected/disputed, dispute record, earnings per token) + recent tasks |
 | POST/GET/PATCH/DELETE | /templates, /templates/:id | user | own task templates (task fields + `deadlineLengthSeconds`) |
 | POST | /tasks | user | create a draft |
@@ -87,6 +90,21 @@ Only the client of a paid task can create or edit its single review. Ratings are
 ```
 
 returns `{id, signer, xdr, txHash, expiresAt, status: "prepared"}`. The `signer` must sign `xdr` for the network passphrase in `/config` and post it to `/chain-ops/:id/signed`. Poll `GET /chain-ops/:id` until `confirmed`, `failed` or `expired`. Repeating the same prepare returns the same unexpired transaction.
+
+Client spending caps are configured per asset and period with `PUT /spending-caps`,
+for example `{"asset":"XLM","period":"weekly","amount":"25.0000000"}`. Amounts
+allow up to seven decimal places; set an amount to `"0"` to prohibit any new
+reward funding in that period, or `DELETE /spending-caps/:asset/:period` to remove
+the cap. `GET /spending-caps` reports each cap, its usage and remaining amount;
+`GET /spending-caps/projection?asset=XLM&amount=1.25` shows projected usage.
+Daily and weekly windows start at UTC calendar boundaries. Usage counts each task's
+reward once for prepared, submitted and confirmed funding operations; failed,
+expired and superseded operations do not count. A funding retry for an already
+prepared/submitted operation is not checked against changed caps. Fees, refunds
+and incoming payments are excluded. The API serializes cap checks and cap edits
+per client and asset. These are **API-enforced controls only**: the escrow
+contract does not know about spending caps, and a client can bypass them by
+calling the contract directly.
 
 ## Artifacts
 

@@ -10,6 +10,7 @@ import {
   type ArtifactLimits,
   api,
   type ChainOp,
+  type SpendingProjection,
   createTaskReview,
   downloadArtifact,
   editTaskReview,
@@ -104,6 +105,15 @@ interface Application {
   payout_address: string;
   message: string;
   status: string;
+}
+
+export function fundingActionDisabled(
+  busy: boolean,
+  loading: boolean,
+  error: string | null,
+  projection: SpendingProjection | null,
+) {
+  return busy || loading || error !== null || projection?.allowed === false || projection === null;
 }
 
 export function TaskDetail() {
@@ -345,6 +355,16 @@ function Actions({
         : Promise.resolve([]),
     [task.id, task.status, role],
   );
+  const fundingProjection = useAsync(
+    () =>
+      role === "client" && task.status === "draft"
+        ? api<SpendingProjection>(
+            "GET",
+            `/spending-caps/projection?asset=${encodeURIComponent(task.reward.asset)}&amount=${encodeURIComponent(task.reward.amount)}`,
+          )
+        : Promise.resolve(null),
+    [task.id, task.status, role, task.reward.asset, task.reward.amount],
+  );
   const pastDeadline = Date.now() > new Date(task.deadline).getTime();
   const s = task.status;
   const needReason = (fn: () => void) => () =>
@@ -366,8 +386,32 @@ function Actions({
         )}
 
       {role === "client" && s === "draft" && (
-        <div className="btns">
-          <button type="button" onClick={() => op.run({ action: "fund" })} disabled={op.busy}>
+        <>
+          {fundingProjection.loading && <Loading what="Checking spending caps" />}
+          {fundingProjection.error && <ErrorBox message={fundingProjection.error} />}
+          {fundingProjection.data && (
+            <ul className="list">
+              {fundingProjection.data.periods.map((period) => (
+                <li key={period.period}>
+                  {period.period}: projected {period.projected}
+                  {period.cap === null
+                    ? " (no cap)"
+                    : ` of ${period.cap}; ${period.allowed ? "within cap" : "over cap"}`}
+                </li>
+              ))}
+            </ul>
+          )}
+          <div className="btns">
+          <button
+            type="button"
+            onClick={() => op.run({ action: "fund" })}
+            disabled={fundingActionDisabled(
+              op.busy,
+              fundingProjection.loading,
+              fundingProjection.error,
+              fundingProjection.data,
+            )}
+          >
             Fund escrow ({task.reward.amount} {task.reward.asset})
           </button>
           <button
@@ -378,7 +422,8 @@ function Actions({
           >
             Cancel draft
           </button>
-        </div>
+          </div>
+        </>
       )}
 
       {role === "client" && s === "open" && (

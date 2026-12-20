@@ -29,6 +29,7 @@ export interface SetupOptions {
   artifactMaxBytes?: number;
   artifactMaxPerTask?: number;
   artifactContentTypes?: string;
+  assets?: { code: string; contractId: string; decimals: number }[];
 }
 
 export async function setup(options: SetupOptions = {}): Promise<Harness> {
@@ -42,9 +43,11 @@ export async function setup(options: SetupOptions = {}): Promise<Harness> {
     DATABASE_URL: DB_URL,
     ESCROW_CONTRACT_ID: contractId,
     ARBITER_ADDRESS: arbiter.publicKey(),
-    ASSETS: JSON.stringify([
-      { code: "XLM", contractId: StrKey.encodeContract(Buffer.alloc(32, 1)), decimals: 7 },
-    ]),
+    ASSETS: JSON.stringify(
+      options.assets ?? [
+        { code: "XLM", contractId: StrKey.encodeContract(Buffer.alloc(32, 1)), decimals: 7 },
+      ],
+    ),
     SEP10_SERVER_SECRET: Keypair.random().secret(),
     LOG_LEVEL: "silent",
     ARTIFACT_DIR: artifactDir,

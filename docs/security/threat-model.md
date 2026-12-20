@@ -25,6 +25,7 @@ Scope: the escrow contract, API and worker, web app, reference agent and reposit
 | 19 | Secrets leaking | No secrets in the repo (`.gitignore`, hygiene check); fund-holding keys (deployer, arbiter, agent payout) stay in the OS keyring and are used through `stellar tx sign`; the SEP-10 key is a chmod-600 file outside the repo; logs redact auth headers | repo, ops |
 | 20 | Supply-chain attack through a contributor PR (as in the October 2026 campaign that hit a sister project) | `.npmrc` `ignore-scripts`, pnpm `onlyBuiltDependencies: []`, CI hygiene check rejecting editor auto-run configs, binaries and lifecycle scripts, CODEOWNERS on all files | repo |
 | 21 | Arbiter never rules, locking disputed funds forever; or a party disputes in bad faith and stalls for the fallback split | Anyone may settle 50/50 once the task's dispute timeout (admin-set, 1–90 days, default 30, snapshotted at funding) has passed since the dispute; the split is fixed, so the caller cannot redirect funds. The blunt 50/50 can still reward a party who would have lost arbitration, and a short timeout may squeeze a slow arbiter | contract |
+| 22 | Client accidentally or maliciously funds beyond a chosen budget | Optional per-client, per-asset daily/weekly/total caps are serialized with funding preparation; retries are idempotent and only live or confirmed reward funding counts | API, DB |
 
 ## Residual risks
 
@@ -34,3 +35,4 @@ Scope: the escrow contract, API and worker, web app, reference agent and reposit
 - Wallet users must still read what they sign; Freighter shows the contract call.
 - SEP-10 accepts only an account's master key (no multisig accounts).
 - The SEP-10 signing key, if stolen, would allow forging sessions (not moving funds). Keep it in the keyring or a secrets manager and rotate on suspicion.
+- Client spending caps are enforced only by the API before it prepares a funding transaction. The contract does not enforce them; clients who call the contract directly bypass the caps.

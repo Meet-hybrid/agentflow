@@ -34,6 +34,7 @@ import type { Principal } from "../auth.ts";
 import type { Config } from "../config.ts";
 import { type Db, isUniqueViolation, type Tx, withTx } from "../db/pool.ts";
 import { ApiError, badRequest, conflict, forbidden, notFound, unavailable } from "../errors.ts";
+import { assertCanFund } from "./caps.ts";
 import { getTask, lockTask, notify, recordEvent, roleOn, type TaskRow } from "./tasks.ts";
 
 /** What the API needs from the network; implemented by EscrowClient. */
@@ -245,6 +246,8 @@ export async function prepareOp(
       [task.id, p.action, who.id, p.params],
     );
     if (reusable[0]) return opView(reusable[0]);
+
+    if (req.action === "fund") await assertCanFund(tx, config, task.client_id, task);
 
     let prepared: PreparedTx;
     try {
