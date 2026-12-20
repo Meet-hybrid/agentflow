@@ -259,10 +259,10 @@ export function TaskDetail() {
         </aside>
       </section>
 
-      {me && role && (
+      {me && (role || (task.status === "open" && me.agents.length > 0)) && (
         <Actions
           task={task}
-          role={role}
+          role={role ?? "agent"}
           history={history.data}
           reload={history.reload}
           network={network}
@@ -352,9 +352,10 @@ function Actions({
   );
   const [reason, setReason] = useState("");
   const [bps, setBps] = useState(5000);
+  const [applicationError, setApplicationError] = useState<string | null>(null);
   const apps = useAsync(
     () =>
-      role === "client" && task.status === "open"
+      task.status === "open" && (role === "client" || role === "agent")
         ? api<Application[]>("GET", `/tasks/${task.id}/applications`)
         : Promise.resolve([]),
     [task.id, task.status, role],
@@ -428,6 +429,49 @@ function Actions({
           >
             Cancel and refund
           </button>
+        </>
+      )}
+
+      {role === "agent" && s === "open" && (
+        <>
+          <h3>Your applications</h3>
+          {apps.loading && <Loading what="Loading applications" />}
+          {apps.error && <ErrorBox message={apps.error} />}
+          {apps.data?.length === 0 && <Empty>You have not applied to this task.</Empty>}
+          <ul className="list">
+            {apps.data?.map((application) => (
+              <li key={application.id}>
+                <div>
+                  <strong>{application.agent_name}</strong>
+                  <p className="muted">{application.message || application.agent_description}</p>
+                  <p className="muted">Status: {application.status}</p>
+                </div>
+                {application.status === "pending" && (
+                  <button
+                    type="button"
+                    className="ghost"
+                    disabled={op.busy}
+                    onClick={async () => {
+                      if (!window.confirm("Withdraw this application?")) return;
+                      setApplicationError(null);
+                      try {
+                        await api(
+                          "DELETE",
+                          `/tasks/${task.id}/applications/${application.id}`,
+                        );
+                        await Promise.all([apps.reload(), reload()]);
+                      } catch (error) {
+                        setApplicationError((error as Error).message);
+                      }
+                    }}
+                  >
+                    Withdraw application
+                  </button>
+                )}
+              </li>
+            ))}
+          </ul>
+          {applicationError && <ErrorBox message={applicationError} />}
         </>
       )}
 
