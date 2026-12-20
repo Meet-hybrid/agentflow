@@ -55,6 +55,7 @@ import {
   unsupportedMediaType,
 } from "./errors.ts";
 import { openApiDocument } from "./openapi.ts";
+import type { Sep10Keyring } from "./secrets.ts";
 import { agentStats } from "./services/agents.ts";
 import { listArbiterDecisions } from "./services/arbiter.ts";
 import {
@@ -110,6 +111,8 @@ export interface AppDeps {
   config: Config;
   db: Db;
   chain: ChainGateway;
+  /** Optional live keyring for zero-downtime SEP-10 server secret rotation. */
+  sep10Keyring?: Sep10Keyring;
 }
 
 function parse<S extends z.ZodType>(schema: S, value: unknown): z.infer<S> {
@@ -125,7 +128,7 @@ function parse<S extends z.ZodType>(schema: S, value: unknown): z.infer<S> {
 
 const idParams = z.object({ id: uuid });
 
-export function buildApp({ config, db, chain }: AppDeps) {
+export function buildApp({ config, db, chain, sep10Keyring }: AppDeps) {
   const app = Fastify({
     logger:
       config.LOG_LEVEL === "silent"
@@ -135,12 +138,12 @@ export function buildApp({ config, db, chain }: AppDeps) {
     trustProxy: false,
   });
 
-  const sep10: Sep10Config = {
-    serverSecret: config.SEP10_SERVER_SECRET,
+  const sep10For = (serverSecret: string): Sep10Config => ({
+    serverSecret,
     homeDomain: config.SEP10_HOME_DOMAIN,
     webAuthDomain: config.SEP10_HOME_DOMAIN,
     networkPassphrase: config.STELLAR_NETWORK_PASSPHRASE,
-  };
+  });
 
   // Artifact uploads are raw bytes in the file's own content type, which can
   // collide with the JSON/text parsers (a .json or .txt artifact). Parse the
@@ -283,19 +286,31 @@ export function buildApp({ config, db, chain }: AppDeps) {
 
   app.post("/auth/challenge", authLimit, async (req) => {
     const { address } = parse(challengeRequest, req.body);
+    const activeSecret = sep10Keyring?.getActiveSecret() ?? config.SEP10_SERVER_SECRET;
     return {
-      transaction: createChallenge(sep10, address),
+      transaction: createChallenge(sep10For(activeSecret), address),
       networkPassphrase: config.STELLAR_NETWORK_PASSPHRASE,
     };
   });
 
   app.post("/auth/token", authLimit, async (req) => {
     const { transaction } = parse(tokenRequest, req.body);
-    let address: string;
-    try {
-      address = verifyChallenge(sep10, transaction);
-    } catch (e) {
-      throw unauthorized(`challenge rejected: ${(e as Error).message}`);
+    const candidates = sep10Keyring
+      ? sep10Keyring.getVerificationSecrets()
+      : [{ value: config.SEP10_SERVER_SECRET, version: "static", isPrevious: false }];
+    let address: string | undefined;
+    let lastError: unknown;
+    for (const candidate of candidates) {
+      try {
+        address = verifyChallenge(sep10For(candidate.value), transaction);
+        if (candidate.isPrevious) sep10Keyring?.recordGraceVerification(candidate.version);
+        break;
+      } catch (e) {
+        lastError = e;
+      }
+    }
+    if (!address) {
+      throw unauthorized(`challenge rejected: ${(lastError as Error).message}`);
     }
     const hash = Buffer.from(
       TransactionBuilder.fromXDR(transaction, config.STELLAR_NETWORK_PASSPHRASE).hash(),

@@ -1,6 +1,13 @@
 import { DEFAULT_ARTIFACT_CONTENT_TYPES } from "@agentflow/shared";
 import { resolveSecret } from "@agentflow/stellar";
 import { z } from "zod";
+import {
+  createSecretsProviderFromEnv,
+  type SecretAuditSink,
+  SecretsManager,
+  type SecretsProvider,
+  Sep10Keyring,
+} from "./secrets.ts";
 
 const assetSchema = z.object({
   code: z.string().min(1).max(12),
@@ -82,4 +89,56 @@ export function loadConfig(env: NodeJS.ProcessEnv = process.env): Config {
     throw new Error(`invalid configuration:\n${problems.join("\n")}`);
   }
   return parsed.data;
+}
+
+export interface LoadedSecretConfig {
+  config: Config;
+  secretsManager: SecretsManager;
+  sep10Keyring: Sep10Keyring;
+}
+
+/**
+ * Loads configuration using the configured secrets manager (`SECRETS_PROVIDER=
+ * vault|aws|gcp|env`), enforcing least-privilege secret allowlisting, audit
+ * logging, and returning a live `Sep10Keyring` for zero-downtime rotation.
+ */
+export async function loadConfigWithSecrets(
+  env: NodeJS.ProcessEnv = process.env,
+  options: {
+    provider?: SecretsProvider;
+    audit?: SecretAuditSink;
+    rotationGraceMs?: number;
+    cacheTtlMs?: number;
+    now?: () => number;
+  } = {},
+): Promise<LoadedSecretConfig> {
+  const provider = options.provider ?? createSecretsProviderFromEnv(env);
+  const sep10Ref = env.SEP10_SERVER_SECRET_REF ?? "SEP10_SERVER_SECRET";
+  const dbRef = env.DATABASE_URL_SECRET_REF;
+
+  const allowedSecrets = [sep10Ref, ...(dbRef ? [dbRef] : [])];
+  const secretsManager = new SecretsManager({
+    provider,
+    allowedSecrets,
+    audit: options.audit,
+    rotationGraceMs: options.rotationGraceMs,
+    cacheTtlMs: options.cacheTtlMs,
+    now: options.now,
+  });
+
+  const sep10Secret = await secretsManager.getSecret(sep10Ref);
+  const databaseUrl = dbRef ? (await secretsManager.getSecret(dbRef)).value : env.DATABASE_URL;
+
+  const parsed = envSchema.safeParse({
+    ...env,
+    SEP10_SERVER_SECRET: sep10Secret.value,
+    DATABASE_URL: databaseUrl,
+  });
+  if (!parsed.success) {
+    const problems = parsed.error.issues.map((i) => `  ${i.path.join(".")}: ${i.message}`);
+    throw new Error(`invalid configuration:\n${problems.join("\n")}`);
+  }
+
+  const sep10Keyring = new Sep10Keyring(secretsManager, sep10Ref, parsed.data.SEP10_SERVER_SECRET);
+  return { config: parsed.data, secretsManager, sep10Keyring };
 }
