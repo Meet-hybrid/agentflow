@@ -14,6 +14,7 @@ export interface Sep10Config {
 }
 
 export function createChallenge(config: Sep10Config, account: string): string {
+  if (!account) throw new Error("missing challenge account");
   return WebAuth.buildChallengeTx(
     Keypair.fromSecret(config.serverSecret),
     account,
