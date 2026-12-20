@@ -24,12 +24,14 @@ import type { AgentPrincipal, Principal, UserPrincipal } from "../auth.ts";
 import type { Config } from "../config.ts";
 import { type Db, isUniqueViolation, type Tx, withTx } from "../db/pool.ts";
 import { badRequest, conflict, forbidden, notFound } from "../errors.ts";
+import { getActiveTeamRole, requireActiveTeamRole } from "./teams.ts";
 
 export interface TaskRow {
   id: string;
   onchain_id: string;
   client_id: string;
   client_address: string;
+  team_id: string | null;
   title: string;
   description: string;
   acceptance_criteria: string;
@@ -103,6 +105,7 @@ export function taskView(
     deadline: row.deadline.toISOString(),
     constraints: { maxDurationSeconds: row.max_duration_seconds },
     client: { id: row.client_id, address: row.client_address },
+    teamId: row.team_id,
     assignedAgent: row.assigned_agent_id
       ? {
           id: row.assigned_agent_id,
@@ -204,17 +207,22 @@ export async function createTask(
     }
   }
 
+  if (req.teamId) {
+    await requireActiveTeamRole(db, req.teamId, user.id);
+  }
+
   const onchainId = randomBytes(32).toString("hex");
   const specSha256 = await hashJson(req.spec);
   return withTx(db, async (tx) => {
     const { rows } = await tx.query<{ id: string }>(
-      `insert into tasks (onchain_id, client_id, title, description, acceptance_criteria, task_type,
+      `insert into tasks (onchain_id, client_id, team_id, title, description, acceptance_criteria, task_type,
          spec, hidden_tests, spec_sha256, asset_code, asset_contract, amount, deadline,
          max_duration_seconds, status)
-       values ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,'draft') returning id`,
+       values ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,$15,'draft') returning id`,
       [
         onchainId,
         user.id,
+        req.teamId ?? null,
         req.title,
         req.description,
         req.acceptanceCriteria,
@@ -256,15 +264,23 @@ export async function listTasks(
   };
   if (q.mine === "client") {
     if (who?.kind !== "user") throw forbidden("sign in as a client to list your tasks");
-    where.push(`t.client_id = ${arg(who.id)}`);
+    const uid = arg(who.id);
+    where.push(
+      `(t.client_id = ${uid} or t.team_id in (select team_id from team_members where user_id = ${uid} and status = 'active'))`,
+    );
   } else if (q.mine === "agent") {
     if (who?.kind !== "agent") throw forbidden("authenticate as an agent to list its tasks");
     where.push(`t.assigned_agent_id = ${arg(who.id)}`);
   } else {
-    // Drafts are private to their client.
-    where.push(
-      `(t.status <> 'draft' ${who?.kind === "user" ? `or t.client_id = ${arg(who.id)}` : ""})`,
-    );
+    // Drafts are private to their client (or active team members).
+    if (who?.kind === "user") {
+      const uid = arg(who.id);
+      where.push(
+        `(t.status <> 'draft' or t.client_id = ${uid} or t.team_id in (select team_id from team_members where user_id = ${uid} and status = 'active'))`,
+      );
+    } else {
+      where.push("t.status <> 'draft'");
+    }
   }
   if (q.status?.length) where.push(`t.status = any(${arg(q.status)})`);
   if (q.taskType) where.push(`t.task_type = ${arg(q.taskType)}`);
@@ -283,10 +299,21 @@ export async function listTasks(
   return rows.map((r) => taskView(config, r, { includeSpec: false }));
 }
 
+export async function canViewTask(db: Db | Tx, task: TaskRow, who: Principal | null) {
+  if (task.status !== "draft") return true;
+  if (who?.kind !== "user") return false;
+  if (task.team_id) return (await getActiveTeamRole(db, task.team_id, who.id)) !== null;
+  return who.id === task.client_id;
+}
+
 export async function cancelDraft(db: Db, user: UserPrincipal, taskId: string) {
   return withTx(db, async (tx) => {
     const task = await lockTask(tx, taskId);
-    if (task.client_id !== user.id) throw forbidden("only the client can cancel this task");
+    if (task.team_id) {
+      await requireActiveTeamRole(tx, task.team_id, user.id, ["owner", "admin"]);
+    } else if (task.client_id !== user.id) {
+      throw forbidden("only the client can cancel this task");
+    }
     const inflight = await tx.query(
       "select 1 from chain_ops where task_id = $1 and status = 'submitted'",
       [taskId],
@@ -359,7 +386,11 @@ export async function apply(db: Db, agent: AgentPrincipal, taskId: string, messa
 
 export async function listApplications(db: Db, who: Principal, taskId: string) {
   const task = await getTask(db, taskId);
-  const isClient = who.kind === "user" && who.id === task.client_id;
+  let isClient = who.kind === "user" && who.id === task.client_id;
+  if (!isClient && who.kind === "user" && task.team_id) {
+    const teamRole = await getActiveTeamRole(db, task.team_id, who.id);
+    isClient = teamRole === "owner" || teamRole === "admin";
+  }
   const { rows } = await db.query(
     `select ap.id, ap.agent_id, ag.name as agent_name, ag.payout_address, ag.description as agent_description,
             ap.message, ap.status, ap.created_at
