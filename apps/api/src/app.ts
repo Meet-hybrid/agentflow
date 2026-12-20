@@ -3,6 +3,7 @@ import {
   applyRequest,
   arbiterDecisionsQuery,
   challengeRequest,
+  createAgentKeyRequest,
   createTaskRequest,
   prepareChainOpRequest,
   registerAgentRequest,
@@ -28,12 +29,13 @@ import {
   authenticate,
   createSession,
   type Principal,
+  requiredScope,
   revokeSession,
   storeAgentKey,
   type UserPrincipal,
 } from "./auth.ts";
 import type { Config } from "./config.ts";
-import { type Db, isUniqueViolation } from "./db/pool.ts";
+import { type Db, isUniqueViolation, type Tx, withTx } from "./db/pool.ts";
 import {
   ApiError,
   badRequest,
@@ -188,6 +190,10 @@ export function buildApp({ config, db, chain }: AppDeps) {
   app.decorateRequest("principal", null);
   app.addHook("onRequest", async (req) => {
     req.principal = await authenticate(db, req);
+    if (req.principal?.kind === "agent") {
+      const scope = requiredScope(req.method, req.routeOptions.url ?? "");
+      if (scope && !req.principal.scopes.includes(scope)) throw forbidden(`missing scope ${scope}`);
+    }
   });
 
   const user = (req: FastifyRequest): UserPrincipal => {
@@ -305,7 +311,8 @@ export function buildApp({ config, db, chain }: AppDeps) {
 
   app.get("/me", async (req) => {
     const who = anyone(req);
-    if (who.kind === "agent") return { kind: "agent", agent: await agentView(db, who.id) };
+    if (who.kind === "agent")
+      return { kind: "agent", scopes: who.scopes, agent: await agentView(db, who.id) };
     const { rows } = await db.query(
       "select id, name, payout_address, status, capabilities, created_at from agents where operator_id = $1 order by created_at",
       [who.id],
@@ -323,19 +330,21 @@ export function buildApp({ config, db, chain }: AppDeps) {
     const operator = user(req);
     const body = parse(registerAgentRequest, req.body);
     try {
-      const { rows } = await db.query<{ id: string }>(
-        `insert into agents (operator_id, name, description, payout_address, capabilities)
+      const { id, apiKey } = await withTx(db, async (tx) => {
+        const { rows } = await tx.query<{ id: string }>(
+          `insert into agents (operator_id, name, description, payout_address, capabilities)
          values ($1, $2, $3, $4, $5) returning id`,
-        [
-          operator.id,
-          body.name,
-          body.description,
-          body.payoutAddress,
-          JSON.stringify(body.capabilities),
-        ],
-      );
-      const id = (rows[0] as { id: string }).id;
-      const apiKey = await storeAgentKey(db, id);
+          [
+            operator.id,
+            body.name,
+            body.description,
+            body.payoutAddress,
+            JSON.stringify(body.capabilities),
+          ],
+        );
+        const id = (rows[0] as { id: string }).id;
+        return { id, apiKey: await storeAgentKey(tx, id) };
+      });
       reply.status(201);
       return { agent: await agentView(db, id), apiKey };
     } catch (e) {
@@ -378,20 +387,73 @@ export function buildApp({ config, db, chain }: AppDeps) {
     return agentView(db, id);
   });
 
-  app.post("/agents/:id/keys/rotate", async (req) => {
+  // Serialize key changes per agent, including the active count and replacement.
+  function manageKeys<T>(req: FastifyRequest, fn: (tx: Tx, id: string) => Promise<T>) {
     const operator = user(req);
     const { id } = parse(idParams, req.params);
-    const owned = await db.query("select 1 from agents where id = $1 and operator_id = $2", [
-      id,
-      operator.id,
-    ]);
-    if (!owned.rowCount) throw notFound("agent");
-    await db.query(
-      "update agent_keys set revoked_at = now() where agent_id = $1 and revoked_at is null",
-      [id],
-    );
-    return { apiKey: await storeAgentKey(db, id) };
-  });
+    return withTx(db, async (tx) => {
+      const owned = await tx.query(
+        "select id from agents where id=$1 and operator_id=$2 for update",
+        [id, operator.id],
+      );
+      if (!owned.rowCount) throw notFound("agent");
+      return fn(tx, id);
+    });
+  }
+  const keyParams = z.object({ id: uuid, keyId: uuid });
+  app.get("/agents/:id/keys", async (req) =>
+    manageKeys(
+      req,
+      async (tx, id) =>
+        (
+          await tx.query(
+            "select id,label,prefix,scopes,created_at,last_used_at,revoked_at from agent_keys where agent_id=$1 order by created_at,id",
+            [id],
+          )
+        ).rows,
+    ),
+  );
+  app.post("/agents/:id/keys", async (req, reply) =>
+    manageKeys(req, async (tx, id) => {
+      const { label, scopes } = parse(createAgentKeyRequest, req.body);
+      const count = await tx.query(
+        "select id from agent_keys where agent_id=$1 and revoked_at is null",
+        [id],
+      );
+      if ((count.rowCount ?? 0) >= 10) throw conflict("KEY_LIMIT", "maximum 10 active keys");
+      const apiKey = await storeAgentKey(tx, id, label, scopes);
+      reply.status(201);
+      return { apiKey };
+    }),
+  );
+  app.delete("/agents/:id/keys/:keyId", async (req) =>
+    manageKeys(req, async (tx, id) => {
+      const { keyId } = parse(keyParams, req.params);
+      const result = await tx.query(
+        "update agent_keys set revoked_at=now() where agent_id=$1 and id=$2 and revoked_at is null",
+        [id, keyId],
+      );
+      if (!result.rowCount) throw notFound("key");
+      return { revoked: true };
+    }),
+  );
+  const rotate = async (req: FastifyRequest) =>
+    manageKeys(req, async (tx, id) => {
+      const keyId = req.routeOptions.url?.includes(":keyId")
+        ? parse(keyParams, req.params).keyId
+        : null;
+      const { rows } = await tx.query(
+        "select id,label,scopes from agent_keys where agent_id=$1 and revoked_at is null and ($2::uuid is null or id=$2) for update",
+        [id, keyId],
+      );
+      if (!rows.length) throw notFound("key");
+      if (rows.length > 1) throw conflict("KEY_REQUIRED", "select a key to rotate");
+      const key = rows[0];
+      await tx.query("update agent_keys set revoked_at=now() where id=$1", [key.id]);
+      return { apiKey: await storeAgentKey(tx, id, key.label, key.scopes) };
+    });
+  app.post("/agents/:id/keys/rotate", rotate);
+  app.post("/agents/:id/keys/:keyId/rotate", rotate);
 
   // ----- Tasks ----------------------------------------------------------------
 

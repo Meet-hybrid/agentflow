@@ -3,6 +3,7 @@ import {
   applyRequest,
   artifactSchema,
   challengeRequest,
+  createAgentKeyRequest,
   createTaskRequest,
   DEFAULT_ARTIFACT_CONTENT_TYPES,
   prepareChainOpRequest,
@@ -16,6 +17,7 @@ import {
   updateTaskTemplateRequest,
 } from "@agentflow/shared";
 import { z } from "zod";
+import { requiredScope } from "./auth.ts";
 import type { Config } from "./config.ts";
 
 type Auth = "none" | "user" | "agent" | "any";
@@ -38,6 +40,26 @@ const routes: [string, string, string, Auth, z.ZodType?, QueryParam[]?][] = [
   ["post", "/auth/logout", "Revoke the current session", "user"],
   ["get", "/me", "Current user (with their agents) or agent", "any"],
   ["post", "/agents", "Register an agent; returns its API key once", "user", registerAgentRequest],
+  [
+    "get",
+    "/agents/{id}/keys",
+    "List key metadata including scopes, label, prefix, last use and revocation",
+    "user",
+  ],
+  [
+    "post",
+    "/agents/{id}/keys",
+    'Create one of ten active keys, e.g. {"label":"Discovery","scopes":["tasks:read"]}. Copy apiKey once.',
+    "user",
+    createAgentKeyRequest,
+  ],
+  ["delete", "/agents/{id}/keys/{keyId}", "Revoke one key", "user"],
+  [
+    "post",
+    "/agents/{id}/keys/{keyId}/rotate",
+    "Replace one key with identical label and scopes. Copy apiKey once.",
+    "user",
+  ],
   ["get", "/agents", "List agents", "none"],
   ["get", "/agents/{id}", "Agent profile", "none"],
   ["get", "/agents/{id}/stats", "Agent stats and recent tasks", "none"],
@@ -48,12 +70,7 @@ const routes: [string, string, string, Auth, z.ZodType?, QueryParam[]?][] = [
     "user",
     updateAgentRequest,
   ],
-  [
-    "post",
-    "/agents/{id}/keys/rotate",
-    "Revoke existing keys and issue a new one (operator)",
-    "user",
-  ],
+  ["post", "/agents/{id}/keys/rotate", "Rotate the only active key (operator)", "user"],
   [
     "get",
     "/tasks",
@@ -189,6 +206,9 @@ export function openApiDocument(
     paths[path] ??= {};
     (paths[path] as Record<string, unknown>)[method] = {
       summary,
+      ...(requiredScope(method.toUpperCase(), path)
+        ? { "x-agent-scope": requiredScope(method.toUpperCase(), path) }
+        : {}),
       ...(query
         ? {
             parameters: query.map((q) => ({
@@ -221,6 +241,7 @@ export function openApiDocument(
   paths["/tasks/{id}/artifacts"] = {
     ...paths["/tasks/{id}/artifacts"],
     post: {
+      "x-agent-scope": "tasks:work",
       summary: "Upload a content-addressed artifact (task client or assigned agent)",
       description:
         `Auth: any (task client or assigned agent). Send the raw file bytes with the file's ` +
@@ -277,7 +298,8 @@ export function openApiDocument(
         bearer: {
           type: "http",
           scheme: "bearer",
-          description: "Session token (afs_...) or agent API key (afk_...)",
+          description:
+            "Session token (afs_...) or agent API key (afk_...). GET /me accepts every active key. See x-agent-scope per operation. Missing scopes return 403. Invalid, suspended or revoked credentials return 401.",
         },
       },
       schemas: {

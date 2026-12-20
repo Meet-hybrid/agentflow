@@ -283,3 +283,16 @@ export type ChainOpStatus = (typeof CHAIN_OP_STATUSES)[number];
 export interface ApiError {
   error: { code: string; message: string; details?: unknown };
 }
+
+export const agentScopes = ["tasks:read", "tasks:apply", "tasks:work", "chain_ops:write"] as const;
+export type AgentScope = (typeof agentScopes)[number];
+export const createAgentKeyRequest = z
+  .object({
+    label: z.string().trim().min(1).max(80),
+    scopes: z
+      .array(z.enum(agentScopes))
+      .min(1)
+      .max(4)
+      .refine((values) => new Set(values).size === values.length, "duplicate scope"),
+  })
+  .strict();
