@@ -69,6 +69,18 @@ cp .env.example .env
 
 Fill `ESCROW_CONTRACT_ID`, `ARBITER_ADDRESS`, `ASSETS` and `SEP10_SERVER_SECRET_FILE` from the script output.
 
+For production, set `SECRETS_PROVIDER=aws-secrets-manager` and configure
+`AWS_SECRET_ID_SEP10_SERVER_SECRET` to the AWS Secrets Manager secret ID or ARN.
+The API reads its `SecretString` using the AWS CLI credential chain and fails
+startup if the identifier is absent or the secret cannot be read; it does not
+fall back to `SEP10_SERVER_SECRET` or a local file in this mode. Grant the
+runtime identity `secretsmanager:GetSecretValue` only for the required secret
+and configure the AWS region/credentials outside the repository. Never put a
+secret value in `.env`, a deployment manifest, or source control. The provider
+interface can also load other named secrets for consumers that explicitly use
+it; the deployer and arbiter continue to sign through Stellar CLI secure-store
+aliases, not plaintext key files.
+
 ## 3. Run
 
 ```bash
