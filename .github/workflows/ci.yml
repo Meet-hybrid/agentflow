@@ -82,6 +82,10 @@ jobs:
           node-version: "22.23"
           cache: pnpm
       - run: pnpm install --frozen-lockfile --ignore-scripts
+      - name: Diagnose development prerequisites
+        run: bash scripts/diagnose-development.sh
+        env:
+          DATABASE_URL: postgres://agentflow:agentflow-dev@127.0.0.1:55432/agentflow_test
       - run: pnpm lint
       - run: pnpm typecheck
       - run: pnpm test
