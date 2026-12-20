@@ -19,6 +19,8 @@ bash scripts/db.sh up        # Postgres 16 on 127.0.0.1:55432 (databases: agentf
 
 Database migrations live in `apps/api/src/db/migrations/` and are applied in filename order inside an advisory lock. Add a new numbered file; never edit an applied one.
 
+Database backup tools use the `DATABASE_URL` from the operator's environment and do not print it. For safe Postgres backups, restore procedures, and verification, see [testnet deployment](../deployment/testnet.md#database-backup-and-restore). The `PSQL_BIN`, `PG_DUMP_BIN`, `PG_RESTORE_BIN`, `SHA256SUM_BIN`, and `PNPM_BIN` overrides let an isolated test harness provide test doubles without contacting a database.
+
 Adding a task type touches the shared package, the API and the reference agent: run `pnpm new-task-type <name>` for the scaffold, then follow [adding-a-task-type.md](adding-a-task-type.md).
 
 The API and agent tests use `apps/api/test/fake-chain.ts`, an in-memory stand-in for the escrow contract that builds and verifies real transactions. It exists to test backend logic; it is not evidence of Stellar integration.

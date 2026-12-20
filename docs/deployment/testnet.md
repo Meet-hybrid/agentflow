@@ -77,6 +77,42 @@ pnpm --filter @agentflow/api start        # API + worker (set RUN_WORKER=0 and r
 pnpm --filter @agentflow/web dev          # http://127.0.0.1:5173
 ```
 
+## Database backup and restore
+
+Set `DATABASE_URL` in the operator shell through your approved secret-injection
+method; do not put credentials in command arguments, logs, or shell history.
+
+```bash
+bash scripts/db-backup.sh ./backups/agentflow-testnet.dump
+bash scripts/db-verify.sh ./backups/agentflow-testnet.dump
+```
+
+The backup command refuses to overwrite a dump or its `.manifest`. The manifest
+records the UTC timestamp, source database, applied migration, per-table row
+counts, and SHA-256. Verification checks the archive is readable, its hash
+matches, and the selected database has the recorded migration and table counts.
+Store the dump and manifest together in protected storage.
+
+Restore into a freshly provisioned, empty database by setting `DATABASE_URL` to
+that database, then:
+
+```bash
+bash scripts/db-restore.sh ./backups/agentflow-testnet.dump
+bash scripts/db-verify.sh ./backups/agentflow-testnet.dump
+```
+
+Restore checks the manifest hash before contacting Postgres, restores in one
+transaction, applies pending migrations, and requires confirmation. A database
+with existing tables is refused unless `--force` is provided; force also asks
+for confirmation and replaces objects in the archive. `--yes` suppresses the
+prompt only for an explicitly controlled automation or test harness. Neither
+command deletes backups or a database.
+
+To test the scripts without a database, set `PSQL_BIN`, `PG_DUMP_BIN`,
+`PG_RESTORE_BIN`, `SHA256SUM_BIN`, and `PNPM_BIN` to harness-provided test
+doubles. Never use production credentials or a production database for tool
+tests.
+
 ## 4. Demo walkthrough (manual)
 
 1. In Freighter (Testnet), create two accounts and fund them (Freighter offers Friendbot). Use one as the **client**.
