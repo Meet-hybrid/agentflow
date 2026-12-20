@@ -106,10 +106,20 @@ const routes: [string, string, string, Auth, z.ZodType?, QueryParam[]?][] = [
   [
     "get",
     "/tasks",
-    "Browse tasks (filters: status, taskType, asset, minReward, maxReward, mine, limit); hidden tests are never included",
+    "Browse tasks (filters: q, offset, status, taskType, asset, minReward, maxReward, mine, limit); hidden tests are never included",
     "none",
     undefined,
     [
+      {
+        name: "q",
+        description: "Optional full-text search (up to 200 characters); blank is ignored",
+        schema: { type: "string", maxLength: 200 },
+      },
+      {
+        name: "offset",
+        description: "Zero-based offset for stable pagination",
+        schema: { type: "integer", minimum: 0, maximum: 10000, default: 0 },
+      },
       {
         name: "status",
         description: "Task status; repeat or comma-separate for several",
@@ -316,6 +326,33 @@ export function openApiDocument(
         default: {
           description: "Error",
           content: { "application/json": { schema: { $ref: "#/components/schemas/Error" } } },
+        },
+      },
+    };
+  }
+  const taskListOperation = (paths["/tasks"] as Record<string, unknown> | undefined)?.get as
+    | Record<string, unknown>
+    | undefined;
+  const taskListResponses = taskListOperation?.responses as Record<string, unknown> | undefined;
+  if (taskListResponses) {
+    taskListResponses["200"] = {
+      description:
+        "Task list. With q, each result includes searchSnippet: HTML-escaped task text with safe <mark> match tags; without q, the field is omitted.",
+      content: {
+        "application/json": {
+          schema: {
+            type: "array",
+            items: {
+              type: "object",
+              properties: {
+                searchSnippet: {
+                  type: "string",
+                  description: "Escaped snippet for the full-text search query, present only with q",
+                },
+              },
+              additionalProperties: true,
+            },
+          },
         },
       },
     };

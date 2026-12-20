@@ -30,15 +30,29 @@ describe("marketplace filters (#86)", () => {
   it("defaults to open and round-trips through the URL query", () => {
     expect(parseMarketplaceFilters(new URLSearchParams()).status).toEqual(["open"]);
     const f = parseMarketplaceFilters(
-      new URLSearchParams("status=open&status=paid&taskType=js-function&minReward=2&maxReward=9"),
+      new URLSearchParams(
+        "q=hello+world&offset=2&status=open&status=paid&taskType=js-function&minReward=2&maxReward=9",
+      ),
     );
     expect(f).toEqual({
+      q: "hello world",
+      offset: 2,
       status: ["open", "paid"],
       taskType: "js-function",
       minReward: "2",
       maxReward: "9",
     });
     expect(parseMarketplaceFilters(marketplaceQuery(f))).toEqual(f);
+  });
+  it("keeps search and filters together and removes q when cleared", () => {
+    const filters = parseMarketplaceFilters(
+      new URLSearchParams("q=needle&status=paid&taskType=js-function"),
+    );
+    expect(marketplaceQuery(filters).get("q")).toBe("needle");
+    const cleared = marketplaceQuery({ ...filters, q: "", offset: 0 });
+    expect(cleared.has("q")).toBe(false);
+    expect(cleared.get("status")).toBe("paid");
+    expect(cleared.get("taskType")).toBe("js-function");
   });
   it("ignores unknown statuses and types", () => {
     const f = parseMarketplaceFilters(new URLSearchParams("status=bogus&taskType=nope"));

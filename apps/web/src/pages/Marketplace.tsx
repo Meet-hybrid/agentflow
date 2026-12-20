@@ -15,6 +15,8 @@ export const MARKETPLACE_STATUSES = [
 export const MARKETPLACE_TYPES = ["csv-aggregate", "js-function"] as const;
 
 export interface MarketplaceFilters {
+  q: string;
+  offset: number;
   status: string[];
   taskType: string;
   minReward: string;
@@ -30,6 +32,8 @@ export function parseMarketplaceFilters(params: URLSearchParams): MarketplaceFil
     .filter((v) => (MARKETPLACE_STATUSES as readonly string[]).includes(v));
   const taskType = params.get("taskType") ?? "";
   return {
+    q: params.get("q") ?? "",
+    offset: Math.max(0, Number.parseInt(params.get("offset") ?? "0", 10) || 0),
     status: status.length ? status : params.has("status") ? [] : ["open"],
     taskType: (MARKETPLACE_TYPES as readonly string[]).includes(taskType) ? taskType : "",
     minReward: params.get("minReward") ?? "",
@@ -39,6 +43,8 @@ export function parseMarketplaceFilters(params: URLSearchParams): MarketplaceFil
 
 export function marketplaceQuery(f: MarketplaceFilters): URLSearchParams {
   const q = new URLSearchParams();
+  if (f.q.trim()) q.set("q", f.q.trim());
+  if (f.offset > 0) q.set("offset", String(f.offset));
   if (f.status.length) for (const s of f.status) q.append("status", s);
   else q.set("status", "");
   if (f.taskType) q.set("taskType", f.taskType);
@@ -56,7 +62,8 @@ export function Marketplace() {
     () => api<Task[]>("GET", `/tasks?${query}`),
     [query.toString()],
   );
-  const update = (next: MarketplaceFilters) => setParams(marketplaceQuery(next), { replace: true });
+  const update = (next: MarketplaceFilters) =>
+    setParams(marketplaceQuery({ ...next, offset: 0 }), { replace: true });
   const toggleStatus = (status: string, on: boolean) =>
     update({
       ...filters,
@@ -71,6 +78,27 @@ export function Marketplace() {
         the contract pays.
       </p>
       <div className="filters">
+        <label>
+          Search tasks
+          <input
+            type="search"
+            value={filters.q}
+            onChange={(e) => update({ ...filters, q: e.target.value })}
+            maxLength={200}
+            aria-label="Search tasks"
+            placeholder="Search title, description, criteria, or prompt"
+          />
+        </label>
+        {filters.q && (
+          <button
+            type="button"
+            className="ghost"
+            onClick={() => update({ ...filters, q: "" })}
+            aria-label="Clear task search"
+          >
+            Clear search
+          </button>
+        )}
         <fieldset>
           <legend>Status</legend>
           {MARKETPLACE_STATUSES.map((s) => (
@@ -132,6 +160,13 @@ export function Marketplace() {
               <StatusBadge status={t.status} />
             </div>
             <p className="muted clamp">{t.description}</p>
+            {t.searchSnippet && (
+              <p
+                className="muted"
+                aria-label="Search result snippet"
+                dangerouslySetInnerHTML={{ __html: t.searchSnippet }}
+              />
+            )}
             <dl className="meta">
               <div>
                 <dt>Reward</dt>

@@ -56,6 +56,7 @@ export interface Task {
   onchainId: string;
   title: string;
   description: string;
+  searchSnippet?: string;
   acceptanceCriteria: string;
   taskType: string;
   spec?: TaskSpec;

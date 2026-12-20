@@ -254,6 +254,13 @@ export async function listTasks(
     args.push(v);
     return `$${args.length}`;
   };
+  const searchParameter = q.q ? arg(q.q) : null;
+  const searchMarkers = searchParameter
+    ? {
+        start: `AFSTART${randomBytes(16).toString("hex")}AF`,
+        stop: `AFSTOP${randomBytes(16).toString("hex")}AF`,
+      }
+    : null;
   if (q.mine === "client") {
     if (who?.kind !== "user") throw forbidden("sign in as a client to list your tasks");
     where.push(`t.client_id = ${arg(who.id)}`);
@@ -276,11 +283,62 @@ export async function listTasks(
     if (q.maxReward)
       where.push(`t.amount <= ${arg(toBaseUnits(q.maxReward, asset.decimals).toString())}`);
   }
-  const { rows } = await db.query<TaskRow>(
-    `${TASK_SELECT} where ${where.join(" and ")} order by t.created_at desc limit ${arg(q.limit)}`,
+  if (searchParameter) {
+    where.push(`t.search_vector @@ websearch_to_tsquery('english', ${searchParameter})`);
+  }
+  const selectSearch = searchParameter
+    ? `, ts_rank_cd(t.search_vector, websearch_to_tsquery('english', ${searchParameter})) as search_rank,
+       ts_headline(
+         'english',
+         concat_ws(' ', t.title, t.description, t.acceptance_criteria,
+           case when t.task_type = 'js-function' then t.spec ->> 'prompt' end),
+         websearch_to_tsquery('english', ${searchParameter}),
+         ${arg(
+           `StartSel=${searchMarkers?.start},StopSel=${searchMarkers?.stop},MaxFragments=1,MaxWords=24,MinWords=8`,
+         )}
+       ) as search_snippet`
+    : "";
+  const order = searchParameter
+    ? `search_rank desc, t.created_at desc, t.id desc`
+    : `t.created_at desc, t.id desc`;
+  const { rows } = await db.query<
+    TaskRow & { search_snippet?: string; search_rank?: number }
+  >(
+    `select t.*, u.stellar_address as client_address, a.name as assigned_agent_name,
+            a.operator_id as assigned_agent_operator_id ${selectSearch}
+     from tasks t
+     join users u on u.id = t.client_id
+     left join agents a on a.id = t.assigned_agent_id
+     where ${where.join(" and ")} order by ${order}
+     limit ${arg(q.limit)} offset ${arg(q.offset)}`,
     args,
   );
-  return rows.map((r) => taskView(config, r, { includeSpec: false }));
+  return rows.map((r) => ({
+    ...taskView(config, r, { includeSpec: false }),
+    ...(searchParameter
+      ? {
+          searchSnippet: safeSearchSnippet(
+            r.search_snippet ?? "",
+            searchMarkers?.start ?? "",
+            searchMarkers?.stop ?? "",
+          ),
+        }
+      : {}),
+  }));
+}
+
+function safeSearchSnippet(value: string, start: string, stop: string) {
+  const escape = (text: string) =>
+    text
+      .replace(/&/g, "&amp;")
+      .replace(/</g, "&lt;")
+      .replace(/>/g, "&gt;")
+      .replace(/"/g, "&quot;")
+      .replace(/'/g, "&#39;");
+  return value
+    .split(new RegExp(`(${start}|${stop})`))
+    .map((part) => (part === start ? "<mark>" : part === stop ? "</mark>" : escape(part)))
+    .join("");
 }
 
 export async function cancelDraft(db: Db, user: UserPrincipal, taskId: string) {
