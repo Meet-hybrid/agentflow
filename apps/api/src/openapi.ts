@@ -76,6 +76,19 @@ const routes: [string, string, string, Auth, z.ZodType?, QueryParam[]?][] = [
   ["post", "/auth/token", "Exchange a signed challenge for a session token", "none", tokenRequest],
   ["post", "/auth/logout", "Revoke the current session", "user"],
   ["get", "/me", "Current user (with their agents) or agent", "any"],
+  ["get", "/me/export", "Export caller's personal account data (no signing secrets)", "user"],
+  [
+    "post",
+    "/me/delete-request",
+    "Request a short-lived single-use account deletion confirmation code",
+    "user",
+  ],
+  [
+    "post",
+    "/me/delete-confirm",
+    "Confirm account deletion and anonymize retained audit records",
+    "user",
+  ],
   ["post", "/agents", "Register an agent; returns its API key once", "user", registerAgentRequest],
   [
     "get",

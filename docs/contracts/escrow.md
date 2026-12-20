@@ -22,6 +22,8 @@ stateDiagram-v2
   Assigned --> Refunded: refund (client, after deadline *)
   Assigned --> Disputed: dispute (client or payee)
   Submitted --> Disputed: dispute (client or payee)
+  Assigned --> Cancelled: mutual_cancel(payee_bps) (client & payee)
+  Submitted --> Cancelled: mutual_cancel(payee_bps) (client & payee)
   Disputed --> Resolved: resolve(payee_bps) (task's arbiter)
   Disputed --> Resolved: settle_dispute_after_timeout (anyone, after dispute timeout, 50/50)
 ```
@@ -34,6 +36,7 @@ stateDiagram-v2
 |---|---|---|
 | `__constructor(admin, arbiter, review_window, tokens)` | deployer (at deploy time) | Configuration; cannot be front-run |
 | `fund(task_id, client, token, amount, deadline)` | client | Transfers `amount` into escrow; `task_id` can be funded once ever |
+| `batch_fund(client, token, tasks)` | client (once) | Atomically funds 1–10 tasks in one token transfer; validates all inputs and writes all records before transferring |
 | `assign(task_id, payee)` | client | Names the account to be paid |
 | `submit(task_id, evidence)` | payee | Records the 32-byte submission digest; starts the review window |
 | `reject(task_id)` | client | Back to Assigned; counts rejections |
@@ -44,6 +47,7 @@ stateDiagram-v2
 | `dispute(task_id, by)` | `by` (client or payee) | Freezes funds for the arbiter |
 | `resolve(task_id, payee_bps)` | task's arbiter | Splits funds: `amount × bps / 10000` to payee, exact remainder to client; fee computed per side and sent separately to treasury |
 | `settle_dispute_after_timeout(task_id)` | anyone (no signature) | Once the task's dispute timeout has passed since `dispute`, splits funds 50/50 with the same rounding and fee rules as `resolve` |
+| `mutual_cancel(task_id, payee_bps)` | client **and** payee | Closes an `Assigned` or `Submitted` task by agreement, moving to `Cancelled` and splitting funds with `resolve` rounding and fee rules |
 | `set_arbiter`, `set_review_window`, `set_dispute_timeout`, `set_treasury`, `set_fee_bps`, `set_token_allowed`, `migrate_tasks` | admin | Settings affect **future** tasks only; `migrate_tasks` upgrades a bounded batch (≤ 50) of legacy task records to the current schema version |
 | `get_task`, `get_config`, `is_token_allowed`, `get_dispute_timeout`, `get_task_dispute_timeout`, `get_disputed_at`, `get_fee_bps`, `get_treasury`, `get_task_fee`, `get_task_payout`, `get_schema_version`, `get_task_version`, `bump` | anyone | Views; `bump` extends a task's storage TTL (including version, fee snapshot, and payout record) |
 
@@ -93,3 +97,38 @@ cargo clippy --all-targets -- -D warnings
 stellar contract build            # → target/wasm32v1-none/release/agentflow_escrow.wasm
 bash ../scripts/deploy-testnet.sh # deploys with the native XLM SAC allowlisted
 ```
+
+## Batch funding (`batch_fund`)
+
+`batch_fund(client, token, tasks)` funds 1 to 10 tasks in a single transaction:
+- **Single authorization:** `client.require_auth()` is checked once.
+- **All-or-nothing validation:** checks schema version, batch size (`1..=10`), allowlisted token, valid review window, unique task IDs (both within the batch and against existing storage), positive rewards, and deadlines within 90 days before mutating storage or transferring tokens.
+- **Write-before-transfer:** all task records and snapshots (`TaskDisputeTimeout`, `TaskFee`) are written before the single total token transfer (`sum(amounts)`). If the transfer fails, Soroban rolls back all writes.
+- **Events & return value:** emits `batch_funded` per task with `batch_index` (`0..batch_size`) and `batch_size`, and returns the `Vec<BytesN<32>>` of funded task IDs.
+
+## Mutual cancel (`mutual_cancel`)
+
+`mutual_cancel(task_id, payee_bps)` closes an `Assigned` or `Submitted` task by mutual agreement:
+- **Dual authorization:** both `task.client.require_auth()` and `payee.require_auth()` are required. Neither party can unilaterally force a split.
+- **State guard:** allowed only in `Assigned` and `Submitted`; rejected in `Funded` (no payee), `Disputed`, `Released`, `Refunded`, `Resolved`, and `Cancelled`.
+- **Split & terminal state:** uses the same rounding (`floor(amount * payee_bps / 10000)` to payee, exact remainder to client) and snapshotted protocol fee rules as `resolve`. Sets `TaskState::Cancelled` and saves `TaskPayout` before any token transfer, then emits `mutually_cancelled` with `payee_bps` and `state`.
+
+## Resource and footprint budgets
+
+[`budget_test.rs`](../../contracts/escrow/src/budget_test.rs) measures CPU instructions, memory bytes, read/write ledger entries, and bytes read/written for every public entrypoint using Soroban's `env.cost_estimate().resources()` and checks that repeated calls and crowded storage stay O(1) in task count.
+
+Measured typical 1-task costs vs. Stellar Mainnet per-transaction limits (`100,000,000` CPU instructions, `41,943,040` memory bytes, `100` read entries, `50` write entries, `204,800` read bytes, `135,168` write bytes):
+
+| Entrypoint | CPU instructions | Memory bytes | Read entries | Write entries | CPU margin under 100M |
+|---|---|---|---|---|---|
+| `fund` | ~383k | ~71k | 12 | 7 | >99.6% |
+| `batch_fund(1)` | ~608k | ~145k | 11 | 7 | >99.3% |
+| `batch_fund(10)` | ~3.14M | ~580k | 47 | 43 | >96.8% |
+| `assign` / `submit` / `reject` / `abandon` | ~150k–184k | ~28k–36k | 5 | 3 | >99.8% |
+| `approve` / `claim` / `refund` | ~561k–620k | ~99k–112k | 11–12 | 7 | >99.3% |
+| `dispute` | ~244k | ~53k | 6 | 4 | >99.7% |
+| `resolve` / `settle_dispute_after_timeout` | ~856k–865k | ~157k–158k | 12 | 7–8 | >99.1% |
+| `mutual_cancel` | ~931k | ~188k | 14 | 9 | >99.0% |
+| `migrate_tasks(1)` | ~241k | ~48k | 8 | 2 | >99.7% |
+| `bump` | ~192k | ~33k | 7 | 0 | >99.8% |
+| Views (`get_*`, `is_token_allowed`) | ~35k–92k | ~11k–16k | 1–4 | 0 | >99.9% |

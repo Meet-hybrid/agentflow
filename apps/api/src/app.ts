@@ -1,5 +1,6 @@
 import { createReadStream } from "node:fs";
 import {
+  accountDeletionConfirmRequest,
   addTeamMemberRequest,
   agentReviewReplyRequest,
   agentReviewRequest,
@@ -61,6 +62,11 @@ import {
   unsupportedMediaType,
 } from "./errors.ts";
 import { openApiDocument } from "./openapi.ts";
+import {
+  confirmAccountDeletion,
+  exportAccountData,
+  requestAccountDeletion,
+} from "./services/account.ts";
 import { agentStats } from "./services/agents.ts";
 import {
   getDisputeCase,
@@ -372,6 +378,24 @@ export function buildApp({ config, db, chain }: AppDeps) {
     };
   });
 
+  app.get("/me/export", async (req) => {
+    const who = user(req);
+    return exportAccountData(db, who);
+  });
+
+  const deleteLimit = { config: { rateLimit: { max: 5, timeWindow: "1 minute" } } };
+
+  app.post("/me/delete-request", deleteLimit, async (req) => {
+    const who = user(req);
+    return requestAccountDeletion(db, config, who);
+  });
+
+  app.post("/me/delete-confirm", deleteLimit, async (req) => {
+    const who = user(req);
+    const { code } = parse(accountDeletionConfirmRequest, req.body);
+    return confirmAccountDeletion(db, config, who, code);
+  });
+
   app.get("/notifications", async (req) => {
     const who = user(req);
     const { cursor, limit } = parse(notificationQuery, req.query);
@@ -450,7 +474,8 @@ export function buildApp({ config, db, chain }: AppDeps) {
 
   app.get("/agents", async () => {
     const { rows } = await db.query(
-      `select a.id, a.name, a.description, a.payout_address, a.capabilities, a.status, a.team_id, u.stellar_address as operator,
+      `select a.id, a.name, a.description, a.payout_address, a.capabilities, a.status, a.team_id,
+         case when u.deleted_at is not null then 'deleted-account' else u.stellar_address end as operator,
          (select count(*) from tasks t where t.assigned_agent_id = a.id and t.status = 'paid')::int as tasks_paid,
          (select count(*) from agent_reviews r where r.agent_id = a.id)::int as rating_count,
          coalesce((select round(avg(r.rating)::numeric, 1)::float8 from agent_reviews r where r.agent_id = a.id), 0)::float8 as average_rating
@@ -1034,7 +1059,7 @@ async function requireAgentManager(
 async function agentView(db: Db, id: string) {
   const { rows } = await db.query(
     `select a.id, a.name, a.description, a.payout_address, a.capabilities, a.status, a.team_id, a.created_at,
-       u.stellar_address as operator
+       case when u.deleted_at is not null then 'deleted-account' else u.stellar_address end as operator
      from agents a join users u on u.id = a.operator_id where a.id = $1`,
     [id],
   );

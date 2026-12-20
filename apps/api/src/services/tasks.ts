@@ -59,7 +59,9 @@ export interface TaskRow {
 }
 
 export const TASK_SELECT = `
-  select t.*, u.stellar_address as client_address, a.name as assigned_agent_name,
+  select t.*,
+         case when u.deleted_at is not null then 'deleted-account' else u.stellar_address end as client_address,
+         a.name as assigned_agent_name,
          a.operator_id as assigned_agent_operator_id
   from tasks t
   join users u on u.id = t.client_id
