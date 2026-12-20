@@ -14,7 +14,18 @@ export const MARKETPLACE_STATUSES = [
 ] as const;
 export const MARKETPLACE_TYPES = ["csv-aggregate", "js-function"] as const;
 
+const SORT_LABELS = {
+  newest: "newest",
+  oldest: "oldest",
+  reward_desc: "highest reward",
+  reward_asc: "lowest reward",
+  deadline_asc: "deadline soonest",
+  deadline_desc: "deadline latest",
+} as const;
+
 export interface MarketplaceFilters {
+  /** Omitted for the default order (newest). */
+  sort?: string;
   status: string[];
   taskType: string;
   minReward: string;
@@ -29,7 +40,9 @@ export function parseMarketplaceFilters(params: URLSearchParams): MarketplaceFil
     .map((v) => v.trim())
     .filter((v) => (MARKETPLACE_STATUSES as readonly string[]).includes(v));
   const taskType = params.get("taskType") ?? "";
+  const sort = params.get("sort") ?? "";
   return {
+    ...(sort !== "newest" && Object.hasOwn(SORT_LABELS, sort) ? { sort } : {}),
     status: status.length ? status : params.has("status") ? [] : ["open"],
     taskType: (MARKETPLACE_TYPES as readonly string[]).includes(taskType) ? taskType : "",
     minReward: params.get("minReward") ?? "",
@@ -44,6 +57,7 @@ export function marketplaceQuery(f: MarketplaceFilters): URLSearchParams {
   if (f.taskType) q.set("taskType", f.taskType);
   if (f.minReward) q.set("minReward", f.minReward);
   if (f.maxReward) q.set("maxReward", f.maxReward);
+  if (f.sort) q.set("sort", f.sort);
   return q;
 }
 
@@ -119,6 +133,24 @@ export function Marketplace() {
             }
             placeholder="any"
           />
+        </label>
+        <label>
+          Sort by
+          <select
+            value={filters.sort ?? "newest"}
+            onChange={(e) =>
+              update({
+                ...filters,
+                sort: e.target.value === "newest" ? undefined : e.target.value,
+              })
+            }
+          >
+            {Object.entries(SORT_LABELS).map(([value, label]) => (
+              <option key={value} value={value}>
+                {label}
+              </option>
+            ))}
+          </select>
         </label>
       </div>
       {loading && <Loading what="Loading tasks" />}
