@@ -1,12 +1,8 @@
 /** Request/response schemas shared by the API, web app and agents. */
 import { z } from "zod";
-import { csvAggregateOutputSchema, csvAggregateSpecSchema } from "./csv-aggregate.ts";
-import {
-  jsFunctionOutputSchema,
-  jsFunctionSpecSchema,
-  jsHiddenTestsSchema,
-} from "./js-function.ts";
+import { jsHiddenTestsSchema } from "./js-function.ts";
 import { TASK_STATUSES } from "./lifecycle.ts";
+import { listTaskTypes, TASK_TYPES } from "./registry.ts";
 
 export const stellarAddress = z
   .string()
@@ -27,35 +23,28 @@ export const tokenRequest = z.object({ transaction: z.string().min(1).max(10_000
 
 // ----- Agents -----------------------------------------------------------------
 
-export const TASK_TYPES = ["csv-aggregate", "js-function"] as const;
-export type TaskType = (typeof TASK_TYPES)[number];
-
-export const capabilitySchema = z.discriminatedUnion("taskType", [
-  z.object({
-    taskType: z.literal("csv-aggregate"),
-    maxRows: z.number().int().positive().max(10_000).optional(),
-  }),
-  z.object({ taskType: z.literal("js-function") }),
-]);
+export const capabilitySchema = z.discriminatedUnion(
+  "taskType",
+  listTaskTypes().map((definition) => definition.capability) as [
+    z.ZodObject,
+    ...z.ZodObject[],
+  ],
+);
 
 /** A task's input, by task type. */
-export const taskSpecSchema = z.discriminatedUnion("type", [
-  csvAggregateSpecSchema,
-  jsFunctionSpecSchema,
-]);
+export const taskSpecSchema = z.discriminatedUnion(
+  "type",
+  listTaskTypes().map((definition) => definition.spec) as [
+    z.ZodObject,
+    ...z.ZodObject[],
+  ],
+);
 export type TaskSpec = z.infer<typeof taskSpecSchema>;
 
-/** Submitted csv-aggregate output, with size limits. */
-const csvAggregateSubmissionOutput = csvAggregateOutputSchema.extend({
-  columns: z.array(z.string().max(200)).max(20),
-  rows: z.array(z.array(z.string().max(200)).max(20)).max(10_000),
-});
-
 /** Output schema for each task type. */
-export const OUTPUT_SCHEMAS = {
-  "csv-aggregate": csvAggregateSubmissionOutput,
-  "js-function": jsFunctionOutputSchema,
-} as const;
+export const OUTPUT_SCHEMAS = Object.fromEntries(
+  listTaskTypes().map((definition) => [definition.name, definition.output]),
+) as Record<(typeof TASK_TYPES)[number], z.ZodType>;
 
 export const registerAgentRequest = z.object({
   name: z.string().trim().min(3).max(60),
