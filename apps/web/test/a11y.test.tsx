@@ -13,11 +13,16 @@
  *   - Connect button gains aria-busy and aria-describedby during sign-in
  *
  * ui.tsx (shared components)
- *   - ErrorBox: role="alert", aria-live="assertive", moves focus on mount/change
+ *   - ErrorBox: role="alert", aria-live="assertive", moves focus on every new message
+ *   - FieldError: inline error linked to the field; role="alert" announces it
  *   - Loading: role="status", aria-live="polite", aria-label
- *   - TxProgress: role="alert" for errors, role="status" for progress, aria-atomic
+ *   - TxProgress: persistent role="status" and role="alert" live regions, aria-atomic
  *   - StatusBadge: aria-label with underscores replaced by spaces
  *   - ExplorerLink: descriptive aria-label with opens-in-new-tab hint
+ *
+ * Dialog.tsx
+ *   - role="dialog" + aria-modal + labelled title
+ *   - Focus trap for Tab/Shift+Tab, Escape closes, focus returns to opener
  *
  * CreateTask.tsx
  *   - File input has explicit id + htmlFor (implicit label was insufficient)
@@ -41,6 +46,9 @@
  *   - Live region announces result count on filter change
  *
  * TaskDetail.tsx
+ *   - Status changes announced in a polite live region
+ *   - Reason and ruling validation errors are announced and focus the field
+ *   - Reload errors announced without stealing focus during polling
  *   - Escrow aside has aria-label
  *   - Refresh button has aria-label
  *   - Reason textarea uses explicit htmlFor + id; aria-required + describedby hint
@@ -61,17 +69,23 @@
  *   - Live region announces dispute count
  */
 
-import { cleanup, render } from "@testing-library/react";
+import { cleanup, render, screen, waitFor } from "@testing-library/react";
+import userEvent from "@testing-library/user-event";
 import type React from "react";
-import { MemoryRouter } from "react-router";
+import { useState } from "react";
+import { MemoryRouter, Route, Routes } from "react-router";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { axe } from "vitest-axe";
 import type { AppConfig, Task } from "../src/api.ts";
+import { Dialog } from "../src/components/Dialog.tsx";
+import { Layout } from "../src/components/Layout.tsx";
+import { TxProgress } from "../src/components/ui.tsx";
 import { Agents } from "../src/pages/Agents.tsx";
 import { Arbiter } from "../src/pages/Arbiter.tsx";
 import { CreateTask } from "../src/pages/CreateTask.tsx";
 import { Dashboard } from "../src/pages/Dashboard.tsx";
 import { Marketplace } from "../src/pages/Marketplace.tsx";
+import { TaskDetail } from "../src/pages/TaskDetail.tsx";
 
 // ── Shared mocks ─────────────────────────────────────────────────────────────
 
@@ -165,15 +179,41 @@ const AXE_OPTIONS = {
   runOnly: { type: "tag" as const, values: ["wcag2a", "wcag2aa", "wcag21a", "wcag21aa"] },
 };
 
+function DialogHarness() {
+  const [open, setOpen] = useState(false);
+  return (
+    <>
+      <button type="button" onClick={() => setOpen(true)}>
+        Open dialog
+      </button>
+      <Dialog open={open} title="Confirm action" onClose={() => setOpen(false)}>
+        <button type="button">First action</button>
+        <button type="button">Second action</button>
+      </Dialog>
+    </>
+  );
+}
+
+const sampleHistory = {
+  task: sampleTask,
+  role: "client" as const,
+  events: [],
+  chainOps: [],
+  submissions: [],
+  reviews: [],
+  disputes: [],
+  agentRuns: [],
+};
+
 afterEach(async () => {
   // cleanup() unmounts React trees and prevents setState-after-unmount errors
   // when useAsync resolves its promise after a test has ended.
   cleanup();
-  // Reset (not restore) so the top-level mockResolvedValue([]) default is preserved.
   vi.resetAllMocks();
-  // Re-apply the default return so the next test starts clean.
   const { api } = await import("../src/api.ts");
   vi.mocked(api).mockResolvedValue([]);
+  const { useSession } = await import("../src/session.tsx");
+  vi.mocked(useSession).mockReturnValue(baseSession);
 });
 
 // ── Helper ───────────────────────────────────────────────────────────────────
@@ -181,6 +221,10 @@ afterEach(async () => {
 async function renderAndAxe(ui: React.ReactElement) {
   const { container } = render(<MemoryRouter>{ui}</MemoryRouter>);
   return axe(container, AXE_OPTIONS);
+}
+
+function filterSeriousOrCritical(results: Awaited<ReturnType<typeof axe>>) {
+  return results.violations.filter((v) => v.impact === "serious" || v.impact === "critical");
 }
 
 // ── Tests ────────────────────────────────────────────────────────────────────
@@ -266,5 +310,182 @@ describe("a11y: CreateTask page", () => {
     });
     const results = await renderAndAxe(<CreateTask />);
     expect(results).toHaveNoViolations();
+  });
+
+  it("moves focus to the first invalid field and announces its error on submit", async () => {
+    const { useSession } = await import("../src/session.tsx");
+    vi.mocked(useSession).mockReturnValue({
+      ...baseSession,
+      me: { user: { id: "u1", address: `G${"A".repeat(55)}`, isArbiter: false }, agents: [] },
+    });
+    const user = userEvent.setup();
+    render(
+      <MemoryRouter>
+        <CreateTask />
+      </MemoryRouter>,
+    );
+    const title = screen.getByLabelText("Title");
+    await user.clear(title);
+    await user.click(screen.getByRole("button", { name: "Create draft" }));
+    expect(title).toHaveFocus();
+    expect(title).toHaveAttribute("aria-invalid", "true");
+    expect(screen.getByRole("alert")).toHaveTextContent("at least 3 characters");
+  });
+});
+
+describe("a11y: TaskDetail page", () => {
+  it("has no violations when not signed in", async () => {
+    const { api } = await import("../src/api.ts");
+    vi.mocked(api).mockImplementation(async (_method, path) => {
+      if (String(path).endsWith("/history")) return sampleHistory as never;
+      return [] as never;
+    });
+    const results = await renderAndAxe(<TaskDetail />);
+    expect(results).toHaveNoViolations();
+  });
+
+  it("has no violations for a client viewing a submitted task", async () => {
+    const { useSession } = await import("../src/session.tsx");
+    vi.mocked(useSession).mockReturnValue({
+      ...baseSession,
+      me: { user: { id: "u1", address: `G${"A".repeat(55)}`, isArbiter: false }, agents: [] },
+    });
+    const { api } = await import("../src/api.ts");
+    vi.mocked(api).mockImplementation(async (_method, path) => {
+      if (String(path).endsWith("/history"))
+        return { ...sampleHistory, task: { ...sampleTask, status: "submitted" } } as never;
+      return [] as never;
+    });
+    const results = await renderAndAxe(<TaskDetail />);
+    expect(results).toHaveNoViolations();
+  });
+
+  it("has no violations for the arbiter resolving a dispute", async () => {
+    const { useSession } = await import("../src/session.tsx");
+    vi.mocked(useSession).mockReturnValue({
+      ...baseSession,
+      me: { user: { id: "u1", address: `G${"A".repeat(55)}`, isArbiter: true }, agents: [] },
+    });
+    const { api } = await import("../src/api.ts");
+    vi.mocked(api).mockImplementation(async (_method, path) => {
+      if (String(path).endsWith("/history"))
+        return {
+          ...sampleHistory,
+          role: "arbiter" as const,
+          task: { ...sampleTask, status: "disputed" },
+          disputes: [
+            {
+              id: "d1",
+              opened_by_type: "client",
+              reason: "Work not done",
+              status: "open",
+              payee_bps: null,
+              resolution_reason: null,
+            },
+          ],
+        } as never;
+      return [] as never;
+    });
+    const results = await renderAndAxe(<TaskDetail />);
+    expect(results).toHaveNoViolations();
+  });
+});
+
+describe("a11y: Layout shell", () => {
+  it("has no serious or critical violations", async () => {
+    const { container } = render(
+      <MemoryRouter>
+        <Routes>
+          <Route element={<Layout />}>
+            <Route path="/" element={<Marketplace />} />
+          </Route>
+        </Routes>
+      </MemoryRouter>,
+    );
+    const results = await axe(container, AXE_OPTIONS);
+    expect(filterSeriousOrCritical(results)).toEqual([]);
+  });
+});
+
+describe("a11y: accessible behaviours", () => {
+  it("announces and focuses the first error in the agent registration form", async () => {
+    const { useSession } = await import("../src/session.tsx");
+    vi.mocked(useSession).mockReturnValue({
+      ...baseSession,
+      me: { user: { id: "u1", address: `G${"A".repeat(55)}`, isArbiter: false }, agents: [] },
+    });
+    const user = userEvent.setup();
+    render(
+      <MemoryRouter>
+        <Dashboard />
+      </MemoryRouter>,
+    );
+    await screen.findByRole("button", { name: "Register agent" });
+    await user.click(screen.getByRole("button", { name: "Register agent" }));
+    expect(screen.getByLabelText("Name")).toHaveFocus();
+    expect(screen.getByLabelText("Name")).toHaveAttribute("aria-invalid", "true");
+    expect(
+      screen.getAllByRole("alert").some((el) => /at least 3 characters/.test(el.textContent ?? "")),
+    ).toBe(true);
+  });
+
+  it("focuses and announces the reason field when a dispute has no reason", async () => {
+    const { useSession } = await import("../src/session.tsx");
+    vi.mocked(useSession).mockReturnValue({
+      ...baseSession,
+      me: { user: { id: "u1", address: `G${"A".repeat(55)}`, isArbiter: false }, agents: [] },
+    });
+    const { api } = await import("../src/api.ts");
+    vi.mocked(api).mockImplementation(async (_method, path) => {
+      if (String(path).endsWith("/history"))
+        return { ...sampleHistory, task: { ...sampleTask, status: "submitted" } } as never;
+      return [] as never;
+    });
+    const user = userEvent.setup();
+    render(
+      <MemoryRouter>
+        <TaskDetail />
+      </MemoryRouter>,
+    );
+    const button = await screen.findByRole("button", { name: "Open dispute" });
+    await user.click(button);
+    expect(screen.getByLabelText(/Reason/)).toHaveFocus();
+    expect(screen.getByLabelText(/Reason/)).toHaveAttribute("aria-invalid", "true");
+    expect(screen.getByText("Enter a reason before rejecting or disputing.")).toHaveAttribute(
+      "role",
+      "alert",
+    );
+  });
+
+  it("announces transaction progress with live regions", async () => {
+    const { rerender } = render(
+      <TxProgress step="preparing" error={null} network={baseConfig.network} />,
+    );
+    expect(screen.getByRole("status")).toHaveTextContent("Preparing the transaction");
+    rerender(
+      <TxProgress
+        step="failed"
+        error="Wallet rejected the transaction"
+        network={baseConfig.network}
+      />,
+    );
+    expect(screen.getByRole("alert")).toHaveTextContent("Wallet rejected the transaction");
+  });
+
+  it("traps focus in a dialog and returns it on close", async () => {
+    const user = userEvent.setup();
+    render(<DialogHarness />);
+    const opener = screen.getByRole("button", { name: "Open dialog" });
+    await user.click(opener);
+    expect(screen.getByRole("button", { name: "First action" })).toHaveFocus();
+    await user.tab();
+    expect(screen.getByRole("button", { name: "Second action" })).toHaveFocus();
+    await user.tab();
+    expect(screen.getByRole("button", { name: "First action" })).toHaveFocus();
+    await user.tab({ shift: true });
+    expect(screen.getByRole("button", { name: "Second action" })).toHaveFocus();
+    await user.keyboard("{Escape}");
+    await waitFor(() => expect(screen.queryByRole("dialog")).not.toBeInTheDocument());
+    expect(opener).toHaveFocus();
   });
 });
