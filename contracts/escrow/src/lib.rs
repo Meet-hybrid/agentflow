@@ -51,6 +51,12 @@ pub const BPS_DENOMINATOR: u32 = 10_000;
 pub const MAX_FEE_BPS: u32 = 500;
 /// Default protocol fee in basis points (disabled).
 pub const DEFAULT_FEE_BPS: u32 = 0;
+/// Schema version assumed for legacy task records stored without a version key.
+pub const LEGACY_SCHEMA_VERSION: u32 = 1;
+/// Current schema version written by this contract for new and migrated records.
+pub const CURRENT_SCHEMA_VERSION: u32 = 2;
+/// Maximum number of task ids accepted by a single `migrate_tasks` call.
+pub const MAX_MIGRATION_BATCH: u32 = 50;
 /// Longest allowed time between funding and the submission deadline.
 pub const MAX_DEADLINE_SECS: u64 = 90 * 24 * 60 * 60;
 /// Review window bounds (seconds).
@@ -89,6 +95,8 @@ pub enum Error {
     ReviewWindowClosed = 14,
     DisputeTimeoutNotPassed = 15,
     TreasuryNotSet = 16,
+    UnsupportedSchemaVersion = 17,
+    InvalidTaskRecord = 18,
 }
 
 #[contracttype]
@@ -152,6 +160,13 @@ pub struct PayoutRecord {
 }
 
 #[contracttype]
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct MigrationReport {
+    pub migrated: u32,
+    pub skipped: u32,
+}
+
+#[contracttype]
 #[derive(Clone)]
 enum DataKey {
     Config,
@@ -183,6 +198,12 @@ enum DataKey {
     /// Final payout amounts saved before any token transfer (persistent
     /// storage). Absent until the task enters a terminal state.
     TaskPayout(BytesN<32>),
+    /// Contract storage schema version (instance storage). Fresh contracts
+    /// start at `CURRENT_SCHEMA_VERSION`; absent means `LEGACY_SCHEMA_VERSION`.
+    SchemaVersion,
+    /// Per-task record schema version (persistent storage). Absent means
+    /// `LEGACY_SCHEMA_VERSION` (1).
+    TaskVersion(BytesN<32>),
 }
 
 // ---------------------------------------------------------------------------
@@ -271,6 +292,22 @@ pub struct Resolved {
     pub by_timeout: bool,
 }
 
+#[contractevent]
+pub struct TaskMigrated {
+    #[topic]
+    pub task_id: BytesN<32>,
+    pub from_version: u32,
+    pub to_version: u32,
+}
+
+#[contractevent]
+pub struct TasksMigrated {
+    pub batch_size: u32,
+    pub migrated: u32,
+    pub skipped: u32,
+    pub to_version: u32,
+}
+
 #[contract]
 pub struct TaskEscrow;
 
@@ -294,6 +331,7 @@ impl TaskEscrow {
                 review_window,
             },
         );
+        storage::set_schema_version(&env, CURRENT_SCHEMA_VERSION);
         for token in tokens.iter() {
             env.storage().instance().set(&DataKey::Token(token), &true);
         }
@@ -367,6 +405,57 @@ impl TaskEscrow {
         }
     }
 
+    /// Admin-only batch migration of task records to `CURRENT_SCHEMA_VERSION`.
+    /// Validates every task in the batch before mutating storage: a wrong
+    /// signer, an unknown newer version, a missing task, or an invalid record
+    /// fails without changing the batch. Already-current records are skipped.
+    /// Never changes funds, task state, snapshots, deadlines, or evidence.
+    pub fn migrate_tasks(
+        env: Env,
+        task_ids: soroban_sdk::Vec<BytesN<32>>,
+    ) -> Result<MigrationReport, Error> {
+        config(&env).admin.require_auth();
+        let batch_size = task_ids.len();
+        if batch_size > MAX_MIGRATION_BATCH {
+            return Err(Error::InvalidConfig);
+        }
+        storage::check_schema_version(&env)?;
+
+        // Pass 1: validate every task in the batch before writing anything.
+        for task_id in task_ids.iter() {
+            let task = storage::load_task(&env, &task_id)?;
+            validate_task_record(&env, &task_id, &task)?;
+        }
+
+        // Pass 2: upgrade legacy records and emit per-task + summary events.
+        let mut migrated: u32 = 0;
+        let mut skipped: u32 = 0;
+        for task_id in task_ids.iter() {
+            let from_version = storage::task_version(&env, &task_id)?;
+            if from_version == CURRENT_SCHEMA_VERSION {
+                skipped += 1;
+                continue;
+            }
+            storage::set_task_version(&env, &task_id, CURRENT_SCHEMA_VERSION);
+            migrated += 1;
+            TaskMigrated {
+                task_id,
+                from_version,
+                to_version: CURRENT_SCHEMA_VERSION,
+            }
+            .publish(&env);
+        }
+        storage::set_schema_version(&env, CURRENT_SCHEMA_VERSION);
+        TasksMigrated {
+            batch_size,
+            migrated,
+            skipped,
+            to_version: CURRENT_SCHEMA_VERSION,
+        }
+        .publish(&env);
+        Ok(MigrationReport { migrated, skipped })
+    }
+
     // ----- Task lifecycle ----------------------------------------------------
 
     /// Escrows `amount` of `token` from `client` for `task_id`.
@@ -379,6 +468,7 @@ impl TaskEscrow {
         deadline: u64,
     ) -> Result<(), Error> {
         client.require_auth();
+        storage::check_schema_version(&env)?;
         if amount <= 0 {
             return Err(Error::InvalidAmount);
         }
@@ -389,8 +479,12 @@ impl TaskEscrow {
         if deadline <= now || deadline - now > MAX_DEADLINE_SECS {
             return Err(Error::InvalidDeadline);
         }
-        let key = DataKey::Task(task_id.clone());
-        if env.storage().persistent().has(&key) {
+        if env
+            .storage()
+            .persistent()
+            .has(&DataKey::Task(task_id.clone()))
+        {
+            storage::task_version(&env, &task_id)?;
             return Err(Error::TaskExists);
         }
 
@@ -708,33 +802,27 @@ impl TaskEscrow {
     /// `None` if the task has not reached a terminal state.
     pub fn get_task_payout(env: Env, task_id: BytesN<32>) -> Result<Option<PayoutRecord>, Error> {
         load(&env, &task_id)?;
-        Ok(env
-            .storage()
-            .persistent()
-            .get(&DataKey::TaskPayout(task_id)))
+        Ok(storage::get_payout(&env, &task_id))
+    }
+
+    /// The contract's current storage schema version (`LEGACY_SCHEMA_VERSION`
+    /// when unset). Rejects versions newer than this contract supports.
+    pub fn get_schema_version(env: Env) -> Result<u32, Error> {
+        storage::schema_version(&env)
+    }
+
+    /// The storage schema version recorded for this task
+    /// (`LEGACY_SCHEMA_VERSION` for unversioned legacy records). Rejects
+    /// versions newer than this contract supports.
+    pub fn get_task_version(env: Env, task_id: BytesN<32>) -> Result<u32, Error> {
+        load(&env, &task_id)?;
+        storage::task_version(&env, &task_id)
     }
 
     /// Anyone may extend a task's storage lifetime.
     pub fn bump(env: Env, task_id: BytesN<32>) -> Result<(), Error> {
-        let key = DataKey::Task(task_id.clone());
-        if !env.storage().persistent().has(&key) {
-            return Err(Error::TaskNotFound);
-        }
-        env.storage()
-            .persistent()
-            .extend_ttl(&key, TTL_THRESHOLD, TTL_EXTEND_TO);
-        for key in [
-            DataKey::TaskDisputeTimeout(task_id.clone()),
-            DataKey::TaskDisputedAt(task_id.clone()),
-            DataKey::TaskFee(task_id.clone()),
-            DataKey::TaskPayout(task_id),
-        ] {
-            if env.storage().persistent().has(&key) {
-                env.storage()
-                    .persistent()
-                    .extend_ttl(&key, TTL_THRESHOLD, TTL_EXTEND_TO);
-            }
-        }
+        load(&env, &task_id)?;
+        storage::extend_task_ttl(&env, &task_id);
         Ok(())
     }
 }
@@ -838,14 +926,11 @@ fn split_fee(gross: i128, fee_bps: u32) -> (i128, i128) {
 }
 
 fn load(env: &Env, task_id: &BytesN<32>) -> Result<Task, Error> {
-    env.storage()
-        .persistent()
-        .get(&DataKey::Task(task_id.clone()))
-        .ok_or(Error::TaskNotFound)
+    storage::load_task(env, task_id)
 }
 
 fn save(env: &Env, task_id: &BytesN<32>, task: &Task) {
-    save_persistent(env, &DataKey::Task(task_id.clone()), task);
+    storage::save_task(env, task_id, task);
 }
 
 fn save_persistent<T: soroban_sdk::IntoVal<Env, soroban_sdk::Val>>(
@@ -853,10 +938,164 @@ fn save_persistent<T: soroban_sdk::IntoVal<Env, soroban_sdk::Val>>(
     key: &DataKey,
     value: &T,
 ) {
-    env.storage().persistent().set(key, value);
-    env.storage()
+    storage::save_persistent(env, key, value);
+}
+
+fn validate_task_record(env: &Env, task_id: &BytesN<32>, task: &Task) -> Result<(), Error> {
+    if task.amount <= 0 {
+        return Err(Error::InvalidTaskRecord);
+    }
+    if !(MIN_REVIEW_WINDOW_SECS..=MAX_REVIEW_WINDOW_SECS).contains(&task.review_window) {
+        return Err(Error::InvalidTaskRecord);
+    }
+    if let Some(ref payee) = task.payee {
+        if payee == &task.client {
+            return Err(Error::InvalidTaskRecord);
+        }
+    }
+    match task.state {
+        TaskState::Funded => {
+            if task.payee.is_some() || task.evidence.is_some() || task.submitted_at != 0 {
+                return Err(Error::InvalidTaskRecord);
+            }
+        }
+        TaskState::Assigned => {
+            if task.payee.is_none() || task.evidence.is_some() || task.submitted_at != 0 {
+                return Err(Error::InvalidTaskRecord);
+            }
+        }
+        TaskState::Submitted => {
+            if task.payee.is_none() || task.evidence.is_none() {
+                return Err(Error::InvalidTaskRecord);
+            }
+        }
+        TaskState::Disputed | TaskState::Released | TaskState::Resolved => {
+            if task.payee.is_none() {
+                return Err(Error::InvalidTaskRecord);
+            }
+        }
+        TaskState::Refunded => {}
+    }
+    if let Some(timeout) = env
+        .storage()
         .persistent()
-        .extend_ttl(key, TTL_THRESHOLD, TTL_EXTEND_TO);
+        .get::<_, u64>(&DataKey::TaskDisputeTimeout(task_id.clone()))
+    {
+        if !(MIN_DISPUTE_TIMEOUT_SECS..=MAX_DISPUTE_TIMEOUT_SECS).contains(&timeout) {
+            return Err(Error::InvalidTaskRecord);
+        }
+    }
+    if let Some(fee) = env
+        .storage()
+        .persistent()
+        .get::<_, FeeSnapshot>(&DataKey::TaskFee(task_id.clone()))
+    {
+        if fee.fee_bps > MAX_FEE_BPS || (fee.fee_bps > 0 && fee.treasury.is_none()) {
+            return Err(Error::InvalidTaskRecord);
+        }
+    }
+    Ok(())
+}
+
+/// Single versioned storage layer for task records and associated keys.
+/// Unversioned records are interpreted as `LEGACY_SCHEMA_VERSION` (1);
+/// records with version `0` fail with `InvalidTaskRecord`, and records
+/// newer than `CURRENT_SCHEMA_VERSION` fail with `UnsupportedSchemaVersion`.
+mod storage {
+    use super::*;
+
+    pub(super) fn schema_version(env: &Env) -> Result<u32, Error> {
+        let version: u32 = env
+            .storage()
+            .instance()
+            .get(&DataKey::SchemaVersion)
+            .unwrap_or(LEGACY_SCHEMA_VERSION);
+        validate_version(version)
+    }
+
+    pub(super) fn check_schema_version(env: &Env) -> Result<(), Error> {
+        schema_version(env).map(|_| ())
+    }
+
+    pub(super) fn set_schema_version(env: &Env, version: u32) {
+        env.storage()
+            .instance()
+            .set(&DataKey::SchemaVersion, &version);
+    }
+
+    pub(super) fn task_version(env: &Env, task_id: &BytesN<32>) -> Result<u32, Error> {
+        let version: u32 = env
+            .storage()
+            .persistent()
+            .get(&DataKey::TaskVersion(task_id.clone()))
+            .unwrap_or(LEGACY_SCHEMA_VERSION);
+        validate_version(version)
+    }
+
+    pub(super) fn set_task_version(env: &Env, task_id: &BytesN<32>, version: u32) {
+        save_persistent(env, &DataKey::TaskVersion(task_id.clone()), &version);
+    }
+
+    pub(super) fn load_task(env: &Env, task_id: &BytesN<32>) -> Result<Task, Error> {
+        check_schema_version(env)?;
+        let key = DataKey::Task(task_id.clone());
+        let task: Task = env
+            .storage()
+            .persistent()
+            .get(&key)
+            .ok_or(Error::TaskNotFound)?;
+        task_version(env, task_id)?;
+        Ok(task)
+    }
+
+    pub(super) fn save_task(env: &Env, task_id: &BytesN<32>, task: &Task) {
+        save_persistent(env, &DataKey::Task(task_id.clone()), task);
+        set_task_version(env, task_id, CURRENT_SCHEMA_VERSION);
+    }
+
+    pub(super) fn get_payout(env: &Env, task_id: &BytesN<32>) -> Option<PayoutRecord> {
+        env.storage()
+            .persistent()
+            .get(&DataKey::TaskPayout(task_id.clone()))
+    }
+
+    pub(super) fn save_persistent<T: soroban_sdk::IntoVal<Env, soroban_sdk::Val>>(
+        env: &Env,
+        key: &DataKey,
+        value: &T,
+    ) {
+        env.storage().persistent().set(key, value);
+        env.storage()
+            .persistent()
+            .extend_ttl(key, TTL_THRESHOLD, TTL_EXTEND_TO);
+    }
+
+    pub(super) fn extend_task_ttl(env: &Env, task_id: &BytesN<32>) {
+        for key in [
+            DataKey::Task(task_id.clone()),
+            DataKey::TaskVersion(task_id.clone()),
+            DataKey::TaskDisputeTimeout(task_id.clone()),
+            DataKey::TaskDisputedAt(task_id.clone()),
+            DataKey::TaskFee(task_id.clone()),
+            DataKey::TaskPayout(task_id.clone()),
+        ] {
+            if env.storage().persistent().has(&key) {
+                env.storage()
+                    .persistent()
+                    .extend_ttl(&key, TTL_THRESHOLD, TTL_EXTEND_TO);
+            }
+        }
+    }
+
+    fn validate_version(version: u32) -> Result<u32, Error> {
+        if version == 0 {
+            return Err(Error::InvalidTaskRecord);
+        }
+        if version > CURRENT_SCHEMA_VERSION {
+            return Err(Error::UnsupportedSchemaVersion);
+        }
+        Ok(version)
+    }
 }
 
 fn expect_state(task: &Task, state: TaskState) -> Result<(), Error> {

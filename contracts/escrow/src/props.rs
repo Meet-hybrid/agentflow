@@ -1596,3 +1596,97 @@ fn p5_planted_bug_is_detected_and_reported() {
         );
     }
 }
+
+// ---------------------------------------------------------------------------
+// P6: migrating legacy v1 task records never changes task outcomes
+// ---------------------------------------------------------------------------
+
+proptest! {
+    #![proptest_config(ProptestConfig::with_cases(64))]
+
+    #[test]
+    fn p6_migration_never_changes_task_outcomes(
+        amount in 1i128..=MAX_AMOUNT,
+        window in MIN_REVIEW_WINDOW_SECS..=7 * 24 * 3600,
+        deadline_in in 1u64..=MAX_DEADLINE_SECS,
+        fee_bps in 0u32..=MAX_FEE_BPS,
+        end in ending(),
+    ) {
+        let run_case = |migrate: bool| -> (i128, i128, i128, i128, TaskState) {
+            let w = World::new(window, amount);
+            if fee_bps > 0 {
+                w.escrow.set_treasury(&w.treasuries[0]);
+                w.escrow.set_fee_bps(&fee_bps);
+            }
+            let id = w.tid(0);
+            let client = w.addr(Who::Client).clone();
+            let payee = w.addr(Who::PayeeA).clone();
+            let deadline = START + deadline_in;
+            w.escrow.fund(&id, &client, &w.token.address, &amount, &deadline);
+
+            // Simulate a legacy unversioned task record.
+            let env = w.env.clone();
+            let raw_id = id.clone();
+            env.as_contract(&w.escrow.address, || {
+                env.storage().instance().remove(&DataKey::SchemaVersion);
+                env.storage()
+                    .persistent()
+                    .remove(&DataKey::TaskVersion(raw_id));
+            });
+
+            if migrate {
+                let r = w.escrow.migrate_tasks(&soroban_sdk::vec![&w.env, id.clone()]);
+                assert_eq!(r, MigrationReport { migrated: 1, skipped: 0 });
+                let r2 = w.escrow.migrate_tasks(&soroban_sdk::vec![&w.env, id.clone()]);
+                assert_eq!(r2, MigrationReport { migrated: 0, skipped: 1 });
+            }
+
+            match end {
+                Ending::RefundUnassigned => w.escrow.refund(&id),
+                Ending::Approve => {
+                    w.escrow.assign(&id, &payee);
+                    w.escrow.submit(&id, &w.evidence(0xaa));
+                    w.escrow.approve(&id);
+                }
+                Ending::Claim => {
+                    w.escrow.assign(&id, &payee);
+                    w.escrow.submit(&id, &w.evidence(0xaa));
+                    w.advance(window);
+                    w.escrow.claim(&id);
+                }
+                Ending::RefundAfterDeadline => {
+                    w.escrow.assign(&id, &payee);
+                    w.env.ledger().set_timestamp(deadline + 1);
+                    w.escrow.refund(&id);
+                }
+                Ending::Resolve { by_payee, bps } => {
+                    w.escrow.assign(&id, &payee);
+                    if by_payee {
+                        w.escrow.submit(&id, &w.evidence(0xaa));
+                    }
+                    w.escrow.dispute(&id, if by_payee { &payee } else { &client });
+                    w.escrow.resolve(&id, &bps);
+                }
+                Ending::TimeoutSettle { by_payee } => {
+                    w.escrow.assign(&id, &payee);
+                    if by_payee {
+                        w.escrow.submit(&id, &w.evidence(0xaa));
+                    }
+                    w.escrow.dispute(&id, if by_payee { &payee } else { &client });
+                    w.advance(DEFAULT_DISPUTE_TIMEOUT_SECS);
+                    w.escrow.settle_dispute_after_timeout(&id);
+                }
+            }
+
+            (
+                w.balance(Who::Client),
+                w.balance(Who::PayeeA),
+                w.treasury_balance(0),
+                w.held(),
+                w.escrow.get_task(&id).state,
+            )
+        };
+
+        prop_assert_eq!(run_case(false), run_case(true));
+    }
+}

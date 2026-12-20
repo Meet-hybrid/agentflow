@@ -1844,3 +1844,259 @@ fn bps_of_avoids_overflow_and_matches_direct_formula() {
     assert_eq!(bps_of(i128::MAX, 10_000), i128::MAX);
     assert_eq!(bps_of(i128::MAX, MAX_FEE_BPS), i128::MAX / 20);
 }
+
+// ----- Storage schema versioning & migration ---------------------------------
+
+#[test]
+fn fresh_contract_and_new_tasks_start_at_current_schema_version() {
+    let s = setup();
+    assert_eq!(s.escrow.get_schema_version(), CURRENT_SCHEMA_VERSION);
+    let id = s.fund(1);
+    assert_eq!(s.escrow.get_task_version(&id), CURRENT_SCHEMA_VERSION);
+}
+
+#[test]
+fn legacy_unversioned_tasks_read_as_v1_and_migrate_atomically() {
+    let s = setup();
+    let a = s.fund(1);
+    let b = s.assigned(2);
+    let c = s.submitted(3);
+
+    // Strip TaskVersion keys (and instance SchemaVersion) to simulate records
+    // written in the legacy unversioned v1 layout.
+    let env = s.env.clone();
+    let ids = [a.clone(), b.clone(), c.clone()];
+    env.as_contract(&s.escrow.address, || {
+        env.storage().instance().remove(&DataKey::SchemaVersion);
+        for id in &ids {
+            env.storage()
+                .persistent()
+                .remove(&DataKey::TaskVersion(id.clone()));
+        }
+    });
+
+    assert_eq!(s.escrow.get_schema_version(), LEGACY_SCHEMA_VERSION);
+    for id in &ids {
+        assert_eq!(s.escrow.get_task_version(id), LEGACY_SCHEMA_VERSION);
+    }
+
+    // Snapshot every field and balance before migration.
+    let before_tasks = [
+        s.escrow.get_task(&a),
+        s.escrow.get_task(&b),
+        s.escrow.get_task(&c),
+    ];
+    let before_escrow_bal = s.balance(&s.escrow.address);
+
+    // Migrate in multiple batches (batch 1: [a], batch 2: [b, c]).
+    let r1 = s.escrow.migrate_tasks(&vec![&s.env, a.clone()]);
+    s.assert_signed_by(&s.admin, "migrate_tasks");
+    assert_eq!(
+        r1,
+        MigrationReport {
+            migrated: 1,
+            skipped: 0,
+        }
+    );
+    // Verify 1 TaskMigrated + 1 TasksMigrated summary event.
+    let events = s.env.events().all().filter_by_contract(&s.escrow.address);
+    assert_eq!(events.events().len(), 2);
+
+    let r2 = s.escrow.migrate_tasks(&vec![&s.env, b.clone(), c.clone()]);
+    assert_eq!(
+        r2,
+        MigrationReport {
+            migrated: 2,
+            skipped: 0,
+        }
+    );
+    let events = s.env.events().all().filter_by_contract(&s.escrow.address);
+    assert_eq!(events.events().len(), 3);
+
+    // Verify schema versions upgraded and every single field/balance unchanged.
+    assert_eq!(s.escrow.get_schema_version(), CURRENT_SCHEMA_VERSION);
+    assert_eq!(s.balance(&s.escrow.address), before_escrow_bal);
+    for (id, before) in ids.iter().zip(before_tasks.iter()) {
+        assert_eq!(s.escrow.get_task_version(id), CURRENT_SCHEMA_VERSION);
+        assert_eq!(&s.escrow.get_task(id), before);
+    }
+
+    // Running again is idempotent: all skipped, only summary event emitted.
+    let r3 = s
+        .escrow
+        .migrate_tasks(&vec![&s.env, a.clone(), b.clone(), c.clone()]);
+    assert_eq!(
+        r3,
+        MigrationReport {
+            migrated: 0,
+            skipped: 3,
+        }
+    );
+    let events = s.env.events().all().filter_by_contract(&s.escrow.address);
+    assert_eq!(events.events().len(), 1);
+}
+
+#[test]
+fn migrate_mixed_and_duplicate_batches_in_one_call() {
+    let s = setup();
+    let legacy = s.fund(1);
+    let current = s.fund(2);
+
+    let env = s.env.clone();
+    let legacy_id = legacy.clone();
+    env.as_contract(&s.escrow.address, || {
+        env.storage()
+            .persistent()
+            .remove(&DataKey::TaskVersion(legacy_id));
+    });
+
+    // Include duplicate legacy id in the same batch: first migrates, second skips.
+    let report = s.escrow.migrate_tasks(&vec![
+        &s.env,
+        current.clone(),
+        legacy.clone(),
+        legacy.clone(),
+    ]);
+    assert_eq!(
+        report,
+        MigrationReport {
+            migrated: 1,
+            skipped: 2,
+        }
+    );
+    assert_eq!(s.escrow.get_task_version(&legacy), CURRENT_SCHEMA_VERSION);
+    assert_eq!(s.escrow.get_task_version(&current), CURRENT_SCHEMA_VERSION);
+}
+
+#[test]
+fn migrate_rejects_wrong_signer_and_oversized_batch() {
+    let s = setup();
+    let id = s.fund(1);
+    let env = s.env.clone();
+    let raw_id = id.clone();
+    env.as_contract(&s.escrow.address, || {
+        env.storage()
+            .persistent()
+            .remove(&DataKey::TaskVersion(raw_id));
+    });
+
+    // Wrong signer fails and leaves record at v1.
+    let args = (vec![&s.env, id.clone()],).into_val(&s.env);
+    s.only_signer(&s.stranger, "migrate_tasks", args);
+    assert!(s
+        .escrow
+        .try_migrate_tasks(&vec![&s.env, id.clone()])
+        .is_err());
+    s.env.mock_all_auths();
+    assert_eq!(s.escrow.get_task_version(&id), LEGACY_SCHEMA_VERSION);
+
+    // Oversized batch (> MAX_MIGRATION_BATCH) fails with InvalidConfig.
+    let mut big = Vec::new(&s.env);
+    for i in 0..=MAX_MIGRATION_BATCH {
+        big.push_back(tid(&s.env, i as u8));
+    }
+    assert_eq!(
+        s.escrow.try_migrate_tasks(&big),
+        Err(Ok(Error::InvalidConfig))
+    );
+}
+
+#[test]
+fn newer_unknown_version_is_rejected_by_entrypoints_and_migration() {
+    let s = setup();
+    let good = s.fund(1);
+    let future = s.fund(2);
+
+    let env = s.env.clone();
+    let good_id = good.clone();
+    let future_id = future.clone();
+    env.as_contract(&s.escrow.address, || {
+        env.storage()
+            .persistent()
+            .remove(&DataKey::TaskVersion(good_id));
+        env.storage().persistent().set(
+            &DataKey::TaskVersion(future_id),
+            &(CURRENT_SCHEMA_VERSION + 1),
+        );
+    });
+
+    // All task entrypoints reject the future-version record.
+    assert_eq!(
+        s.escrow.try_get_task(&future),
+        Err(Ok(Error::UnsupportedSchemaVersion))
+    );
+    assert_eq!(
+        s.escrow.try_get_task_version(&future),
+        Err(Ok(Error::UnsupportedSchemaVersion))
+    );
+    assert_eq!(
+        s.escrow
+            .try_fund(&future, &s.client, &s.token.address, &AMOUNT, &DEADLINE),
+        Err(Ok(Error::UnsupportedSchemaVersion))
+    );
+    assert_eq!(
+        s.escrow.try_assign(&future, &s.agent),
+        Err(Ok(Error::UnsupportedSchemaVersion))
+    );
+    assert_eq!(
+        s.escrow.try_submit(&future, &evidence(&s.env)),
+        Err(Ok(Error::UnsupportedSchemaVersion))
+    );
+    assert_eq!(
+        s.escrow.try_approve(&future),
+        Err(Ok(Error::UnsupportedSchemaVersion))
+    );
+    assert_eq!(
+        s.escrow.try_refund(&future),
+        Err(Ok(Error::UnsupportedSchemaVersion))
+    );
+    assert_eq!(
+        s.escrow.try_bump(&future),
+        Err(Ok(Error::UnsupportedSchemaVersion))
+    );
+
+    // Mixed batch fails without migrating `good`.
+    assert_eq!(
+        s.escrow
+            .try_migrate_tasks(&vec![&s.env, good.clone(), future]),
+        Err(Ok(Error::UnsupportedSchemaVersion))
+    );
+    assert_eq!(s.escrow.get_task_version(&good), LEGACY_SCHEMA_VERSION);
+}
+
+#[test]
+fn invalid_record_fails_batch_without_partial_migration() {
+    let s = setup();
+    let good = s.fund(1);
+    let corrupt = s.fund(2);
+
+    let env = s.env.clone();
+    let good_id = good.clone();
+    let corrupt_id = corrupt.clone();
+    env.as_contract(&s.escrow.address, || {
+        env.storage()
+            .persistent()
+            .remove(&DataKey::TaskVersion(good_id));
+        env.storage()
+            .persistent()
+            .remove(&DataKey::TaskVersion(corrupt_id.clone()));
+        let mut t: Task = env
+            .storage()
+            .persistent()
+            .get(&DataKey::Task(corrupt_id.clone()))
+            .unwrap();
+        // Corrupt task: Submitted state with no evidence or payee.
+        t.state = TaskState::Submitted;
+        env.storage()
+            .persistent()
+            .set(&DataKey::Task(corrupt_id), &t);
+    });
+
+    assert_eq!(
+        s.escrow
+            .try_migrate_tasks(&vec![&s.env, good.clone(), corrupt]),
+        Err(Ok(Error::InvalidTaskRecord))
+    );
+    // `good` was NOT migrated because pass 1 rejected the batch.
+    assert_eq!(s.escrow.get_task_version(&good), LEGACY_SCHEMA_VERSION);
+}
