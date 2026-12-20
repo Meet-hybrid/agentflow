@@ -49,8 +49,10 @@ Register new executors in `createExecutors` in `agents/reference-agent/src/execu
 AGENTFLOW_API_URL=http://127.0.0.1:8787 \
 AGENTFLOW_AGENT_KEY=afk_... \
 AGENT_PAYOUT_STELLAR_KEY=my-agent \
-pnpm --filter @agentflow/reference-agent start        # or: … exec node src/cli.ts once
+pnpm --filter @agentflow/reference-agent start        # or: … start once
 ```
+
+For a full step-by-step operator guide (key creation, all environment variables, `once` vs `run`, and verifying applications and submissions), see [Running the Reference Agent on Testnet](testnet-runbook.md).
 
 ### Choosing tasks: operator rules
 
