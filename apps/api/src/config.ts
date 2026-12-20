@@ -66,6 +66,11 @@ const envSchema = z.object({
       }
       return types;
     }),
+  RATE_LIMIT_WINDOW_MS: z.coerce.number().int().min(1_000).max(3_600_000).default(60_000),
+  RATE_LIMIT_READ_IP_MAX: z.coerce.number().int().min(1).max(100_000).default(300),
+  RATE_LIMIT_READ_ACCOUNT_MAX: z.coerce.number().int().min(1).max(100_000).default(300),
+  RATE_LIMIT_WRITE_IP_MAX: z.coerce.number().int().min(1).max(100_000).default(60),
+  RATE_LIMIT_WRITE_ACCOUNT_MAX: z.coerce.number().int().min(1).max(100_000).default(60),
   LOG_LEVEL: z.enum(["fatal", "error", "warn", "info", "debug", "trace", "silent"]).default("info"),
 });
 

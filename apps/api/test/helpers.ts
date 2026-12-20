@@ -29,6 +29,11 @@ export interface SetupOptions {
   artifactMaxBytes?: number;
   artifactMaxPerTask?: number;
   artifactContentTypes?: string;
+  rateLimitWindowMs?: number;
+  rateLimitReadIpMax?: number;
+  rateLimitReadAccountMax?: number;
+  rateLimitWriteIpMax?: number;
+  rateLimitWriteAccountMax?: number;
 }
 
 export async function setup(options: SetupOptions = {}): Promise<Harness> {
@@ -54,6 +59,21 @@ export async function setup(options: SetupOptions = {}): Promise<Harness> {
       : {}),
     ...(options.artifactContentTypes
       ? { ARTIFACT_ALLOWED_CONTENT_TYPES: options.artifactContentTypes }
+      : {}),
+    ...(options.rateLimitWindowMs
+      ? { RATE_LIMIT_WINDOW_MS: String(options.rateLimitWindowMs) }
+      : {}),
+    ...(options.rateLimitReadIpMax
+      ? { RATE_LIMIT_READ_IP_MAX: String(options.rateLimitReadIpMax) }
+      : {}),
+    ...(options.rateLimitReadAccountMax
+      ? { RATE_LIMIT_READ_ACCOUNT_MAX: String(options.rateLimitReadAccountMax) }
+      : {}),
+    ...(options.rateLimitWriteIpMax
+      ? { RATE_LIMIT_WRITE_IP_MAX: String(options.rateLimitWriteIpMax) }
+      : {}),
+    ...(options.rateLimitWriteAccountMax
+      ? { RATE_LIMIT_WRITE_ACCOUNT_MAX: String(options.rateLimitWriteAccountMax) }
       : {}),
   });
   const chain = new FakeChain(contractId, PASS);
@@ -90,7 +110,11 @@ export async function call(
     ...(body !== undefined ? { payload: body as object } : {}),
   });
   // biome-ignore lint/suspicious/noExplicitAny: response bodies are asserted field by field
-  return { status: res.statusCode, body: res.json() as Record<string, any> };
+  return {
+    status: res.statusCode,
+    body: res.json() as Record<string, any>,
+    headers: res.headers,
+  };
 }
 
 export async function signIn(h: Harness, kp = Keypair.random()): Promise<Who> {

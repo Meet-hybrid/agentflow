@@ -1,6 +1,6 @@
 # Escrow contract
 
-Source: [`contracts/escrow/src/lib.rs`](../../contracts/escrow/src/lib.rs) · Tests: [`test.rs`](../../contracts/escrow/src/test.rs) (51 tests) and [`props.rs`](../../contracts/escrow/src/props.rs) (4 randomised properties) · SDK: `soroban-sdk 29.0.1`
+Source: [`contracts/escrow/src/lib.rs`](../../contracts/escrow/src/lib.rs) · Tests: [`test.rs`](../../contracts/escrow/src/test.rs) and [`props.rs`](../../contracts/escrow/src/props.rs) (4 randomised properties) · SDK: `soroban-sdk 29.0.1`
 
 The contract holds one client bounty per task id and releases it only through the paths below. It never judges whether work is correct: approval is an authorized signature, not a proof of quality. Work verification happens off-chain (see [architecture](../architecture/overview.md)).
 
@@ -45,13 +45,17 @@ stateDiagram-v2
 | `resolve(task_id, payee_bps)` | task's arbiter | Splits funds: `amount × bps / 10000` to payee, exact remainder to client |
 | `settle_dispute_after_timeout(task_id)` | anyone (no signature) | Once the task's dispute timeout has passed since `dispute`, splits funds 50/50: `amount × 5000 / 10000` to payee, exact remainder to client |
 | `set_arbiter`, `set_review_window`, `set_dispute_timeout`, `set_token_allowed` | admin | Affect **future** tasks only |
+| `propose_upgrade(wasm_hash)` | admin | Proposes a contract WASM hash; starts a 24-hour timelock |
+| `execute_upgrade()` | admin | Applies the pending WASM update after the timelock |
+| `cancel_upgrade()` | admin | Cancels the pending WASM update |
 | `get_task`, `get_config`, `is_token_allowed`, `get_dispute_timeout`, `get_task_dispute_timeout`, `get_disputed_at`, `bump` | anyone | Views; `bump` extends a task's storage TTL |
 
-Limits: deadline within 90 days of funding; review window between 60 seconds and 30 days; dispute timeout between 1 and 90 days (in seconds), defaulting to 30 days when the admin has never set it.
+Limits: deadline within 90 days of funding; review window between 60 seconds and 30 days; dispute timeout between 1 and 90 days (in seconds), defaulting to 30 days when the admin has never set it; an upgrade requires 24 hours between proposal and execution.
 
 ## Authorization model
 
 - Every state change calls `require_auth()` on exactly one address: the party named in the table. The one exception is `settle_dispute_after_timeout`, which needs no signature: after the timeout the 50/50 split is fixed by the contract, so the caller cannot gain or redirect funds, only pay the transaction fee.
+- Contract upgrades require the admin's signature to propose, execute, or cancel; execution is unavailable until 24 hours after the latest proposal.
 - The arbiter, review window and dispute timeout are **copied into the task at funding time**. The admin can change them for future tasks but cannot change the rules for money already in escrow, and has no function that moves escrowed funds. The dispute timeout setting, each task's snapshot of it, and the time a task entered `Disputed` live under their own storage keys rather than as `Config`/`Task` fields, so configuration and tasks stored before the timeout existed keep loading; a task with no snapshot uses the 30-day default, and a task already disputed before dispute times were recorded has no start time, so it cannot use the timeout path and stays with the arbiter.
 - Tokens must be on the allowlist (testnet deployment: native XLM's Stellar Asset Contract). This avoids arbitrary token contracts with surprising transfer behaviour.
 
@@ -67,11 +71,11 @@ Limits: deadline within 90 days of funding; review window between 60 seconds and
 
 ## Errors
 
-`1 TaskExists · 2 TaskNotFound · 3 InvalidAmount · 4 TokenNotAllowed · 5 InvalidDeadline · 6 InvalidState · 7 DeadlinePassed · 8 DeadlineNotPassed · 9 ReviewWindowOpen · 10 InvalidBps · 11 NotParty · 12 InvalidPayee · 13 InvalidConfig · 14 ReviewWindowClosed`
+`1 TaskExists · 2 TaskNotFound · 3 InvalidAmount · 4 TokenNotAllowed · 5 InvalidDeadline · 6 InvalidState · 7 DeadlinePassed · 8 DeadlineNotPassed · 9 ReviewWindowOpen · 10 InvalidBps · 11 NotParty · 12 InvalidPayee · 13 InvalidConfig · 14 ReviewWindowClosed · 15 DisputeTimeoutNotPassed · 16 UpgradeNotProposed · 17 UpgradeTooEarly`
 
 ## Events
 
-All events have the event name as the first topic and the task id as the second: `funded`, `assigned`, `submitted`, `rejected`, `abandoned`, `released` (with `by_timeout`), `refunded`, `disputed`, `resolved` (with both amounts, `payee_bps`, and `by_timeout` — `true` with `payee_bps` 5000 for a timeout settlement, `false` for an arbiter ruling). The API's worker indexes them.
+Lifecycle events have the event name as the first topic and the task id as the second: `funded`, `assigned`, `submitted`, `rejected`, `abandoned`, `released` (with `by_timeout`), `refunded`, `disputed`, `resolved` (with both amounts, `payee_bps`, and `by_timeout` — `true` with `payee_bps` 5000 for a timeout settlement, `false` for an arbiter ruling). Upgrade events use `upg_prop`, `upg_exec`, and `upg_cxl` topics and record the WASM hash plus the proposal, execution, or cancellation time. The API's worker indexes lifecycle events.
 
 ## Trust assumptions and known limitations
 

@@ -33,7 +33,8 @@
 //! and dispute timeout are copied into each task when it is funded, so the
 //! admin cannot change the rules for money already in escrow. The admin can
 //! only change the arbiter, review window, dispute timeout and token
-//! allowlist for future tasks; it can never move escrowed funds.
+//! allowlist for future tasks, or upgrade the contract after a timelock; it
+//! can never move escrowed funds.
 //!
 //! Safety: each task id can be funded once (no replay), every payout moves
 //! the task to a terminal state before transferring (no double payment), and
@@ -58,6 +59,8 @@ pub const MAX_DISPUTE_TIMEOUT_SECS: u64 = 90 * 24 * 60 * 60;
 pub const DEFAULT_DISPUTE_TIMEOUT_SECS: u64 = 30 * 24 * 60 * 60;
 /// Payee share, in basis points, of a dispute-timeout settlement (50/50).
 pub const TIMEOUT_PAYEE_BPS: u32 = 5_000;
+/// Minimum delay between an admin proposal and a contract upgrade.
+pub const UPGRADE_TIMELOCK_SECS: u64 = 24 * 60 * 60;
 
 // Ledgers close roughly every 5 seconds.
 const DAY_IN_LEDGERS: u32 = 17_280;
@@ -83,6 +86,8 @@ pub enum Error {
     InvalidConfig = 13,
     ReviewWindowClosed = 14,
     DisputeTimeoutNotPassed = 15,
+    UpgradeNotProposed = 16,
+    UpgradeTooEarly = 17,
 }
 
 #[contracttype]
@@ -104,6 +109,13 @@ pub struct Config {
     pub admin: Address,
     pub arbiter: Address,
     pub review_window: u64,
+}
+
+#[contracttype]
+#[derive(Clone, Debug, Eq, PartialEq)]
+struct UpgradeProposal {
+    wasm_hash: BytesN<32>,
+    proposed_at: u64,
 }
 
 #[contracttype]
@@ -149,11 +161,12 @@ enum DataKey {
     /// key for the same reason. Absent for tasks that have never been
     /// disputed, and for tasks already disputed before this was recorded.
     TaskDisputedAt(BytesN<32>),
+    UpgradeProposal,
 }
 
 // ---------------------------------------------------------------------------
-// Events. The task id is always the first topic after the event name, so an
-// indexer can filter one task's history.
+// Lifecycle events include the task id as their first topic after the event
+// name, so an indexer can filter one task's history.
 // ---------------------------------------------------------------------------
 
 #[contractevent]
@@ -260,7 +273,7 @@ impl TaskEscrow {
         Ok(())
     }
 
-    // ----- Admin (future tasks only) ---------------------------------------
+    // ----- Admin ------------------------------------------------------------
 
     pub fn set_arbiter(env: Env, arbiter: Address) {
         let mut config = config(&env);
@@ -297,6 +310,60 @@ impl TaskEscrow {
         } else {
             env.storage().instance().remove(&DataKey::Token(token));
         }
+    }
+
+    /// Proposes a contract WASM update. A new proposal restarts the timelock.
+    pub fn propose_upgrade(env: Env, wasm_hash: BytesN<32>) {
+        config(&env).admin.require_auth();
+        let proposed_at = env.ledger().timestamp();
+        env.storage().instance().set(
+            &DataKey::UpgradeProposal,
+            &UpgradeProposal {
+                wasm_hash: wasm_hash.clone(),
+                proposed_at,
+            },
+        );
+        env.events().publish(
+            (soroban_sdk::symbol_short!("upg_prop"), wasm_hash),
+            proposed_at + UPGRADE_TIMELOCK_SECS,
+        );
+    }
+
+    /// Applies the pending WASM update after the full admin timelock.
+    pub fn execute_upgrade(env: Env) -> Result<(), Error> {
+        config(&env).admin.require_auth();
+        let proposal: UpgradeProposal = env
+            .storage()
+            .instance()
+            .get(&DataKey::UpgradeProposal)
+            .ok_or(Error::UpgradeNotProposed)?;
+        if env.ledger().timestamp() < proposal.proposed_at + UPGRADE_TIMELOCK_SECS {
+            return Err(Error::UpgradeTooEarly);
+        }
+        env.storage().instance().remove(&DataKey::UpgradeProposal);
+        env.deployer()
+            .update_current_contract_wasm(&proposal.wasm_hash);
+        env.events().publish(
+            (soroban_sdk::symbol_short!("upg_exec"), proposal.wasm_hash),
+            env.ledger().timestamp(),
+        );
+        Ok(())
+    }
+
+    /// Cancels a pending contract upgrade.
+    pub fn cancel_upgrade(env: Env) -> Result<(), Error> {
+        config(&env).admin.require_auth();
+        let proposal: UpgradeProposal = env
+            .storage()
+            .instance()
+            .get(&DataKey::UpgradeProposal)
+            .ok_or(Error::UpgradeNotProposed)?;
+        env.storage().instance().remove(&DataKey::UpgradeProposal);
+        env.events().publish(
+            (soroban_sdk::symbol_short!("upg_cxl"), proposal.wasm_hash),
+            env.ledger().timestamp(),
+        );
+        Ok(())
     }
 
     // ----- Task lifecycle ----------------------------------------------------
