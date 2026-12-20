@@ -4,11 +4,16 @@ Toolchain: Node ≥ 22.12 (runs TypeScript directly; `tsc` is only used to type-
 
 ```bash
 pnpm install                 # no dependency install scripts run (see .npmrc)
+cp .env.example .env         # configure local API/Stellar settings (never commit .env)
 bash scripts/db.sh up        # Postgres 16 on 127.0.0.1:55432 (databases: agentflow, agentflow_test)
+pnpm dev                     # starts @agentflow/api (:8787) and @agentflow/web (Vite) together
 ```
+
+`pnpm dev` runs `scripts/dev.ts`, prefixes log lines with `[api]` and `[web]`, and stops both dev servers (and their child processes) when you press `Ctrl-C`. Make sure Postgres is running (`bash scripts/db.sh up`) and `.env` is in place before starting it; package-level `pnpm --filter @agentflow/api dev` and `pnpm --filter @agentflow/web dev` remain available if you want to run either service alone.
 
 | Command | What it does |
 |---|---|
+| `pnpm dev` | Start `@agentflow/api` (port 8787) and `@agentflow/web` (Vite) together with prefixed logs |
 | `pnpm lint` | Biome lint + format check |
 | `pnpm typecheck` | `tsc` in every package |
 | `pnpm test` | Vitest in every package (API and agent tests need the DB) |
