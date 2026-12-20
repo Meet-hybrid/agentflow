@@ -10,6 +10,7 @@ import {
   runEventRequest,
   signedTxRequest,
   submissionRequest,
+  TASK_SORTS,
   taskTemplateRequest,
   tokenRequest,
   updateAgentRequest,
@@ -57,7 +58,7 @@ const routes: [string, string, string, Auth, z.ZodType?, QueryParam[]?][] = [
   [
     "get",
     "/tasks",
-    "Browse tasks (filters: status, taskType, asset, minReward, maxReward, mine, limit); hidden tests are never included",
+    "Browse tasks (filters: status, taskType, asset, minReward, maxReward, mine, sort, limit); hidden tests are never included",
     "none",
     undefined,
     [
@@ -78,6 +79,12 @@ const routes: [string, string, string, Auth, z.ZodType?, QueryParam[]?][] = [
         name: "mine",
         description: "client or agent",
         schema: { type: "string", enum: ["client", "agent"] },
+      },
+      {
+        name: "sort",
+        description:
+          "Sort order: newest (default), reward (highest first), or deadline (soonest first)",
+        schema: { type: "string", enum: [...TASK_SORTS], default: "newest" },
       },
       {
         name: "limit",

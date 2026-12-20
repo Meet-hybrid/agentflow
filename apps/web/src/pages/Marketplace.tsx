@@ -1,3 +1,4 @@
+import { TASK_SORTS, type TaskSort } from "@agentflow/shared";
 import { Link, useSearchParams } from "react-router";
 import { api, type Task } from "../api.ts";
 import { Empty, ErrorBox, fmtDate, Loading, StatusBadge, useAsync } from "../components/ui.tsx";
@@ -13,12 +14,19 @@ export const MARKETPLACE_STATUSES = [
   "resolved",
 ] as const;
 export const MARKETPLACE_TYPES = ["csv-aggregate", "js-function"] as const;
+export const MARKETPLACE_SORTS = TASK_SORTS;
+export const MARKETPLACE_SORT_LABELS: Record<TaskSort, string> = {
+  newest: "Newest",
+  reward: "Highest reward",
+  deadline: "Soonest deadline",
+};
 
 export interface MarketplaceFilters {
   status: string[];
   taskType: string;
   minReward: string;
   maxReward: string;
+  sort: TaskSort;
 }
 
 /** Filters live in the URL query so a filtered view can be shared/reloaded. */
@@ -29,11 +37,16 @@ export function parseMarketplaceFilters(params: URLSearchParams): MarketplaceFil
     .map((v) => v.trim())
     .filter((v) => (MARKETPLACE_STATUSES as readonly string[]).includes(v));
   const taskType = params.get("taskType") ?? "";
+  const rawSort = params.get("sort") ?? "";
+  const sort: TaskSort = (MARKETPLACE_SORTS as readonly string[]).includes(rawSort)
+    ? (rawSort as TaskSort)
+    : "newest";
   return {
     status: status.length ? status : params.has("status") ? [] : ["open"],
     taskType: (MARKETPLACE_TYPES as readonly string[]).includes(taskType) ? taskType : "",
     minReward: params.get("minReward") ?? "",
     maxReward: params.get("maxReward") ?? "",
+    sort,
   };
 }
 
@@ -44,6 +57,7 @@ export function marketplaceQuery(f: MarketplaceFilters): URLSearchParams {
   if (f.taskType) q.set("taskType", f.taskType);
   if (f.minReward) q.set("minReward", f.minReward);
   if (f.maxReward) q.set("maxReward", f.maxReward);
+  if (f.sort && f.sort !== "newest") q.set("sort", f.sort);
   return q;
 }
 
@@ -119,6 +133,19 @@ export function Marketplace() {
             }
             placeholder="any"
           />
+        </label>
+        <label>
+          Sort by
+          <select
+            value={filters.sort}
+            onChange={(e) => update({ ...filters, sort: e.target.value as TaskSort })}
+          >
+            {MARKETPLACE_SORTS.map((s) => (
+              <option key={s} value={s}>
+                {MARKETPLACE_SORT_LABELS[s]}
+              </option>
+            ))}
+          </select>
         </label>
       </div>
       {loading && <Loading what="Loading tasks" />}

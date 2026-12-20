@@ -18,7 +18,16 @@ describe("explorer links", () => {
   });
 });
 
-import { marketplaceQuery, parseMarketplaceFilters } from "../src/pages/Marketplace.tsx";
+import { createElement } from "react";
+import { renderToStaticMarkup } from "react-dom/server";
+import { MemoryRouter } from "react-router";
+import {
+  MARKETPLACE_SORT_LABELS,
+  MARKETPLACE_SORTS,
+  Marketplace,
+  marketplaceQuery,
+  parseMarketplaceFilters,
+} from "../src/pages/Marketplace.tsx";
 
 describe("marketplace filters (#86)", () => {
   it("defaults to open and round-trips through the URL query", () => {
@@ -31,6 +40,7 @@ describe("marketplace filters (#86)", () => {
       taskType: "js-function",
       minReward: "2",
       maxReward: "9",
+      sort: "newest",
     });
     expect(parseMarketplaceFilters(marketplaceQuery(f))).toEqual(f);
   });
@@ -38,6 +48,37 @@ describe("marketplace filters (#86)", () => {
     const f = parseMarketplaceFilters(new URLSearchParams("status=bogus&taskType=nope"));
     expect(f.status).toEqual([]);
     expect(f.taskType).toBe("");
+    expect(f.sort).toBe("newest");
+  });
+});
+
+describe("marketplace sort selector (#185)", () => {
+  it("parses and round-trips valid sort options and falls back to newest", () => {
+    for (const sort of MARKETPLACE_SORTS) {
+      const parsed = parseMarketplaceFilters(new URLSearchParams(`sort=${sort}`));
+      expect(parsed.sort).toBe(sort);
+      const q = marketplaceQuery(parsed);
+      expect(parseMarketplaceFilters(q).sort).toBe(sort);
+      if (sort === "newest") expect(q.get("sort")).toBeNull();
+      else expect(q.get("sort")).toBe(sort);
+    }
+    expect(parseMarketplaceFilters(new URLSearchParams("sort=bogus")).sort).toBe("newest");
+  });
+
+  it("renders the sort selector with all options and the selected URL value", () => {
+    const html = renderToStaticMarkup(
+      createElement(
+        MemoryRouter,
+        { initialEntries: ["/?sort=reward"] },
+        createElement(Marketplace),
+      ),
+    );
+    expect(html).toContain("Sort by");
+    for (const sort of MARKETPLACE_SORTS) {
+      expect(html).toContain(`value="${sort}"`);
+      expect(html).toContain(MARKETPLACE_SORT_LABELS[sort]);
+    }
+    expect(html).toContain('<option value="reward" selected="">');
   });
 });
 

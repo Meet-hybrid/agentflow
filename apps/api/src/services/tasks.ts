@@ -231,6 +231,12 @@ export async function createTask(
   });
 }
 
+const TASK_SORT_ORDER = {
+  newest: "t.created_at desc, t.id desc",
+  reward: "t.amount desc, t.id desc",
+  deadline: "t.deadline asc, t.id asc",
+} as const;
+
 export async function listTasks(
   db: Db,
   config: Config,
@@ -265,8 +271,9 @@ export async function listTasks(
     if (q.maxReward)
       where.push(`t.amount <= ${arg(toBaseUnits(q.maxReward, asset.decimals).toString())}`);
   }
+  const orderBy = TASK_SORT_ORDER[q.sort ?? "newest"];
   const { rows } = await db.query<TaskRow>(
-    `${TASK_SELECT} where ${where.join(" and ")} order by t.created_at desc limit ${arg(q.limit)}`,
+    `${TASK_SELECT} where ${where.join(" and ")} order by ${orderBy} limit ${arg(q.limit)}`,
     args,
   );
   return rows.map((r) => taskView(config, r, { includeSpec: false }));

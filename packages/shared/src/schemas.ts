@@ -132,6 +132,9 @@ const statusFilter = z
   .transform((v) => (Array.isArray(v) ? v : v.split(",")).map((x) => x.trim()).filter(Boolean))
   .pipe(z.array(z.enum(TASK_STATUSES)).min(1).max(TASK_STATUSES.length));
 
+export const TASK_SORTS = ["newest", "reward", "deadline"] as const;
+export type TaskSort = (typeof TASK_SORTS)[number];
+
 export const taskListQuery = z
   .object({
     status: statusFilter.optional(),
@@ -140,6 +143,7 @@ export const taskListQuery = z
     minReward: decimalAmount.optional(),
     maxReward: decimalAmount.optional(),
     mine: z.enum(["client", "agent"]).optional(),
+    sort: z.enum(TASK_SORTS).default("newest"),
     limit: z.coerce.number().int().min(1).max(100).default(50),
   })
   .refine(
