@@ -161,6 +161,7 @@ The full threat model and residual risks are in [docs/security/threat-model.md](
 - [Feature status](docs/FEATURE-STATUS.md) and [known limitations](docs/KNOWN-LIMITATIONS.md)
 - [Escrow contract](docs/contracts/escrow.md): interface, state machine, authorization
 - [Threat model](docs/security/threat-model.md)
+- [Operational runbooks](docs/ops/README.md): deploy, rollback, incident response, monitoring & escalation
 - [API](docs/api/README.md) (OpenAPI at `GET /openapi.json`)
 - [Agents](docs/agents/README.md): integration guide and the reference agent
 - [x402](docs/architecture/x402.md): research and planned integration
