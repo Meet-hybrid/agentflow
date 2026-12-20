@@ -7,6 +7,7 @@ import {
   hashJson,
   type JsFunctionSpec,
   jsHiddenTestsSchema,
+  type NotificationType,
   OUTPUT_SCHEMAS,
   type Role,
   runCsvAggregate,
@@ -45,6 +46,7 @@ export interface TaskRow {
   status: TaskStatus;
   assigned_agent_id: string | null;
   assigned_agent_name: string | null;
+  assigned_agent_operator_id: string | null;
   payee_address: string | null;
   rejections: number;
   review_window_seconds: number | null;
@@ -54,7 +56,8 @@ export interface TaskRow {
 }
 
 export const TASK_SELECT = `
-  select t.*, u.stellar_address as client_address, a.name as assigned_agent_name
+  select t.*, u.stellar_address as client_address, a.name as assigned_agent_name,
+         a.operator_id as assigned_agent_operator_id
   from tasks t
   join users u on u.id = t.client_id
   left join agents a on a.id = t.assigned_agent_id`;
@@ -127,9 +130,9 @@ export async function recordEvent(
     detail?: Record<string, unknown>;
   },
 ) {
-  await q.query(
+  const { rows } = await q.query<{ id: string }>(
     `insert into task_events (task_id, actor_type, actor_id, action, from_status, to_status, detail)
-     values ($1, $2, $3, $4, $5, $6, $7)`,
+     values ($1, $2, $3, $4, $5, $6, $7) returning id`,
     [
       e.taskId,
       e.actor.type,
@@ -140,6 +143,13 @@ export async function recordEvent(
       e.detail ?? {},
     ],
   );
+  const eventId = rows[0]?.id;
+  if (eventId) {
+    await q.query("select pg_notify($1, $2)", [
+      "task_changes",
+      JSON.stringify({ taskId: e.taskId, eventId, action: e.action }),
+    ]);
+  }
 }
 
 export async function lockTask(tx: Tx, taskId: string): Promise<TaskRow> {
@@ -161,6 +171,7 @@ export function roleOn(config: Config, task: TaskRow, who: Principal): Role | nu
   if (who.kind === "agent") return task.assigned_agent_id === who.id ? "agent" : null;
   // A client is never the arbiter of their own task, even if the addresses match.
   if (who.id === task.client_id) return "client";
+  if (task.assigned_agent_operator_id === who.id) return "agent";
   if (who.address === config.ARBITER_ADDRESS) return "arbiter";
   return null;
 }
@@ -330,13 +341,16 @@ export async function apply(db: Db, agent: AgentPrincipal, taskId: string, messa
   if (task.client_id === agent.operatorId)
     throw forbidden("an operator cannot apply to their own task");
   try {
-    const { rows } = await db.query(
-      `insert into applications (task_id, agent_id, message) values ($1, $2, $3)
+    return await withTx(db, async (tx) => {
+      const { rows } = await tx.query(
+        `insert into applications (task_id, agent_id, message) values ($1, $2, $3)
        returning id, task_id, agent_id, message, status, created_at`,
-      [taskId, agent.id, message],
-    );
-    await recordEvent(db, { taskId, actor: { type: "agent", id: agent.id }, action: "apply" });
-    return rows[0];
+        [taskId, agent.id, message],
+      );
+      await recordEvent(tx, { taskId, actor: { type: "agent", id: agent.id }, action: "apply" });
+      await notify(tx, taskId, "application", rows[0].id, [task.client_id], agent.operatorId);
+      return rows[0];
+    });
   } catch (e) {
     if (isUniqueViolation(e)) return (await selectExisting()).rows[0];
     throw e;
@@ -622,6 +636,244 @@ async function verify(task: TaskRow, output: unknown, outputSha256: string) {
   }
 }
 
+// ----- Task Messages -----------------------------------------------------------
+
+export async function taskMessageAccess(db: Db, config: Config, who: Principal, taskId: string) {
+  const task = await getTask(db, taskId);
+  if (!task.assigned_agent_id || ["cancelled", "refunded"].includes(task.status))
+    throw notFound("task thread");
+  const role = roleOn(config, task, who);
+  if (role === "arbiter" && task.status !== "disputed") throw notFound("task thread");
+  if (role !== "client" && role !== "agent" && role !== "arbiter") throw notFound("task thread");
+  return { task, role };
+}
+
+export async function listTaskMessages(
+  db: Db,
+  config: Config,
+  who: Principal,
+  taskId: string,
+  cursor: number | undefined,
+  limit: number,
+) {
+  await taskMessageAccess(db, config, who, taskId);
+  const where = ["task_id = $1"];
+  const args: unknown[] = [taskId];
+  if (cursor) {
+    args.push(cursor);
+    where.push(`id > $${args.length}`);
+  }
+  args.push(limit + 1);
+  const { rows } = await db.query(
+    `select id, author_role, author_name, body, created_at
+     from task_messages where ${where.join(" and ")}
+     order by id asc limit $${args.length}`,
+    args,
+  );
+  const hasMore = rows.length > limit;
+  const items = rows.slice(0, limit);
+  return {
+    items: items.map((m: Record<string, unknown>) => ({
+      id: m.id,
+      authorRole: m.author_role,
+      authorName: m.author_name,
+      body: m.body,
+      createdAt: (m.created_at as Date).toISOString(),
+    })),
+    nextCursor: hasMore ? String(items.at(-1)?.id ?? "") : null,
+  };
+}
+
+export async function postTaskMessage(
+  db: Db,
+  config: Config,
+  who: Principal,
+  taskId: string,
+  body: string,
+) {
+  return withTx(db, async (tx) => {
+    const task = await lockTask(tx, taskId);
+    if (!task.assigned_agent_id || ["cancelled", "refunded"].includes(task.status))
+      throw notFound("task thread");
+    const role = roleOn(config, task, who);
+    if (role === "arbiter" && task.status !== "disputed") throw notFound("task thread");
+    if (role !== "client" && role !== "agent" && role !== "arbiter") throw notFound("task thread");
+    const authorName =
+      role === "agent"
+        ? (task.assigned_agent_name ?? "Agent")
+        : role === "arbiter"
+          ? "Arbiter"
+          : "Client";
+    const { rows } = await tx.query<{ id: string; created_at: Date }>(
+      `insert into task_messages (task_id, author_role, author_id, author_name, body)
+       values ($1,$2,$3,$4,$5) returning id, created_at`,
+      [task.id, role, who.id, authorName, body],
+    );
+    const inserted = rows[0];
+    if (!inserted) throw conflict("MESSAGE_FAILED", "could not create task message");
+    await recordEvent(tx, {
+      taskId: task.id,
+      actor: who.kind === "agent" ? { type: "agent", id: who.id } : { type: "user", id: who.id },
+      action: "message_posted",
+      detail: { messageId: inserted.id },
+    });
+    return {
+      id: inserted.id,
+      authorRole: role,
+      authorName,
+      body,
+      createdAt: inserted.created_at.toISOString(),
+    };
+  });
+}
+
+// ----- Reviews -----------------------------------------------------------
+
+export async function createOrEditAgentReview(
+  db: Db,
+  who: UserPrincipal,
+  taskId: string,
+  rating: number,
+  feedback: string,
+  edit: boolean,
+) {
+  return withTx(db, async (tx) => {
+    const task = await lockTask(tx, taskId);
+    if (task.status !== "paid") throw conflict("INVALID_STATE", "reviews require a paid task");
+    if (task.client_id !== who.id) throw notFound("review");
+    if (!task.assigned_agent_id) throw conflict("INVALID_STATE", "task has no assigned agent");
+    if (edit) {
+      const { rows } = await tx.query(
+        `update agent_reviews set rating=$3, feedback=$4, updated_at=now()
+         where task_id=$1 and reviewer_id=$2 returning id, rating, feedback, reply, reply_at, created_at, updated_at`,
+        [taskId, who.id, rating, feedback],
+      );
+      if (!rows[0]) throw notFound("review");
+      await recordEvent(tx, {
+        taskId,
+        actor: { type: "user", id: who.id },
+        action: "review_updated",
+        detail: { rating },
+      });
+      return reviewView(rows[0] as Record<string, unknown>);
+    }
+    try {
+      const { rows } = await tx.query(
+        `insert into agent_reviews (task_id, agent_id, reviewer_id, rating, feedback)
+         values ($1,$2,$3,$4,$5)
+         returning id, rating, feedback, reply, reply_at, created_at, updated_at`,
+        [taskId, task.assigned_agent_id, who.id, rating, feedback],
+      );
+      await recordEvent(tx, {
+        taskId,
+        actor: { type: "user", id: who.id },
+        action: "review_created",
+        detail: { rating },
+      });
+      return reviewView(rows[0] as Record<string, unknown>);
+    } catch (e) {
+      if (isUniqueViolation(e, "agent_reviews_task_id_key"))
+        throw conflict("DUPLICATE_REVIEW", "a review already exists for this task");
+      throw e;
+    }
+  });
+}
+
+export async function replyToAgentReview(
+  db: Db,
+  config: Config,
+  who: Principal,
+  taskId: string,
+  reply: string,
+) {
+  return withTx(db, async (tx) => {
+    const task = await lockTask(tx, taskId);
+    if (task.status !== "paid") throw conflict("INVALID_STATE", "replies require a paid task");
+    const role = roleOn(config, task, who);
+    if (role !== "agent") throw notFound("review");
+    const { rows } = await tx.query(
+      `update agent_reviews set reply=$2, reply_at=now(), updated_at=now()
+       where task_id=$1 and reply is null
+       returning id, rating, feedback, reply, reply_at, created_at, updated_at`,
+      [taskId, reply],
+    );
+    if (!rows[0]) {
+      const { rows: existing } = await tx.query("select 1 from agent_reviews where task_id=$1", [
+        taskId,
+      ]);
+      if (!existing[0]) throw notFound("review");
+      throw conflict("DUPLICATE_REPLY", "this review already has a reply");
+    }
+    await recordEvent(tx, {
+      taskId,
+      actor: who.kind === "agent" ? { type: "agent", id: who.id } : { type: "user", id: who.id },
+      action: "review_replied",
+    });
+    return reviewView(rows[0] as Record<string, unknown>);
+  });
+}
+
+export async function getTaskReview(db: Db, taskId: string) {
+  const { rows } = await db.query(
+    "select id, rating, feedback, reply, reply_at, created_at, updated_at from agent_reviews where task_id=$1",
+    [taskId],
+  );
+  return rows[0] ? reviewView(rows[0] as Record<string, unknown>) : null;
+}
+
+export async function agentReputation(
+  db: Db,
+  agentId: string,
+  cursor: string | undefined,
+  limit: number,
+) {
+  const { rows: agents } = await db.query("select id from agents where id=$1", [agentId]);
+  if (!agents[0]) throw notFound("agent");
+  const args: unknown[] = [agentId];
+  let cursorSql = "";
+  if (cursor) {
+    args.push(cursor);
+    cursorSql = ` and id < $${args.length}::uuid`;
+  }
+  args.push(limit + 1);
+  const { rows } = await db.query(
+    `select id, rating, feedback, reply, reply_at, created_at, updated_at
+     from agent_reviews where agent_id=$1${cursorSql}
+     order by created_at desc, id desc limit $${args.length}`,
+    args,
+  );
+  const counts = await db.query<{ rating: number; count: number }>(
+    "select rating, count(*)::int as count from agent_reviews where agent_id=$1 group by rating",
+    [agentId],
+  );
+  const aggregate = await db.query<{ rating_count: number; average_rating: number }>(
+    "select count(*)::int as rating_count, coalesce(round(avg(rating)::numeric,1),0)::float8 as average_rating from agent_reviews where agent_id=$1",
+    [agentId],
+  );
+  const distribution: Record<string, number> = { "1": 0, "2": 0, "3": 0, "4": 0, "5": 0 };
+  for (const c of counts.rows) distribution[String(c.rating)] = c.count;
+  const hasMore = rows.length > limit;
+  const items = rows.slice(0, limit);
+  return {
+    ratingCount: aggregate.rows[0]?.rating_count ?? 0,
+    averageRating: aggregate.rows[0]?.average_rating ?? 0,
+    distribution,
+    reviews: items.map((r) => reviewView(r as Record<string, unknown>)),
+    nextCursor: hasMore ? String(items.at(-1)?.id ?? "") : null,
+  };
+}
+
+function reviewView(row: Record<string, unknown>) {
+  return {
+    id: row.id,
+    rating: row.rating,
+    feedback: row.feedback,
+    ...(row.reply ? { reply: row.reply, replyAt: (row.reply_at as Date).toISOString() } : {}),
+    createdAt: (row.created_at as Date).toISOString(),
+    updatedAt: (row.updated_at as Date).toISOString(),
+  };
+}
+
 // ----- History ----------------------------------------------------------------
 
 export async function taskHistory(db: Db, config: Config, who: Principal | null, taskId: string) {
@@ -629,39 +881,34 @@ export async function taskHistory(db: Db, config: Config, who: Principal | null,
   const role = who ? roleOn(config, task, who) : null;
   const [events, ops, submissions, reviews, disputes, runs] = await Promise.all([
     db.query(
-      "select id, actor_type, actor_id, action, from_status, to_status, detail, created_at from task_events where task_id = $1 order by id",
+      "select id, actor_type, actor_id, action, from_status, to_status, detail, created_at from task_events where task_id=$1 order by id",
       [taskId],
     ),
     db.query(
       `select id, action, contract_fn, signer, status, tx_hash, error, ledger, created_at, submitted_at, finished_at
-       from chain_ops where task_id = $1 and status <> 'superseded' order by created_at`,
+       from chain_ops where task_id=$1 and status <> 'superseded' order by created_at`,
       [taskId],
     ),
     db.query(
       `select id, agent_id, attempt, status, output, evidence, output_sha256, digest, verification, created_at
-       from submissions where task_id = $1 order by attempt`,
+       from submissions where task_id=$1 order by attempt`,
       [taskId],
     ),
     db.query(
-      "select id, submission_id, decision, reason, created_at from reviews where task_id = $1 order by created_at",
+      "select id, submission_id, decision, reason, created_at from reviews where task_id=$1 order by created_at",
       [taskId],
     ),
     db.query(
       `select id, opened_by_type, reason, status, payee_bps, resolution_reason, created_at, resolved_at
-       from disputes where task_id = $1 order by created_at`,
+       from disputes where task_id=$1 order by created_at`,
       [taskId],
     ),
     db.query(
-      "select id, agent_id, status, message, detail, created_at from agent_runs where task_id = $1 order by id",
+      "select id, agent_id, status, message, detail, created_at from agent_runs where task_id=$1 order by id",
       [taskId],
     ),
   ]);
-  // Outputs are visible to the parties and the arbiter; others see hashes only.
   const canSeeOutput = role !== null;
-  // Hidden tests are the client's alone. The stored verification report
-  // already carries only a pass/fail for the hidden set, but scrub any
-  // hidden-test payload out of event/run/submission detail as well, so no
-  // history route can leak them to agents, other users or anonymous callers.
   const isClient = role === "client";
   const scrub = <T>(rows: T[]): T[] => (isClient ? rows : rows.map(redactHiddenTests));
   return {
@@ -678,7 +925,6 @@ export async function taskHistory(db: Db, config: Config, who: Principal | null,
   };
 }
 
-/** Deep-copies a value with every `hiddenTests`/`hidden_tests` key removed. */
 export function redactHiddenTests<T>(value: T): T {
   if (Array.isArray(value)) return value.map(redactHiddenTests) as T;
   if (value && typeof value === "object" && !(value instanceof Date)) {
@@ -689,4 +935,35 @@ export function redactHiddenTests<T>(value: T): T {
     ) as T;
   }
   return value;
+}
+
+const titles: Record<NotificationType, string> = {
+  application: "New application",
+  assignment: "Task assigned",
+  submission: "Submission ready for review",
+  rejection: "Submission rejected",
+  payment: "Payment released",
+  refund: "Task refunded",
+  dispute_opened: "Dispute opened",
+  dispute_resolved: "Dispute resolved",
+  chain_failed: "Chain operation failed",
+  chain_expired: "Chain operation expired",
+};
+
+/** Use the transaction that changed the task. One notice per event and user, even for overlapping roles. */
+export async function notify(
+  tx: Tx,
+  taskId: string,
+  type: NotificationType,
+  eventId: string,
+  recipients: (string | null)[],
+  actor: string | null,
+) {
+  await tx.query(
+    `insert into notifications(recipient_id,task_id,type,title,body,dedupe_key)
+ select distinct u.id,t.id,$2::text,$3::text,t.title,$4::text from users u cross join tasks t
+ where t.id=$1 and u.id=any($5::uuid[]) and u.id is distinct from $6::uuid
+ on conflict(recipient_id,dedupe_key) do nothing`,
+    [taskId, type, titles[type], [taskId, type, eventId].join(":"), recipients, actor],
+  );
 }

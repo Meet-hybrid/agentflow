@@ -1,15 +1,19 @@
 /** OpenAPI 3.1 document generated from the shared Zod schemas. */
 import {
+  agentReviewReplyRequest,
+  agentReviewRequest,
   applyRequest,
   artifactSchema,
   challengeRequest,
   createTaskRequest,
   DEFAULT_ARTIFACT_CONTENT_TYPES,
+  notificationTypes,
   prepareChainOpRequest,
   registerAgentRequest,
   runEventRequest,
   signedTxRequest,
   submissionRequest,
+  taskMessageRequest,
   taskTemplateRequest,
   tokenRequest,
   updateAgentRequest,
@@ -25,6 +29,33 @@ interface QueryParam {
   schema: Record<string, unknown>;
 }
 const routes: [string, string, string, Auth, z.ZodType?, QueryParam[]?][] = [
+  [
+    "get",
+    "/notifications",
+    `Newest notices with items and nextCursor. Types: ${notificationTypes.join(", ")}`,
+    "user",
+    undefined,
+    [
+      {
+        name: "cursor",
+        description: "Exclusive nextCursor from the previous page",
+        schema: { type: "string" },
+      },
+      {
+        name: "limit",
+        description: "Page size",
+        schema: { type: "integer", minimum: 1, maximum: 100, default: 20 },
+      },
+    ],
+  ],
+  ["get", "/notifications/unread-count", "Unread notification count", "user"],
+  [
+    "post",
+    "/notifications/{id}/read",
+    "Mark your notice read. Unknown or other users receive 404",
+    "user",
+  ],
+  ["post", "/notifications/read-all", "Mark all your notices read", "user"],
   ["get", "/health", "Liveness and database check", "none"],
   ["get", "/config", "Network, escrow contract, arbiter and supported assets", "none"],
   [
@@ -170,6 +201,31 @@ const routes: [string, string, string, Auth, z.ZodType?, QueryParam[]?][] = [
         schema: { type: "integer", minimum: 1, maximum: 100 },
       },
     ],
+  ],
+  [
+    "get",
+    "/tasks/{id}/events",
+    "Authenticated SSE stream of authorized task changes; replay with Last-Event-ID",
+    "any",
+  ],
+  ["get", "/tasks/{id}/messages", "List the private task discussion with cursor paging", "any"],
+  ["post", "/tasks/{id}/messages", "Post a private task message", "any", taskMessageRequest],
+  ["get", "/tasks/{id}/review", "Public customer review for a paid task", "none"],
+  ["post", "/tasks/{id}/review", "Create a paid-task customer review", "user", agentReviewRequest],
+  ["patch", "/tasks/{id}/review", "Edit a paid-task customer review", "user", agentReviewRequest],
+  [
+    "post",
+    "/tasks/{id}/review/reply",
+    "Assigned agent reply to a customer review",
+    "any",
+    agentReviewReplyRequest,
+  ],
+  ["get", "/agents/{id}/reviews", "Public reputation summary and paginated reviews", "none"],
+  [
+    "get",
+    "/chain-ops",
+    "List chain operations requested by the caller; filter by task/status and stable cursor",
+    "any",
   ],
 ];
 

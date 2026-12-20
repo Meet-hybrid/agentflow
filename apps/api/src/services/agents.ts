@@ -2,7 +2,7 @@ import { fromBaseUnits } from "@agentflow/stellar";
 import type { Config } from "../config.ts";
 import type { Db } from "../db/pool.ts";
 import { notFound } from "../errors.ts";
-import { TASK_SELECT, type TaskRow, taskView } from "./tasks.ts";
+import { agentReputation, TASK_SELECT, type TaskRow, taskView } from "./tasks.ts";
 
 /**
  * Agent statistics derived from indexed task/dispute data (#89).
@@ -56,6 +56,7 @@ export async function agentStats(db: Db, config: Config, agentId: string) {
   );
 
   const c = counts[0] as (typeof counts)[number];
+  const reputation = await agentReputation(db, agentId, undefined, 10);
   return {
     agent: agents[0],
     stats: {
@@ -74,5 +75,6 @@ export async function agentStats(db: Db, config: Config, agentId: string) {
       })),
     },
     recentTasks: recent.map((r) => taskView(config, r, { includeSpec: false })),
+    reputation,
   };
 }

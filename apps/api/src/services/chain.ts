@@ -34,7 +34,7 @@ import type { Principal } from "../auth.ts";
 import type { Config } from "../config.ts";
 import { type Db, isUniqueViolation, type Tx, withTx } from "../db/pool.ts";
 import { ApiError, badRequest, conflict, forbidden, notFound, unavailable } from "../errors.ts";
-import { getTask, lockTask, recordEvent, roleOn, type TaskRow } from "./tasks.ts";
+import { getTask, lockTask, notify, recordEvent, roleOn, type TaskRow } from "./tasks.ts";
 
 /** What the API needs from the network; implemented by EscrowClient. */
 export interface ChainGateway {
@@ -60,6 +60,7 @@ export interface ChainOpRow {
   max_time: Date;
   from_status: TaskStatus;
   pending_status: TaskStatus | null;
+  created_at: Date;
   error: string | null;
   ledger: number | null;
 }
@@ -192,7 +193,7 @@ async function plan(
         action,
         role,
         signer: by,
-        params: { reason: req.reason },
+        params: { reason: req.reason, arbiter: config.ARBITER_ADDRESS },
         call: { fn: "dispute", taskId, by },
       };
     }
@@ -292,10 +293,54 @@ export async function prepareOp(
 }
 
 export async function getOp(db: Db, who: Principal, opId: string) {
-  const { rows } = await db.query<ChainOpRow>("select * from chain_ops where id = $1", [opId]);
+  const { rows } = await db.query<ChainOpRow>(
+    "select * from chain_ops where id = $1 and requested_by_type = $2 and requested_by_id = $3",
+    [opId, who.kind, who.id],
+  );
   const op = rows[0];
-  if (!op || op.requested_by_id !== who.id) throw notFound("chain operation");
+  if (!op) throw notFound("chain operation");
   return op;
+}
+
+export async function listOps(
+  db: Db,
+  who: Principal,
+  query: { taskId?: string; status?: string[]; cursor?: string; limit: number },
+) {
+  const args: unknown[] = [];
+  const arg = (value: unknown) => {
+    args.push(value);
+    return `$${args.length}`;
+  };
+  const where = [`requested_by_type = ${arg(who.kind)}`, `requested_by_id = ${arg(who.id)}`];
+  if (query.taskId) where.push(`task_id = ${arg(query.taskId)}`);
+  if (query.status?.length) where.push(`status = any(${arg(query.status)}::text[])`);
+  if (query.cursor) {
+    let decoded: { createdAt: string; id: string };
+    try {
+      decoded = JSON.parse(Buffer.from(query.cursor, "base64url").toString("utf8"));
+    } catch {
+      throw badRequest("invalid cursor");
+    }
+    where.push(
+      `(created_at, id) < (${arg(decoded.createdAt)}::timestamptz, ${arg(decoded.id)}::uuid)`,
+    );
+  }
+  const { rows } = await db.query<ChainOpRow>(
+    `select * from chain_ops where ${where.join(" and ")}
+     order by created_at desc, id desc limit ${arg(query.limit + 1)}`,
+    args,
+  );
+  const hasMore = rows.length > query.limit;
+  const items = rows.slice(0, query.limit);
+  const last = items.at(-1);
+  const nextCursor =
+    hasMore && last
+      ? Buffer.from(
+          JSON.stringify({ createdAt: last.created_at.toISOString(), id: last.id }),
+        ).toString("base64url")
+      : null;
+  return { items: items.map(opView), nextCursor };
 }
 
 /** Accepts the signed transaction for a prepared op and sends it. */
@@ -313,7 +358,8 @@ export async function submitSigned(
       [opId],
     );
     const op = rows[0];
-    if (!op || op.requested_by_id !== who.id) throw notFound("chain operation");
+    if (!op || op.requested_by_id !== who.id || op.requested_by_type !== who.kind)
+      throw notFound("chain operation");
     if (op.status !== "prepared") {
       // Re-sending the same signed tx is harmless; report current state.
       if (op.signed_xdr === signedXdr) return op;
@@ -324,7 +370,8 @@ export async function submitSigned(
         "update chain_ops set status = 'expired', finished_at = now(), updated_at = now() where id = $1",
         [op.id],
       );
-      throw conflict("TX_EXPIRED", "the prepared transaction expired; prepare it again");
+      await notifyOperation(tx, op, "expired");
+      return null;
     }
     try {
       verifySigned(
@@ -372,6 +419,7 @@ export async function submitSigned(
     }
   });
 
+  if (!op) throw conflict("TX_EXPIRED", "the prepared transaction expired; prepare it again");
   if (op.status === "submitted") {
     const sent = await chain
       .send(signedXdr)
@@ -475,6 +523,7 @@ async function finishOp(
         op.from_status,
       ]);
     }
+    await notifyOperation(tx, op, result.status);
     await recordEvent(tx, {
       taskId: task.id,
       actor: { type: "chain" },
@@ -632,3 +681,51 @@ export async function syncTask(db: Db, chain: ChainGateway, taskId: string) {
 }
 
 export { ApiError };
+
+/** Resolve agent identities to their operators. Failure and expiry are system events. */
+export async function notifyOperation(
+  tx: Tx,
+  op: ChainOpRow,
+  outcome: "confirmed" | "failed" | "expired",
+) {
+  if (outcome === "confirmed" && (op.action === "fund" || op.action === "abandon")) return;
+  const { rows } = await tx.query(
+    `select t.client_id, a.operator_id, arb.id as arbiter_id,
+ case when o.requested_by_type='agent' then requester.operator_id else o.requested_by_id end as actor
+ from tasks t join chain_ops o on o.task_id=t.id
+ left join agents a on a.id=t.assigned_agent_id
+ left join agents requester on requester.id=o.requested_by_id
+ left join users arb on arb.stellar_address=o.params->>'arbiter'
+ where o.id=$1`,
+    [op.id],
+  );
+  const { client_id: client, operator_id: operator, arbiter_id: arbiter, actor } = rows[0];
+  if (outcome !== "confirmed")
+    return notify(
+      tx,
+      op.task_id,
+      outcome === "failed" ? "chain_failed" : "chain_expired",
+      op.id,
+      [actor],
+      null,
+    );
+  const send = (type: Parameters<typeof notify>[2], ...users: string[]) =>
+    notify(tx, op.task_id, type, op.id, users, actor);
+  switch (op.action) {
+    case "accept_application":
+      return send("assignment", operator);
+    case "submit":
+      return send("submission", client);
+    case "reject":
+      return send("rejection", operator);
+    case "approve":
+    case "claim":
+      return send("payment", client, operator);
+    case "refund":
+      return send("refund", client, operator);
+    case "dispute":
+      return send("dispute_opened", client, operator, arbiter);
+    case "resolve":
+      return send("dispute_resolved", client, operator);
+  }
+}
