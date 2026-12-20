@@ -198,9 +198,12 @@ export function buildApp({ config, db, chain }: AppDeps) {
     exposedHeaders: ["content-disposition", "content-length"],
   });
   app.register(rateLimit, {
-    max: 300,
-    timeWindow: "1 minute",
-    keyGenerator: (req) => req.headers.authorization?.slice(7, 40) ?? req.ip,
+    max: (req) =>
+      ["GET", "HEAD", "OPTIONS"].includes(req.method)
+        ? config.RATE_LIMIT_READ_IP_MAX
+        : config.RATE_LIMIT_WRITE_IP_MAX,
+    timeWindow: config.RATE_LIMIT_WINDOW_MS,
+    keyGenerator: (req) => req.ip,
   });
 
   app.decorateRequest("principal", null);
@@ -209,6 +212,38 @@ export function buildApp({ config, db, chain }: AppDeps) {
     if (req.principal?.kind === "agent") {
       const scope = requiredScope(req.method, req.routeOptions.url ?? "");
       if (scope && !req.principal.scopes.includes(scope)) throw forbidden(`missing scope ${scope}`);
+    }
+  });
+
+  type RateBucket = { count: number; resetAt: number };
+  const accountBuckets = new Map<string, RateBucket>();
+  let accountRequests = 0;
+  app.addHook("onRequest", async (req, reply) => {
+    const principal = req.principal;
+    if (!principal) return;
+    const read = ["GET", "HEAD", "OPTIONS"].includes(req.method);
+    const limit = read
+      ? config.RATE_LIMIT_READ_ACCOUNT_MAX
+      : config.RATE_LIMIT_WRITE_ACCOUNT_MAX;
+    const now = Date.now();
+    const key = `${principal.kind}:${principal.id}:${read ? "read" : "write"}`;
+    let bucket = accountBuckets.get(key);
+    if (!bucket || bucket.resetAt <= now) {
+      bucket = { count: 0, resetAt: now + config.RATE_LIMIT_WINDOW_MS };
+      accountBuckets.set(key, bucket);
+    }
+    if (bucket.count >= limit) {
+      const retryAfter = Math.max(1, Math.ceil((bucket.resetAt - now) / 1000));
+      reply.header("retry-after", String(retryAfter));
+      return reply.status(429).send({
+        error: { code: "RATE_LIMITED", message: "account rate limit exceeded" },
+      });
+    }
+    bucket.count++;
+    if (++accountRequests % 256 === 0) {
+      for (const [bucketKey, value] of accountBuckets) {
+        if (value.resetAt <= now) accountBuckets.delete(bucketKey);
+      }
     }
   });
 
