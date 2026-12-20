@@ -45,6 +45,15 @@ describe("marketplace filters (#86)", () => {
     expect(f.search).toBe("csv report");
     expect(marketplaceQuery(f).get("search")).toBe("csv report");
     expect(parseMarketplaceFilters(new URLSearchParams("search=")).search).toBeUndefined();
+  it("keeps a non-default sort in the URL query", () => {
+    const f = parseMarketplaceFilters(new URLSearchParams("sort=reward_desc"));
+    expect(f.sort).toBe("reward_desc");
+    expect(marketplaceQuery(f).get("sort")).toBe("reward_desc");
+    for (const qs of ["", "sort=newest", "sort=nope", "sort=toString"]) {
+      const parsed = parseMarketplaceFilters(new URLSearchParams(qs));
+      expect(parsed.sort, qs).toBeUndefined();
+      expect(marketplaceQuery(parsed).has("sort"), qs).toBe(false);
+    }
   });
   it("ignores unknown statuses and types", () => {
     const f = parseMarketplaceFilters(new URLSearchParams("status=bogus&taskType=nope"));

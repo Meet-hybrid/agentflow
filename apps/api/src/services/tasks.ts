@@ -13,6 +13,7 @@ import {
   runCsvAggregate,
   submissionDigest,
   type submissionRequest,
+  type TaskSort,
   type TaskStatus,
   type TaskType,
   type taskListQuery,
@@ -242,6 +243,15 @@ export async function createTask(
   });
 }
 
+const TASK_ORDER: Record<TaskSort, string> = {
+  newest: "t.created_at desc",
+  oldest: "t.created_at asc",
+  reward_desc: "t.amount desc",
+  reward_asc: "t.amount asc",
+  deadline_asc: "t.deadline asc",
+  deadline_desc: "t.deadline desc",
+};
+
 export async function listTasks(
   db: Db,
   config: Config,
@@ -286,6 +296,10 @@ export async function listTasks(
   }
   const { rows } = await db.query<TaskRow>(
     `${TASK_SELECT} where ${where.join(" and ")} order by ${order} limit ${arg(q.limit)}`,
+  // The id tiebreaker keeps the order stable when the sort keys are equal.
+  const order = [...(q.sort ?? (["newest"] as const)).map((s) => TASK_ORDER[s]), "t.id asc"];
+  const { rows } = await db.query<TaskRow>(
+    `${TASK_SELECT} where ${where.join(" and ")} order by ${order.join(", ")} limit ${arg(q.limit)}`,
     args,
   );
   return rows.map((r) => taskView(config, r, { includeSpec: false }));
