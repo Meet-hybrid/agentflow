@@ -54,6 +54,12 @@ import {
   unauthorized,
   unsupportedMediaType,
 } from "./errors.ts";
+import {
+  type AgentFlowMetrics,
+  defaultMetrics,
+  normalizeTraceId,
+  PROMETHEUS_CONTENT_TYPE,
+} from "./metrics.ts";
 import { openApiDocument } from "./openapi.ts";
 import { agentStats } from "./services/agents.ts";
 import { listArbiterDecisions } from "./services/arbiter.ts";
@@ -103,6 +109,7 @@ import {
 declare module "fastify" {
   interface FastifyRequest {
     principal: Principal | null;
+    traceId: string;
   }
 }
 
@@ -110,6 +117,8 @@ export interface AppDeps {
   config: Config;
   db: Db;
   chain: ChainGateway;
+  /** Optional Prometheus metrics registry (defaults to shared process registry). */
+  metrics?: AgentFlowMetrics;
 }
 
 function parse<S extends z.ZodType>(schema: S, value: unknown): z.infer<S> {
@@ -125,7 +134,7 @@ function parse<S extends z.ZodType>(schema: S, value: unknown): z.infer<S> {
 
 const idParams = z.object({ id: uuid });
 
-export function buildApp({ config, db, chain }: AppDeps) {
+export function buildApp({ config, db, chain, metrics = defaultMetrics }: AppDeps) {
   const app = Fastify({
     logger:
       config.LOG_LEVEL === "silent"
@@ -133,6 +142,19 @@ export function buildApp({ config, db, chain }: AppDeps) {
         : { level: config.LOG_LEVEL, redact: ["req.headers.authorization", "req.headers.cookie"] },
     bodyLimit: 1024 * 1024,
     trustProxy: false,
+  });
+
+  app.addHook("onRequest", async (req, reply) => {
+    const rawTrace = req.headers["x-trace-id"];
+    req.traceId = normalizeTraceId(typeof rawTrace === "string" ? rawTrace : undefined);
+    reply.header("x-trace-id", req.traceId);
+    req.log = req.log.child({ traceId: req.traceId });
+  });
+
+  app.addHook("onResponse", async (req, reply) => {
+    const route = req.routeOptions?.url ?? req.url.split("?")[0] ?? "unknown";
+    const statusClass = `${Math.floor(reply.statusCode / 100)}xx`;
+    metrics.httpRequests.inc({ method: req.method, route, status_class: statusClass });
   });
 
   const sep10: Sep10Config = {
@@ -276,6 +298,11 @@ export function buildApp({ config, db, chain }: AppDeps) {
   }));
 
   app.get("/openapi.json", async () => openApiDocument(config));
+
+  app.get("/metrics", async (_req, reply) => {
+    reply.header("content-type", PROMETHEUS_CONTENT_TYPE);
+    return metrics.render();
+  });
 
   // ----- Auth -----------------------------------------------------------------
 

@@ -8,6 +8,13 @@
 import type { EscrowClient } from "@agentflow/stellar";
 import type { FastifyBaseLogger } from "fastify";
 import { type Db, withTx } from "./db/pool.ts";
+import {
+  type AgentFlowMetrics,
+  createSpanId,
+  createTraceId,
+  defaultMetrics,
+  withTraceLog,
+} from "./metrics.ts";
 import { recordArbiterDecision } from "./services/arbiter.ts";
 import {
   type ChainGateway,
@@ -25,29 +32,52 @@ export interface WorkerDeps {
   /** Configured arbiter; Resolved events are recorded against this address. */
   arbiterAddress?: string;
   log: Pick<FastifyBaseLogger, "info" | "warn" | "error">;
+  /** Optional Prometheus metrics collector (defaults to process-wide registry). */
+  metrics?: AgentFlowMetrics;
+  /** Optional correlation trace ID propagated into worker logs. */
+  traceId?: string;
 }
 
-export async function pollSubmittedOps({ db, chain, log }: WorkerDeps) {
+export async function pollSubmittedOps({
+  db,
+  chain,
+  log,
+  metrics = defaultMetrics,
+  traceId,
+}: WorkerDeps) {
+  const started = performance.now();
+  const tlog = withTraceLog(log, {
+    traceId: traceId ?? createTraceId(),
+    spanId: createSpanId(),
+    stage: "poll_ops",
+  });
   const { rows } = await db.query<ChainOpRow>(
     "select * from chain_ops where status = 'submitted' order by submitted_at limit 50",
   );
+  metrics.workerQueueDepth.set(rows.length, { queue: "submitted_ops" });
   let finished = 0;
   for (const op of rows) {
     // One op's failure (e.g. a DB error finalising it) must not starve the
     // rest of the batch; it stays submitted and is retried next pass.
     try {
-      if (await pollOp(db, chain, op, log)) finished++;
+      if (await pollOp(db, chain, op, tlog, metrics)) finished++;
     } catch (e) {
-      log.warn({ opId: op.id, err: String(e) }, "poll failed");
+      metrics.workerCycles.inc({ phase: "poll_ops", outcome: "error" });
+      tlog.warn({ opId: op.id, err: String(e) }, "poll failed");
     }
   }
+  const durationSec = (performance.now() - started) / 1000;
+  metrics.reconcileDurationSeconds.observe(durationSec, { phase: "poll_ops" });
+  metrics.workerCycles.inc({ phase: "poll_ops", outcome: "ok" });
   return { checked: rows.length, finished };
 }
 
-export async function expirePreparedOps({ db }: WorkerDeps) {
+export async function expirePreparedOps({ db, metrics = defaultMetrics }: WorkerDeps) {
+  const started = performance.now();
   const { rows } = await db.query<ChainOpRow>(
     "select * from chain_ops where status = 'prepared' and max_time < now()",
   );
+  metrics.workerQueueDepth.set(rows.length, { queue: "prepared_expired_ops" });
   let expired = 0;
   for (const op of rows) {
     await withTx(db, async (tx) => {
@@ -63,14 +93,28 @@ export async function expirePreparedOps({ db }: WorkerDeps) {
           detail: { opId: op.id, txHash: op.tx_hash },
         });
         await notifyOperation(tx, op, "expired");
+        metrics.txSubmissions.inc({ action: op.action, outcome: "expired" });
         expired++;
       }
     });
   }
+  metrics.reconcileDurationSeconds.observe((performance.now() - started) / 1000, {
+    phase: "expire_ops",
+  });
+  metrics.workerCycles.inc({ phase: "expire_ops", outcome: "ok" });
   return expired;
 }
 
-export async function reconcileTasks({ db, chain, log }: WorkerDeps, staleSeconds = 60) {
+export async function reconcileTasks(
+  { db, chain, log, metrics = defaultMetrics, traceId }: WorkerDeps,
+  staleSeconds = 60,
+) {
+  const started = performance.now();
+  const tlog = withTraceLog(log, {
+    traceId: traceId ?? createTraceId(),
+    spanId: createSpanId(),
+    stage: "reconcile",
+  });
   const { rows } = await db.query<{ id: string }>(
     `select id from tasks
      where status not in ('paid', 'resolved', 'refunded', 'cancelled')
@@ -78,16 +122,36 @@ export async function reconcileTasks({ db, chain, log }: WorkerDeps, staleSecond
      order by last_synced_at nulls first limit 25`,
     [staleSeconds],
   );
+  metrics.workerQueueDepth.set(rows.length, { queue: "stale_tasks" });
   for (const { id } of rows) {
-    await syncTask(db, chain, id).catch((e: unknown) =>
-      log.warn({ taskId: id, err: String(e) }, "sync failed"),
-    );
+    await syncTask(db, chain, id).catch((e: unknown) => {
+      metrics.workerCycles.inc({ phase: "reconcile_tasks", outcome: "error" });
+      tlog.warn({ taskId: id, err: String(e) }, "sync failed");
+    });
   }
+  const durationSec = (performance.now() - started) / 1000;
+  metrics.reconcileDurationSeconds.observe(durationSec, { phase: "reconcile_tasks" });
+  metrics.workerCycles.inc({ phase: "reconcile_tasks", outcome: "ok" });
+  metrics.taskLifecycleSpans.inc({ stage: "reconcile", outcome: "ok" });
   return rows.length;
 }
 
-export async function indexEvents({ db, chain, events, log, arbiterAddress }: WorkerDeps) {
+export async function indexEvents({
+  db,
+  chain,
+  events,
+  log,
+  arbiterAddress,
+  metrics = defaultMetrics,
+  traceId,
+}: WorkerDeps) {
   if (!events) return 0;
+  const started = performance.now();
+  const tlog = withTraceLog(log, {
+    traceId: traceId ?? createTraceId(),
+    spanId: createSpanId(),
+    stage: "index_events",
+  });
   const { rows } = await db.query<{ cursor: string | null; ledger: number | null }>(
     "select cursor, ledger from indexer_state where key = 'escrow'",
   );
@@ -101,7 +165,8 @@ export async function indexEvents({ db, chain, events, log, arbiterAddress }: Wo
   } catch (e) {
     // The cursor may have fallen out of the RPC retention window; restart near
     // the tip. Periodic reconciliation covers anything skipped.
-    log.warn({ err: String(e) }, "event fetch failed; resetting cursor");
+    metrics.workerCycles.inc({ phase: "index_events", outcome: "error" });
+    tlog.warn({ err: String(e) }, "event fetch failed; resetting cursor");
     await db.query("delete from indexer_state where key = 'escrow'");
     return 0;
   }
@@ -124,6 +189,12 @@ export async function indexEvents({ db, chain, events, log, arbiterAddress }: Wo
       [page.cursor, page.latestLedger],
     );
   });
+  if (state?.ledger !== null && state?.ledger !== undefined && page.latestLedger >= state.ledger) {
+    // Approximate Stellar 5s ledger close time for reconciliation lag gauge.
+    metrics.reconcileLagSeconds.set(Math.max(0, (page.latestLedger - state.ledger) * 5));
+  } else {
+    metrics.reconcileLagSeconds.set(0);
+  }
   for (const onchainId of touched) {
     const { rows: tasks } = await db.query<{ id: string }>(
       "select id from tasks where onchain_id = $1",
@@ -131,21 +202,37 @@ export async function indexEvents({ db, chain, events, log, arbiterAddress }: Wo
     );
     for (const t of tasks) await syncTask(db, chain, t.id).catch(() => {});
   }
+  metrics.reconcileDurationSeconds.observe((performance.now() - started) / 1000, {
+    phase: "index_events",
+  });
+  metrics.workerCycles.inc({ phase: "index_events", outcome: "ok" });
   return page.events.length;
 }
 
 export function startWorker(deps: WorkerDeps, intervalMs = 4000) {
+  const metrics = deps.metrics ?? defaultMetrics;
+  metrics.workerRestarts.inc();
   let stopped = false;
   let tick = 0;
   const loop = async () => {
     while (!stopped) {
+      const traceId = createTraceId();
+      const iterationDeps: WorkerDeps = { ...deps, metrics, traceId };
+      const tlog = withTraceLog(deps.log, {
+        traceId,
+        spanId: createSpanId(),
+        stage: "reconcile",
+      });
       try {
-        await pollSubmittedOps(deps);
-        await expirePreparedOps(deps);
-        if (tick % 3 === 0) await indexEvents(deps);
-        if (tick % 5 === 0) await reconcileTasks(deps);
+        await pollSubmittedOps(iterationDeps);
+        await expirePreparedOps(iterationDeps);
+        if (tick % 3 === 0) await indexEvents(iterationDeps);
+        if (tick % 5 === 0) await reconcileTasks(iterationDeps);
+        metrics.workerCycles.inc({ phase: "iteration", outcome: "ok" });
       } catch (e) {
-        deps.log.error({ err: String(e) }, "worker iteration failed");
+        metrics.workerCycles.inc({ phase: "iteration", outcome: "error" });
+        metrics.workerRestarts.inc();
+        tlog.error({ err: String(e) }, "worker iteration failed");
       }
       tick++;
       await new Promise((r) => setTimeout(r, intervalMs));

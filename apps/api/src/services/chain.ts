@@ -34,6 +34,7 @@ import type { Principal } from "../auth.ts";
 import type { Config } from "../config.ts";
 import { type Db, isUniqueViolation, type Tx, withTx } from "../db/pool.ts";
 import { ApiError, badRequest, conflict, forbidden, notFound, unavailable } from "../errors.ts";
+import { type AgentFlowMetrics, defaultMetrics } from "../metrics.ts";
 import { getTask, lockTask, notify, recordEvent, roleOn, type TaskRow } from "./tasks.ts";
 
 /** What the API needs from the network; implemented by EscrowClient. */
@@ -458,6 +459,7 @@ export async function pollOp(
   chain: ChainGateway,
   op: ChainOpRow,
   log?: PollLog,
+  metrics: AgentFlowMetrics = defaultMetrics,
 ): Promise<boolean> {
   let outcome: TxOutcome;
   try {
@@ -468,22 +470,37 @@ export async function pollOp(
     return false;
   }
   if (outcome.status === "success") {
-    return finishOp(db, chain, op.id, { status: "confirmed", ledger: outcome.ledger });
+    const finished = await finishOp(db, chain, op.id, {
+      status: "confirmed",
+      ledger: outcome.ledger,
+    });
+    if (finished) {
+      metrics.txSubmissions.inc({ action: op.action, outcome: "confirmed" });
+      metrics.taskLifecycleSpans.inc({ stage: "confirm", outcome: "ok" });
+    }
+    return finished;
   }
   if (outcome.status === "failed") {
-    return finishOp(db, chain, op.id, {
+    const finished = await finishOp(db, chain, op.id, {
       status: "failed",
       ledger: outcome.ledger,
       error: outcome.detail,
     });
+    if (finished) {
+      metrics.txSubmissions.inc({ action: op.action, outcome: "failed" });
+      metrics.taskLifecycleSpans.inc({ stage: "confirm", outcome: "error" });
+    }
+    return finished;
   }
   // NOT_FOUND: once the network has closed a ledger past the tx's max time,
   // the tx can never be included.
   if (outcome.latestLedgerCloseTime > Math.floor(op.max_time.getTime() / 1000)) {
-    return finishOp(db, chain, op.id, {
+    const finished = await finishOp(db, chain, op.id, {
       status: "expired",
       error: "not included before its time bounds",
     });
+    if (finished) metrics.txSubmissions.inc({ action: op.action, outcome: "expired" });
+    return finished;
   }
   if (op.signed_xdr) {
     await chain

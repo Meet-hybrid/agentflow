@@ -13,6 +13,13 @@ import type { OnchainTask } from "@agentflow/shared";
 import { statusFromChain } from "@agentflow/shared";
 import type { EscrowClient } from "@agentflow/stellar";
 import type { Db } from "./db/pool.ts";
+import {
+  type AgentFlowMetrics,
+  createSpanId,
+  createTraceId,
+  defaultMetrics,
+  withTraceLog,
+} from "./metrics.ts";
 import type { ChainGateway } from "./services/chain.ts";
 import { syncTask } from "./services/chain.ts";
 
@@ -25,6 +32,8 @@ export interface ReconcileDeps {
     warn(obj: unknown, msg?: string): void;
     error(obj: unknown, msg?: string): void;
   };
+  metrics?: AgentFlowMetrics;
+  traceId?: string;
 }
 
 export interface Difference {
@@ -64,11 +73,18 @@ export async function reconcile(
   deps: ReconcileDeps,
   opts: { startLedger?: number; fix?: boolean } = {},
 ): Promise<ReconcileResult> {
-  const { db, chain, events: escrowEvents, log } = deps;
+  const { db, chain, events: escrowEvents, metrics = defaultMetrics } = deps;
+  const started = performance.now();
+  const log = withTraceLog(deps.log, {
+    traceId: deps.traceId ?? createTraceId(),
+    spanId: createSpanId(),
+    stage: "reconcile",
+  });
   const fix = opts.fix ?? false;
 
   const latestLedger = await escrowEvents.latestLedger();
   const startLedger = opts.startLedger ?? Math.max(1, latestLedger - 1000);
+  metrics.reconcileLagSeconds.set(Math.max(0, (latestLedger - startLedger) * 5));
 
   log.info({ startLedger, latestLedger, fix }, "reconcile: starting");
 
@@ -119,6 +135,7 @@ export async function reconcile(
         dbValue: null,
         chainValue: "present",
       });
+      metrics.reconcileDifferences.inc({ field: "missing" });
       log.warn({ onchainId }, "reconcile: task on-chain but not in database");
       continue;
     }
@@ -150,6 +167,7 @@ export async function reconcile(
         dbValue: row.status,
         chainValue: expectedStatus,
       });
+      metrics.reconcileDifferences.inc({ field: "status" });
       log.warn(
         { taskId: row.id, onchainId, dbStatus: row.status, chainStatus: expectedStatus },
         "reconcile: status mismatch",
@@ -165,6 +183,7 @@ export async function reconcile(
         dbValue: row.amount,
         chainValue: onchain.amount.toString(),
       });
+      metrics.reconcileDifferences.inc({ field: "amount" });
       log.warn(
         { taskId: row.id, onchainId, dbAmount: row.amount, chainAmount: onchain.amount.toString() },
         "reconcile: amount mismatch",
@@ -180,6 +199,7 @@ export async function reconcile(
         dbValue: row.rejections,
         chainValue: onchain.rejections,
       });
+      metrics.reconcileDifferences.inc({ field: "rejections" });
       log.warn(
         {
           taskId: row.id,
@@ -212,6 +232,20 @@ export async function reconcile(
     fixed,
   };
 
-  log.info(result, "reconcile: done");
+  const durationSec = (performance.now() - started) / 1000;
+  metrics.reconcileDurationSeconds.observe(durationSec, { phase: "reconcile_replay" });
+  metrics.taskLifecycleSpans.inc({ stage: "reconcile", outcome: "ok" });
+  log.info(
+    {
+      startLedger: result.startLedger,
+      latestLedger: result.latestLedger,
+      eventsScanned: result.eventsScanned,
+      tasksChecked: result.tasksChecked,
+      differences: result.differences.length,
+      fixed: result.fixed,
+      durationMs: Math.round(durationSec * 1000),
+    },
+    "reconcile: done",
+  );
   return result;
 }
