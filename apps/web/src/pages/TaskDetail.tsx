@@ -6,6 +6,7 @@ import {
   Empty,
   ErrorBox,
   ExplorerLink,
+  FieldError,
   fmtDate,
   Loading,
   StatusBadge,
@@ -104,6 +105,17 @@ export function TaskDetail() {
     return () => clearInterval(t);
   }, [status, history.reload]);
 
+  // Announce task status changes caused by polling or actions.
+  const [statusAnnouncement, setStatusAnnouncement] = useState("");
+  const previousStatus = useRef<string | undefined>(undefined);
+  useEffect(() => {
+    if (!status) return;
+    if (previousStatus.current && previousStatus.current !== status) {
+      setStatusAnnouncement(`Task status changed to ${status.replaceAll("_", " ")}.`);
+    }
+    previousStatus.current = status;
+  }, [status]);
+
   if (history.loading && !history.data) return <Loading what="Loading task" />;
   if (history.error && !history.data) return <ErrorBox message={history.error} />;
   if (!history.data || !config) return null;
@@ -112,6 +124,10 @@ export function TaskDetail() {
 
   return (
     <article className="task">
+      <p className="sr-only" role="status" aria-live="polite" aria-atomic="true">
+        {statusAnnouncement}
+      </p>
+      {history.error && <ErrorBox message={history.error} autoFocus={false} />}
       <header className="task-head">
         <div>
           <h1>{task.title}</h1>
@@ -245,8 +261,12 @@ function Actions({
     useCallback(() => void reload(), [reload]),
   );
   const [reason, setReason] = useState("");
+  const [reasonError, setReasonError] = useState<string | null>(null);
   const [bps, setBps] = useState(5000);
   const reasonRef = useRef<HTMLTextAreaElement>(null);
+  const rulingRef = useRef<HTMLTextAreaElement>(null);
+  const reasonErrorId = `${uid}-reason-error`;
+  const rulingErrorId = `${uid}-ruling-error`;
 
   const apps = useAsync(
     () =>
@@ -258,12 +278,19 @@ function Actions({
   const pastDeadline = Date.now() > new Date(task.deadline).getTime();
   const s = task.status;
 
-  /** Validates reason is present before running fn; otherwise focuses textarea. */
-  const needReason = (fn: () => void) => () => {
+  /** Validates the reason/ruling is present before running fn; otherwise focuses the field. */
+  const needReason = (field: "reason" | "ruling", fn: () => void) => () => {
     if (!reason.trim()) {
-      reasonRef.current?.focus();
+      setReasonError(
+        field === "ruling"
+          ? "Enter a ruling before resolving the dispute."
+          : "Enter a reason before rejecting or disputing.",
+      );
+      if (field === "ruling") rulingRef.current?.focus();
+      else reasonRef.current?.focus();
       return;
     }
+    setReasonError(null);
     fn();
   };
 
@@ -362,21 +389,28 @@ function Actions({
               id={reasonId}
               ref={reasonRef}
               value={reason}
-              onChange={(e) => setReason(e.target.value)}
+              onChange={(e) => {
+                setReason(e.target.value);
+                setReasonError(null);
+              }}
               rows={2}
               maxLength={2000}
               aria-required="true"
-              aria-describedby={`${uid}-reason-hint`}
+              aria-invalid={reasonError ? true : undefined}
+              aria-describedby={
+                reasonError ? `${uid}-reason-hint ${reasonErrorId}` : `${uid}-reason-hint`
+              }
             />
             <span id={`${uid}-reason-hint`} className="sr-only">
               Enter a reason before clicking reject or dispute.
             </span>
+            <FieldError id={reasonErrorId}>{reasonError}</FieldError>
             <div className="btns">
               {role === "client" && ["submitted", "under_review"].includes(s) && (
                 <button
                   type="button"
                   className="ghost"
-                  onClick={needReason(() => op.run({ action: "reject", reason }))}
+                  onClick={needReason("reason", () => op.run({ action: "reject", reason }))}
                   disabled={op.busy}
                 >
                   Reject submission
@@ -385,7 +419,7 @@ function Actions({
               <button
                 type="button"
                 className="ghost danger"
-                onClick={needReason(() => op.run({ action: "dispute", reason }))}
+                onClick={needReason("reason", () => op.run({ action: "dispute", reason }))}
                 disabled={op.busy}
               >
                 Open dispute
@@ -426,14 +460,23 @@ function Actions({
           <label htmlFor={rulingId}>Ruling</label>
           <textarea
             id={rulingId}
+            ref={rulingRef}
             value={reason}
-            onChange={(e) => setReason(e.target.value)}
+            onChange={(e) => {
+              setReason(e.target.value);
+              setReasonError(null);
+            }}
             rows={2}
             aria-required="true"
+            aria-invalid={reasonError ? true : undefined}
+            aria-describedby={reasonError ? rulingErrorId : undefined}
           />
+          <FieldError id={rulingErrorId}>{reasonError}</FieldError>
           <button
             type="button"
-            onClick={needReason(() => op.run({ action: "resolve", payeeBps: bps, reason }))}
+            onClick={needReason("ruling", () =>
+              op.run({ action: "resolve", payeeBps: bps, reason }),
+            )}
             disabled={op.busy}
           >
             Resolve dispute

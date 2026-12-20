@@ -42,32 +42,48 @@ export function Loading({ what = "Loading" }: { what?: string }) {
  *
  * Accepts an optional forwarded ref so callers can hold a reference.
  */
-export const ErrorBox = forwardRef<HTMLDivElement, { message: string; id?: string }>(
-  function ErrorBox({ message, id }, ref) {
-    const innerRef = useRef<HTMLDivElement>(null);
-    // Resolve the actual DOM node from either the forwarded ref or our own.
-    useEffect(() => {
-      const node = ref !== null && typeof ref === "object" ? ref.current : innerRef.current;
-      node?.focus();
-      // Re-run when the error box mounts or the forwarded ref target changes.
-      // message is intentionally omitted: a new ErrorBox is mounted for each
-      // new error, so this effect fires naturally on every new message.
-    }, [ref]);
-    return (
-      <div
-        id={id}
-        ref={ref ?? innerRef}
-        className="alert error"
-        // assertive so the message interrupts the user immediately.
-        role="alert"
-        aria-live="assertive"
-        tabIndex={-1}
-      >
-        {message}
-      </div>
-    );
-  },
-);
+export const ErrorBox = forwardRef<
+  HTMLDivElement,
+  { message: string; id?: string; autoFocus?: boolean }
+>(function ErrorBox({ message, id, autoFocus = true }, ref) {
+  const innerRef = useRef<HTMLDivElement>(null);
+  const setRef = useCallback(
+    (node: HTMLDivElement | null) => {
+      innerRef.current = node;
+      if (typeof ref === "function") ref(node);
+      else if (ref) ref.current = node;
+    },
+    [ref],
+  );
+  // Announce and focus every new error message.
+  useEffect(() => {
+    if (!autoFocus || !message) return;
+    innerRef.current?.focus();
+  }, [message, autoFocus]);
+  return (
+    <div
+      id={id}
+      ref={setRef}
+      className="alert error"
+      // assertive so the message interrupts the user immediately.
+      role="alert"
+      aria-live="assertive"
+      tabIndex={-1}
+    >
+      {message}
+    </div>
+  );
+});
+
+/** Inline field error. Mounted next to the control and linked via aria-describedby. */
+export function FieldError({ id, children }: { id: string; children?: ReactNode }) {
+  if (!children) return null;
+  return (
+    <span id={id} className="error-text small" role="alert" aria-live="assertive">
+      {children}
+    </span>
+  );
+}
 
 export function Empty({ children }: { children: ReactNode }) {
   return <div className="empty">{children}</div>;
@@ -138,25 +154,43 @@ export function TxProgress({
   txHash?: string;
   network: string;
 }) {
-  if (step === "idle") return null;
   const isError = step === "failed";
   const isSuccess = step === "confirmed";
+  const message = isError ? (error ?? "Transaction failed.") : STEP_TEXT[step];
+  const showTx = txHash && step !== "idle" && step !== "preparing" && step !== "signing";
   return (
-    <div
-      className={`alert ${isError ? "error" : isSuccess ? "success" : "info"}`}
-      // assertive for errors (user must know immediately); polite for in-progress updates.
-      role={isError ? "alert" : "status"}
-      aria-live={isError ? "assertive" : "polite"}
-      aria-atomic="true"
-    >
-      {isError ? error : STEP_TEXT[step]}
-      {txHash && step !== "preparing" && step !== "signing" && (
-        <>
-          {" "}
-          Transaction <ExplorerLink kind="tx" id={txHash} network={network} />
-        </>
-      )}
-    </div>
+    <>
+      {/* Polite live region stays mounted so step updates are always announced. */}
+      <div
+        className={`alert ${isSuccess ? "success" : "info"}${isError || !message ? " sr-only" : ""}`}
+        role="status"
+        aria-live="polite"
+        aria-atomic="true"
+      >
+        {!isError && message}
+        {!isError && showTx && (
+          <>
+            {" "}
+            Transaction <ExplorerLink kind="tx" id={txHash} network={network} />
+          </>
+        )}
+      </div>
+      {/* Assertive live region stays mounted so failures interrupt the user. */}
+      <div
+        className={`alert error${isError ? "" : " sr-only"}`}
+        role="alert"
+        aria-live="assertive"
+        aria-atomic="true"
+      >
+        {isError && message}
+        {isError && showTx && (
+          <>
+            {" "}
+            Transaction <ExplorerLink kind="tx" id={txHash} network={network} />
+          </>
+        )}
+      </div>
+    </>
   );
 }
 

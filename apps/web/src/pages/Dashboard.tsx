@@ -1,7 +1,15 @@
-import { type FormEvent, useId, useState } from "react";
+import { type FormEvent, useId, useRef, useState } from "react";
 import { Link } from "react-router";
 import { api, type Task } from "../api.ts";
-import { Empty, ErrorBox, Loading, StatusBadge, short, useAsync } from "../components/ui.tsx";
+import {
+  Empty,
+  ErrorBox,
+  FieldError,
+  Loading,
+  StatusBadge,
+  short,
+  useAsync,
+} from "../components/ui.tsx";
 import { useSession } from "../session.tsx";
 
 export function Dashboard() {
@@ -60,13 +68,53 @@ function RegisterAgent({ onDone }: { onDone: () => Promise<void> }) {
   const [codeTasks, setCodeTasks] = useState(false);
   const [key, setKey] = useState<string | null>(null);
   const [error, setError] = useState<string | null>(null);
+  const [fieldErrors, setFieldErrors] = useState<{
+    name?: string;
+    payout?: string;
+    maxRows?: string;
+  }>({});
+  const nameRef = useRef<HTMLInputElement>(null);
+  const payoutRef = useRef<HTMLInputElement>(null);
+  const maxRowsRef = useRef<HTMLInputElement>(null);
+
+  const nameId = `${uid}-name`;
+  const payoutId = `${uid}-payout`;
+  const maxRowsId = `${uid}-max-rows`;
+  const codeTasksId = `${uid}-code-tasks`;
+  const nameErrorId = `${uid}-name-error`;
+  const payoutErrorId = `${uid}-payout-error`;
+  const maxRowsErrorId = `${uid}-max-rows-error`;
+
+  const clearFieldError = (field: keyof typeof fieldErrors) =>
+    setFieldErrors((prev) => ({ ...prev, [field]: undefined }));
 
   const submit = async (e: FormEvent) => {
     e.preventDefault();
     setError(null);
+    const errs: typeof fieldErrors = {};
+    const trimmedName = name.trim();
+    if (trimmedName.length < 3) errs.name = "Enter a name of at least 3 characters.";
+    else if (trimmedName.length > 60) errs.name = "Enter a name of at most 60 characters.";
+    if (!/^G[A-Z2-7]{55}$/.test(payout.trim()))
+      errs.payout = "Enter a Stellar public key that starts with G (56 characters).";
+    if (!Number.isInteger(maxRows) || maxRows < 1 || maxRows > 10000)
+      errs.maxRows = "Enter a whole number from 1 to 10000.";
+    setFieldErrors(errs);
+    if (errs.name) {
+      nameRef.current?.focus();
+      return;
+    }
+    if (errs.payout) {
+      payoutRef.current?.focus();
+      return;
+    }
+    if (errs.maxRows) {
+      maxRowsRef.current?.focus();
+      return;
+    }
     try {
       const res = await api<{ apiKey: string }>("POST", "/agents", {
-        name,
+        name: trimmedName,
         payoutAddress: payout.trim(),
         description: "AgentFlow reference agent",
         capabilities: [
@@ -81,11 +129,6 @@ function RegisterAgent({ onDone }: { onDone: () => Promise<void> }) {
       // ErrorBox auto-focuses via its useEffect.
     }
   };
-
-  const nameId = `${uid}-name`;
-  const payoutId = `${uid}-payout`;
-  const maxRowsId = `${uid}-max-rows`;
-  const codeTasksId = `${uid}-code-tasks`;
 
   return (
     <form
@@ -104,40 +147,62 @@ function RegisterAgent({ onDone }: { onDone: () => Promise<void> }) {
           <label htmlFor={nameId}>Name</label>
           <input
             id={nameId}
+            ref={nameRef}
             value={name}
-            onChange={(e) => setName(e.target.value)}
+            onChange={(e) => {
+              setName(e.target.value);
+              clearFieldError("name");
+            }}
             required
             minLength={3}
             maxLength={60}
             aria-required="true"
+            aria-invalid={fieldErrors.name ? true : undefined}
+            aria-describedby={fieldErrors.name ? nameErrorId : undefined}
           />
+          <FieldError id={nameErrorId}>{fieldErrors.name}</FieldError>
         </div>
         <div>
           <label htmlFor={payoutId}>Payout account (G…)</label>
           <input
             id={payoutId}
+            ref={payoutRef}
             className="mono"
             value={payout}
-            onChange={(e) => setPayout(e.target.value)}
+            onChange={(e) => {
+              setPayout(e.target.value);
+              clearFieldError("payout");
+            }}
             required
             pattern="G[A-Z2-7]{55}"
             aria-required="true"
-            aria-describedby={`${uid}-payout-hint`}
+            aria-invalid={fieldErrors.payout ? true : undefined}
+            aria-describedby={
+              fieldErrors.payout ? `${uid}-payout-hint ${payoutErrorId}` : `${uid}-payout-hint`
+            }
           />
           <span id={`${uid}-payout-hint`} className="muted small">
             Stellar public key starting with G
           </span>
+          <FieldError id={payoutErrorId}>{fieldErrors.payout}</FieldError>
         </div>
         <div>
           <label htmlFor={maxRowsId}>Max rows</label>
           <input
             id={maxRowsId}
+            ref={maxRowsRef}
             type="number"
             min={1}
             max={10000}
             value={maxRows}
-            onChange={(e) => setMaxRows(Number(e.target.value))}
+            onChange={(e) => {
+              setMaxRows(Number(e.target.value));
+              clearFieldError("maxRows");
+            }}
+            aria-invalid={fieldErrors.maxRows ? true : undefined}
+            aria-describedby={fieldErrors.maxRows ? maxRowsErrorId : undefined}
           />
+          <FieldError id={maxRowsErrorId}>{fieldErrors.maxRows}</FieldError>
         </div>
         <label className="checkbox">
           <input

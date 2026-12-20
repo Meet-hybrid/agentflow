@@ -211,7 +211,12 @@ legend {
   gap: 0.8rem;
   align-items: end;
 }
-.row > label {
+.field {
+  display: grid;
+  gap: 0.3rem;
+}
+.row > label,
+.row > .field {
   flex: 1 1 160px;
 }
 .filters {
@@ -481,6 +486,23 @@ td {
 /* main landmark receives programmatic focus (tabIndex=-1); suppress ring. */
 main:focus {
   outline: none;
+}
+
+/* Modal dialog backdrop and panel. */
+.dialog-backdrop {
+  position: fixed;
+  inset: 0;
+  background: rgba(0, 0, 0, 0.45);
+  display: grid;
+  place-items: center;
+  padding: 1rem;
+  z-index: 1000;
+}
+.dialog {
+  width: min(100%, 480px);
+  max-height: 90vh;
+  overflow: auto;
+  margin: 0;
 }
 
 /* Filter fieldset used in Marketplace without the default fieldset chrome. */

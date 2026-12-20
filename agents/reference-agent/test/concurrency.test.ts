@@ -188,7 +188,9 @@ describe("reference agent: concurrency", () => {
           action: "accept_application",
           applicationId: apps.body.at(-1).id,
         });
-        await waitFor(async () => (await call(h, "GET", `/tasks/${id}`)).body.status === "assigned");
+        await waitFor(
+          async () => (await call(h, "GET", `/tasks/${id}`)).body.status === "assigned",
+        );
       }
     }
 
@@ -229,7 +231,9 @@ describe("reference agent: concurrency", () => {
           action: "accept_application",
           applicationId: apps.body.at(-1).id,
         });
-        await waitFor(async () => (await call(h, "GET", `/tasks/${id}`)).body.status === "assigned");
+        await waitFor(
+          async () => (await call(h, "GET", `/tasks/${id}`)).body.status === "assigned",
+        );
       }
     }
 
@@ -290,7 +294,9 @@ describe("reference agent: concurrency", () => {
       resolveDelay = r;
     });
     const realExecutors = (agent as unknown as { executors: Record<string, unknown> }).executors;
-    const orig = realExecutors["csv-aggregate"] as { execute: (...a: unknown[]) => Promise<unknown> };
+    const orig = realExecutors["csv-aggregate"] as {
+      execute: (...a: unknown[]) => Promise<unknown>;
+    };
     realExecutors["csv-aggregate"] = {
       ...orig,
       execute: async (...args: Parameters<typeof orig.execute>) => {
