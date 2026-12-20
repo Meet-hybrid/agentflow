@@ -86,6 +86,7 @@ export interface ChainOp {
   xdr?: string;
   expiresAt: string;
   error: string | null;
+  sponsored?: boolean;
 }
 
 export interface ArtifactLimits {
@@ -101,6 +102,7 @@ export interface AppConfig {
   arbiter: string;
   assets: { code: string; contractId: string; decimals: number }[];
   artifacts: ArtifactLimits;
+  sponsorshipEnabled: boolean;
 }
 
 // ----- Artifacts --------------------------------------------------------------

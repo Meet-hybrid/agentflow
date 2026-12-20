@@ -67,19 +67,27 @@ const envSchema = z.object({
       return types;
     }),
   LOG_LEVEL: z.enum(["fatal", "error", "warn", "info", "debug", "trace", "silent"]).default("info"),
+  SPONSOR_ENABLED: z.enum(["true", "false"]).default("false").transform((v) => v === "true"),
+  SPONSOR_SECRET: z.string().regex(/^S[A-Z2-7]{55}$/).optional(),
+  SPONSOR_MAX_FEE: z.coerce.number().int().min(1).max(100_000_000).default(10_000),
 });
 
 export type Config = z.infer<typeof envSchema>;
 
 export function loadConfig(env: NodeJS.ProcessEnv = process.env): Config {
   // The SEP-10 key may come from the environment or a chmod-600 file.
+  const sponsorSecret = resolveSecret("SPONSOR_SECRET", env);
   const parsed = envSchema.safeParse({
     ...env,
     SEP10_SERVER_SECRET: resolveSecret("SEP10_SERVER_SECRET", env),
+    ...(sponsorSecret ? { SPONSOR_SECRET: sponsorSecret } : {}),
   });
   if (!parsed.success) {
     const problems = parsed.error.issues.map((i) => `  ${i.path.join(".")}: ${i.message}`);
     throw new Error(`invalid configuration:\n${problems.join("\n")}`);
+  }
+  if (parsed.data.SPONSOR_ENABLED && !parsed.data.SPONSOR_SECRET) {
+    throw new Error("invalid configuration:\n  SPONSOR_SECRET: required when SPONSOR_ENABLED=true");
   }
   return parsed.data;
 }

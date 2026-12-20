@@ -305,6 +305,7 @@ export function buildApp({ config, db, chain }: AppDeps) {
     escrowContractId: config.ESCROW_CONTRACT_ID,
     arbiter: config.ARBITER_ADDRESS,
     assets: config.ASSETS,
+    sponsorshipEnabled: config.SPONSOR_ENABLED,
     artifacts: {
       maxBytes: config.ARTIFACT_MAX_BYTES,
       maxPerTask: config.ARTIFACT_MAX_PER_TASK,
@@ -736,8 +737,16 @@ export function buildApp({ config, db, chain }: AppDeps) {
   );
 
   app.post("/chain-ops/:id/signed", async (req) => {
-    const { signedXdr } = parse(signedTxRequest, req.body);
-    return submitSigned(db, config, chain, anyone(req), parse(idParams, req.params).id, signedXdr);
+    const { signedXdr, sponsor } = parse(signedTxRequest, req.body);
+    return submitSigned(
+      db,
+      config,
+      chain,
+      anyone(req),
+      parse(idParams, req.params).id,
+      signedXdr,
+      sponsor,
+    );
   });
 
   app.get("/chain-ops", async (req) => {

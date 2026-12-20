@@ -24,12 +24,14 @@ import {
   type TaskStatus,
 } from "@agentflow/shared";
 import {
+  createFeeBump,
   type EscrowCall,
   EscrowError,
   type PreparedTx,
   type TxOutcome,
   verifySigned,
 } from "@agentflow/stellar";
+import { TransactionBuilder } from "@stellar/stellar-sdk";
 import type { Principal } from "../auth.ts";
 import type { Config } from "../config.ts";
 import { type Db, isUniqueViolation, type Tx, withTx } from "../db/pool.ts";
@@ -64,6 +66,7 @@ export interface ChainOpRow {
   error: string | null;
   ledger: number | null;
   trace_id: string | null;
+  sponsored: boolean;
 }
 
 export function opView(op: ChainOpRow) {
@@ -354,6 +357,7 @@ export async function submitSigned(
   who: Principal,
   opId: string,
   signedXdr: string,
+  sponsor = false,
 ) {
   const op = await withTx(db, async (tx) => {
     const { rows } = await tx.query<ChainOpRow>(
@@ -424,8 +428,34 @@ export async function submitSigned(
 
   if (!op) throw conflict("TX_EXPIRED", "the prepared transaction expired; prepare it again");
   if (op.status === "submitted") {
+    let submittedXdr = signedXdr;
+    if (sponsor) {
+      if (!config.SPONSOR_ENABLED || !config.SPONSOR_SECRET) {
+        throw badRequest("transaction sponsorship is not enabled");
+      }
+      try {
+        submittedXdr = createFeeBump(
+          signedXdr,
+          config.SPONSOR_SECRET,
+          op.signer,
+          config.STELLAR_NETWORK_PASSPHRASE,
+          100,
+          config.SPONSOR_MAX_FEE,
+        );
+      } catch (e) {
+        throw badRequest((e as Error).message);
+      }
+      const feeBump = TransactionBuilder.fromXDR(
+        submittedXdr,
+        config.STELLAR_NETWORK_PASSPHRASE,
+      );
+      await db.query(
+        "update chain_ops set tx_hash = $2, signed_xdr = $3, sponsored = true, updated_at = now() where id = $1",
+        [op.id, Buffer.from(feeBump.hash()).toString("hex"), submittedXdr],
+      );
+    }
     const sent = await chain
-      .send(signedXdr)
+      .send(submittedXdr)
       .catch((e: unknown) => ({ status: "UNKNOWN", error: String(e) }));
     if (sent.status === "ERROR") {
       // Rejected before inclusion: it can never succeed.
@@ -443,7 +473,7 @@ export async function submitSigned(
     }
   }
   const { rows } = await db.query<ChainOpRow>("select * from chain_ops where id = $1", [opId]);
-  return opView(rows[0] as ChainOpRow);
+  return { ...opView(rows[0] as ChainOpRow), sponsored: (rows[0] as ChainOpRow).sponsored };
 }
 
 /** Minimal logger shape for poll diagnostics. */
