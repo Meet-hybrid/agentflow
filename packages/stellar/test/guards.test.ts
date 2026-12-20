@@ -18,6 +18,8 @@ import {
   assertEscrowTx,
   bytes32,
   createChallenge,
+  type EscrowCall,
+  encodeArgs,
   inspectEscrowTx,
   resolveSecret,
   verifyChallenge,
@@ -65,6 +67,24 @@ it("allows the fee cap exactly", () => {
   expect(() => check("501")).toThrow(/fee/);
 });
 const contract = new Contract(contractId);
+const validCalls: EscrowCall[] = [
+  { fn: "fund", taskId, client: source, token: contractId, amount: 100n, deadline: 4102444800 },
+  { fn: "assign", taskId, payee: source },
+  { fn: "submit", taskId, evidence: "cd".repeat(32) },
+  { fn: "dispute", taskId, by: source },
+  { fn: "resolve", taskId, payeeBps: 5000 },
+  { fn: "reject", taskId },
+  { fn: "approve", taskId },
+  { fn: "claim", taskId },
+  { fn: "abandon", taskId },
+  { fn: "refund", taskId },
+];
+it.each(validCalls)("accepts the SDK encoding for $fn", (call) => {
+  const tx = build(contract.call(call.fn, ...encodeArgs(call)));
+  const invocation = inspectEscrowTx(tx.toXdr(), network);
+  assertEscrowTx(invocation, { ...expected, fn: call.fn });
+});
+
 it.each([
   [
     build(
