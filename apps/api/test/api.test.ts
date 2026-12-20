@@ -6,6 +6,7 @@ import {
   buildSubmission,
   call,
   chainOp,
+  concurrently,
   type Harness,
   PASS,
   SPEC,
@@ -339,6 +340,46 @@ describe("transaction failures never become payments", () => {
 });
 
 describe("idempotency and races", () => {
+  it("serializes simultaneous duplicate submissions", async () => {
+    const t = await assignedTask();
+    const body = await buildSubmission(SPEC, "same-race-key");
+    const settled = await concurrently([
+      () => call(h, "POST", `/tasks/${t.id}/submissions`, t.agent.key, body),
+      () => call(h, "POST", `/tasks/${t.id}/submissions`, t.agent.key, body),
+    ]);
+    const results = settled.map((result) => {
+      expect(result.status).toBe("fulfilled");
+      return result.status === "fulfilled" ? result.value : undefined;
+    });
+    expect(results.every((result) => result?.status === 201)).toBe(true);
+    expect(results[0]?.body.id).toBe(results[1]?.body.id);
+    expect(results[0]?.body.attempt).toBe(1);
+    const count = await h.db.query(
+      "select count(*)::int as count from submissions where agent_id=$1 and idempotency_key=$2",
+      [t.agent.id, body.idempotencyKey],
+    );
+    expect(count.rows[0].count).toBe(1);
+  });
+
+  it("prepares one reusable chain operation for simultaneous identical requests", async () => {
+    const t = await submittedTask();
+    const request = { action: "approve" };
+    const settled = await concurrently([
+      () => call(h, "POST", `/tasks/${t.id}/chain-ops`, t.client, request),
+      () => call(h, "POST", `/tasks/${t.id}/chain-ops`, t.client, request),
+    ]);
+    const results = settled.map((result) =>
+      result.status === "fulfilled" ? result.value : undefined,
+    );
+    expect(results.every((result) => result?.status === 201)).toBe(true);
+    expect(results[0]?.body.id).toBe(results[1]?.body.id);
+    const count = await h.db.query(
+      "select count(*)::int as count from chain_ops where task_id=$1 and action='approve'",
+      [t.id],
+    );
+    expect(count.rows[0].count).toBe(1);
+  });
+
   it("returns the same prepared transaction for a repeated request", async () => {
     const t = await submittedTask();
     const a = await call(h, "POST", `/tasks/${t.id}/chain-ops`, t.client, { action: "approve" });
@@ -394,23 +435,33 @@ describe("idempotency and races", () => {
     const [a1, a2] = [await registerAgent(), await registerAgent()];
     const ap1 = await call(h, "POST", `/tasks/${id}/applications`, a1.key, {});
     const ap2 = await call(h, "POST", `/tasks/${id}/applications`, a2.key, {});
-    const [p1, p2] = await Promise.all([
-      call(h, "POST", `/tasks/${id}/chain-ops`, client, {
+    const prepared = await concurrently([
+      () => call(h, "POST", `/tasks/${id}/chain-ops`, client, {
         action: "accept_application",
         applicationId: ap1.body.id,
       }),
-      call(h, "POST", `/tasks/${id}/chain-ops`, client, {
+      () => call(h, "POST", `/tasks/${id}/chain-ops`, client, {
         action: "accept_application",
         applicationId: ap2.body.id,
       }),
     ]);
-    const results = await Promise.all(
-      [p1, p2].map((p) =>
-        call(h, "POST", `/chain-ops/${p.body.id}/signed`, client, {
-          signedXdr: sign(p.body.xdr, client.kp),
-        }),
-      ),
+    const preparedResponses = prepared.map((result) =>
+      result.status === "fulfilled" ? result.value : { status: 500, body: {} },
     );
+    expect(preparedResponses.every((result) => [201, 409].includes(result.status))).toBe(true);
+    const submitted = await concurrently(
+      preparedResponses
+        .filter((result) => result.status === 201)
+        .map((p) => () =>
+          call(h, "POST", `/chain-ops/${p.body.id}/signed`, client, {
+            signedXdr: sign(p.body.xdr, client.kp),
+          }),
+        ),
+    );
+    const results = submitted.map((result) =>
+      result.status === "fulfilled" ? result.value : { status: 500, body: {} },
+    );
+    expect(results.map((result) => result.status).sort()).toEqual([200, 409]);
     expect(results.filter((r) => r.status === 200)).toHaveLength(1);
     await worker();
     const apps = await call(h, "GET", `/tasks/${id}/applications`, client);
