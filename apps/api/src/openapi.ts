@@ -107,7 +107,7 @@ const routes: [string, string, string, Auth, z.ZodType?, QueryParam[]?][] = [
   [
     "get",
     "/tasks",
-    "Browse tasks (filters: q, offset, status, taskType, asset, minReward, maxReward, mine, limit); hidden tests are never included",
+    "Browse tasks (filters: q, offset, status, taskType, asset, minReward, maxReward, mine, limit, sort); hidden tests are never included",
     "none",
     undefined,
     [
@@ -120,6 +120,12 @@ const routes: [string, string, string, Auth, z.ZodType?, QueryParam[]?][] = [
         name: "offset",
         description: "Zero-based offset for stable pagination",
         schema: { type: "integer", minimum: 0, maximum: 10000, default: 0 },
+      },
+      {
+        name: "sort",
+        description:
+          "Sort keys in priority order, repeat or comma-separate: newest (default), oldest, reward_desc, reward_asc, deadline_asc, deadline_desc. Ties are ordered by id",
+        schema: { type: "array", items: { type: "string" } },
       },
       {
         name: "status",

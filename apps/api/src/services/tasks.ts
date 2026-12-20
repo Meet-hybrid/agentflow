@@ -13,6 +13,7 @@ import {
   runCsvAggregate,
   submissionDigest,
   type submissionRequest,
+  type TaskSort,
   type TaskStatus,
   type TaskType,
   type taskListQuery,
@@ -359,6 +360,14 @@ export async function updateDraft(
     return getTask(tx, task.id);
   });
 }
+const TASK_ORDER: Record<TaskSort, string> = {
+  newest: "t.created_at desc",
+  oldest: "t.created_at asc",
+  reward_desc: "t.amount desc",
+  reward_asc: "t.amount asc",
+  deadline_asc: "t.deadline asc",
+  deadline_desc: "t.deadline desc",
+};
 
 export async function listTasks(
   db: Db,
@@ -417,8 +426,8 @@ export async function listTasks(
        ) as search_snippet`
     : "";
   const order = searchParameter
-    ? `search_rank desc, t.created_at desc, t.id desc`
-    : `t.created_at desc, t.id desc`;
+    ? "search_rank desc, t.created_at desc, t.id asc"
+    : [...(q.sort ?? (["newest"] as const)).map((s) => TASK_ORDER[s]), "t.id asc"].join(", ");
   const { rows } = await db.query<
     TaskRow & { search_snippet?: string; search_rank?: number }
   >(
