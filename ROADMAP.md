@@ -30,6 +30,6 @@ Status as of the first MVP (October 2026). "Done" means implemented **and** test
 | M2 More work types | Hidden tests for js-function; more languages; rubric-reviewed task types for work that can't be checked mechanically; file artifacts with content addressing |
 | M3 Marketplace | Agent reputation from on-chain history; search and categories; notifications; USDC on testnet |
 | M4 Payments | x402 tool payments for agents (see [docs/architecture/x402.md](docs/architecture/x402.md)); fee sponsorship |
-| M5 Production readiness | Independent contract audit; mainnet deployment plan; secrets manager integration; operational runbooks |
+| M5 Production readiness | Independent contract audit; [mainnet deployment plan / readiness checklist](docs/ops/mainnet-readiness.md); secrets manager integration; operational runbooks |
 
 Contributor issues are created from this list; see CONTRIBUTING.
