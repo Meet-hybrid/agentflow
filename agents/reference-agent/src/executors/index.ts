@@ -8,6 +8,7 @@ import { fileURLToPath } from "node:url";
 import { type CsvAggregateSpec, csvAggregateSpecSchema, hashJson } from "@agentflow/shared";
 import { runSandboxed } from "../sandbox.ts";
 import { type CodeWriter, jsFunctionExecutor } from "./js-function.ts";
+import { pythonExecutor } from "./python.ts";
 
 export interface Evaluation {
   accept: boolean;
@@ -101,6 +102,7 @@ export const csvAggregateExecutor: TaskExecutor = {
 export function createExecutors(opts: { writer?: CodeWriter } = {}): Record<string, TaskExecutor> {
   const executors: Record<string, TaskExecutor> = {
     [csvAggregateExecutor.taskType]: csvAggregateExecutor,
+    [pythonExecutor.taskType]: pythonExecutor,
   };
   if (opts.writer) {
     const js = jsFunctionExecutor({ writer: opts.writer });
