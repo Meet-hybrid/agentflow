@@ -1,5 +1,6 @@
+import { isSafeEvidenceUrl } from "@agentflow/shared";
 import { Link } from "react-router";
-import { api } from "../api.ts";
+import { api, type DisputeEvidenceLink } from "../api.ts";
 import {
   Empty,
   ErrorBox,
@@ -11,13 +12,20 @@ import {
 } from "../components/ui.tsx";
 import { useSession } from "../session.tsx";
 
-interface Dispute {
+export interface ArbiterDispute {
   id: string;
   task_id: string;
   title: string;
   reason: string;
   opened_by_type: string;
   created_at: string;
+  asset_code?: string;
+  formatted_amount?: string;
+  onchain_evidence_digest?: string | null;
+  case?: {
+    client: { statement: string | null; links: DisputeEvidenceLink[]; updatedAt: string | null };
+    payee: { statement: string | null; links: DisputeEvidenceLink[]; updatedAt: string | null };
+  };
 }
 
 export interface ArbiterDecision {
@@ -31,10 +39,85 @@ export interface ArbiterDecision {
   decided_at: string;
 }
 
+function CaseLinks({ links }: { links: DisputeEvidenceLink[] }) {
+  if (!links.length) return null;
+  return (
+    <ul>
+      {links.map((link) => (
+        <li key={`${link.url}:${link.label}:${link.sha256 ?? ""}`}>
+          {isSafeEvidenceUrl(link.url) ? (
+            <a href={link.url} target="_blank" rel="noopener noreferrer">
+              {link.label}
+            </a>
+          ) : (
+            <span>{link.label}</span>
+          )}
+          {link.sha256 && (
+            <>
+              {" "}
+              <code className="mono">{short(link.sha256, 8)}</code>
+            </>
+          )}
+        </li>
+      ))}
+    </ul>
+  );
+}
+
+export function ArbiterDisputeCard({ dispute: d }: { dispute: ArbiterDispute }) {
+  return (
+    <li className="panel">
+      <div>
+        <Link to={`/tasks/${d.task_id}`}>
+          <strong>{d.title}</strong>
+        </Link>
+        {d.formatted_amount && d.asset_code && (
+          <>
+            {" "}
+            · {d.formatted_amount} {d.asset_code}
+          </>
+        )}{" "}
+        · opened by {d.opened_by_type} {fmtDate(d.created_at)}
+        <br />
+        <q className="muted">{d.reason}</q>
+        {d.onchain_evidence_digest && (
+          <p className="muted">
+            On-chain evidence hash:{" "}
+            <code className="mono">{short(d.onchain_evidence_digest, 8)}</code>
+          </p>
+        )}
+        {d.case && (
+          <div className="grid2">
+            <div>
+              <strong>Client</strong>
+              {d.case.client.statement ? (
+                <p className="prewrap">{d.case.client.statement}</p>
+              ) : (
+                <p className="muted">No statement yet.</p>
+              )}
+              <CaseLinks links={d.case.client.links} />
+            </div>
+            <div>
+              <strong>Payee</strong>
+              {d.case.payee.statement ? (
+                <p className="prewrap">{d.case.payee.statement}</p>
+              ) : (
+                <p className="muted">No statement yet.</p>
+              )}
+              <CaseLinks links={d.case.payee.links} />
+            </div>
+          </div>
+        )}
+      </div>
+    </li>
+  );
+}
+
 export function Arbiter() {
   const { me, config } = useSession();
   const disputes = useAsync(
-    () => (me?.user.isArbiter ? api<Dispute[]>("GET", "/arbiter/disputes") : Promise.resolve([])),
+    () =>
+      me?.user.isArbiter ? api<ArbiterDispute[]>("GET", "/arbiter/disputes") : Promise.resolve([]),
     [me?.user.isArbiter],
   );
   const decisions = useAsync(() => api<ArbiterDecision[]>("GET", "/arbiter/decisions"), []);
@@ -53,14 +136,7 @@ export function Arbiter() {
           {disputes.data?.length === 0 && <Empty>No open disputes.</Empty>}
           <ul className="list">
             {disputes.data?.map((d) => (
-              <li key={d.id}>
-                <span>
-                  <Link to={`/tasks/${d.task_id}`}>{d.title}</Link> · opened by {d.opened_by_type}{" "}
-                  {fmtDate(d.created_at)}
-                  <br />
-                  <q className="muted">{d.reason}</q>
-                </span>
-              </li>
+              <ArbiterDisputeCard key={d.id} dispute={d} />
             ))}
           </ul>
         </>

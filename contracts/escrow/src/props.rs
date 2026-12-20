@@ -6,12 +6,12 @@
 //! Contract, so every balance is real token movement:
 //!
 //! **P1, conservation on every terminal path.** For random amounts, deadlines,
-//! review windows, rejection counts, arbiter splits and dispute timeouts,
-//! each way a task can end (approve, claim after timeout, refund before
-//! assignment, refund after the deadline, dispute and resolve, dispute and
-//! settle after the dispute timeout) leaves the contract holding zero for
-//! that task, and the client's and payee's gains add up to exactly the
-//! amount funded.
+//! review windows, rejection counts, arbiter splits, dispute timeouts and
+//! protocol fees, each way a task can end (approve, claim after timeout,
+//! refund before assignment, refund after the deadline, dispute and resolve,
+//! dispute and settle after the dispute timeout) leaves the contract holding
+//! zero for that task, and the client's, payee's and treasury's gains add up
+//! to exactly the amount funded.
 //!
 //! **P2, exact model over arbitrary call sequences.** Random sequences of
 //! every lifecycle call (fund, assign, submit, reject, approve, claim, abandon,
@@ -28,9 +28,10 @@
 //! - the stored task matches the model field by field.
 //!
 //! **P3, terms are fixed at funding.** Changing the arbiter, the review
-//! window or the dispute timeout after a task is funded changes neither who
-//! resolves its dispute, nor the window its client and payee work to, nor
-//! when anyone may settle its dispute 50/50.
+//! window, the dispute timeout, the protocol fee or the treasury after a
+//! task is funded changes neither who resolves its dispute, nor the window
+//! its client and payee work to, nor when anyone may settle its dispute
+//! 50/50, nor how much fee goes where.
 //!
 //! **P4, time limits are exact.** For random deadlines, review windows,
 //! dispute timeouts and submission times, each time limit (assign, submit,
@@ -112,6 +113,7 @@ struct World {
     token: TokenClient<'static>,
     arbiter: Address,
     accounts: [Address; 4],
+    treasuries: [Address; 2],
 }
 
 impl World {
@@ -136,14 +138,20 @@ impl World {
             Address::generate(&env),
             Address::generate(&env),
         ];
+        let treasuries = [Address::generate(&env), Address::generate(&env)];
         StellarAssetClient::new(&env, &sac.address()).mint(&accounts[0], &client_balance);
         World {
             escrow: TaskEscrowClient::new(&env, &id),
             token: TokenClient::new(&env, &sac.address()),
             arbiter,
             accounts,
+            treasuries,
             env,
         }
+    }
+
+    fn treasury_balance(&self, which: usize) -> i128 {
+        self.token.balance(&self.treasuries[which])
     }
 
     fn addr(&self, who: Who) -> &Address {
@@ -221,16 +229,24 @@ proptest! {
 
     #[test]
     fn p1_every_ending_conserves_the_escrow(
-        amount in 1i128..=MAX_AMOUNT,
+        amount in prop_oneof![1 => 1i128..=50, 9 => 1i128..=MAX_AMOUNT],
         extra in 0i128..=MAX_AMOUNT,
         window in MIN_REVIEW_WINDOW_SECS..=7 * 24 * 3600,
         deadline_in in 1u64..=MAX_DEADLINE_SECS,
         rejections in 0u32..=3,
         dispute_timeout in MIN_DISPUTE_TIMEOUT_SECS..=MAX_DISPUTE_TIMEOUT_SECS,
+        fee_bps in prop_oneof![1 => Just(0u32), 1 => Just(MAX_FEE_BPS), 8 => 0u32..=MAX_FEE_BPS],
+        set_treasury in any::<bool>(),
         end in ending(),
     ) {
         let w = World::new(window, amount + extra);
         w.escrow.set_dispute_timeout(&dispute_timeout);
+        if fee_bps > 0 || set_treasury {
+            w.escrow.set_treasury(&w.treasuries[0]);
+        }
+        if fee_bps > 0 {
+            w.escrow.set_fee_bps(&fee_bps);
+        }
         let id = w.tid(0);
         let client = w.addr(Who::Client).clone();
         let payee = w.addr(Who::PayeeA).clone();
@@ -295,18 +311,56 @@ proptest! {
 
         let payee_gain = w.balance(Who::PayeeA);
         let client_gain = w.balance(Who::Client) - extra;
+        let treasury_gain = w.treasury_balance(0);
         prop_assert_eq!(w.held(), 0, "contract must end holding nothing");
-        prop_assert_eq!(payee_gain + client_gain, amount, "gains must equal the escrow");
-        prop_assert!(payee_gain >= 0 && client_gain >= 0);
-        let expected_payee = match end {
-            Ending::Approve | Ending::Claim => amount,
-            Ending::RefundUnassigned | Ending::RefundAfterDeadline => 0,
-            Ending::Resolve { bps, .. } => amount * bps as i128 / BPS_DENOMINATOR as i128,
+        prop_assert_eq!(
+            payee_gain + client_gain + treasury_gain,
+            amount,
+            "client + payee + treasury gains must equal the escrow"
+        );
+        prop_assert!(payee_gain >= 0 && client_gain >= 0 && treasury_gain >= 0);
+        prop_assert_eq!(w.treasury_balance(1), 0);
+        let (expected_payee, expected_client, expected_fee) = match end {
+            Ending::Approve | Ending::Claim => {
+                let (net, fee) = split_fee(amount, fee_bps);
+                (net, 0, fee)
+            }
+            Ending::RefundUnassigned | Ending::RefundAfterDeadline => {
+                let (net, fee) = split_fee(amount, fee_bps);
+                (0, net, fee)
+            }
+            Ending::Resolve { bps, .. } => {
+                let gp = bps_of(amount, bps);
+                let gc = amount - gp;
+                let (np, fp) = split_fee(gp, fee_bps);
+                let (nc, fc) = split_fee(gc, fee_bps);
+                (np, nc, fp + fc)
+            }
             Ending::TimeoutSettle { .. } => {
-                amount * TIMEOUT_PAYEE_BPS as i128 / BPS_DENOMINATOR as i128
+                let gp = bps_of(amount, TIMEOUT_PAYEE_BPS);
+                let gc = amount - gp;
+                let (np, fp) = split_fee(gp, fee_bps);
+                let (nc, fc) = split_fee(gc, fee_bps);
+                (np, nc, fp + fc)
             }
         };
         prop_assert_eq!(payee_gain, expected_payee);
+        prop_assert_eq!(client_gain, expected_client);
+        prop_assert_eq!(treasury_gain, expected_fee);
+        let expected_treasury = if fee_bps > 0 {
+            Some(w.treasuries[0].clone())
+        } else {
+            None
+        };
+        prop_assert_eq!(
+            w.escrow.get_task_payout(&id),
+            Some(PayoutRecord {
+                payee_amount: expected_payee,
+                client_amount: expected_client,
+                fee_amount: expected_fee,
+                treasury: expected_treasury,
+            })
+        );
 
         // Ended means ended: no second payout by any route.
         let id = w.tid(0);
@@ -368,6 +422,12 @@ enum Op {
     },
     SetDisputeTimeout {
         secs: u64,
+    },
+    SetTreasury {
+        which: usize,
+    },
+    SetFeeBps {
+        bps: u32,
     },
     Advance {
         secs: u64,
@@ -446,6 +506,13 @@ fn op() -> impl Strategy<Value = Op> {
             1 => MAX_DISPUTE_TIMEOUT_SECS..=MAX_DISPUTE_TIMEOUT_SECS + 1,
         ]
         .prop_map(|secs| Op::SetDisputeTimeout { secs }),
+        1 => (0usize..=1).prop_map(|which| Op::SetTreasury { which }),
+        1 => prop_oneof![
+            1 => Just(0u32),
+            8 => 1u32..=MAX_FEE_BPS,
+            1 => MAX_FEE_BPS + 1..=BPS_DENOMINATOR,
+        ]
+        .prop_map(|bps| Op::SetFeeBps { bps }),
         3 => prop_oneof![
             1u64..=30,
             30u64..=4_000,
@@ -474,6 +541,8 @@ struct MTask {
     window: u64,
     dispute_timeout: u64,
     disputed_at: Option<u64>,
+    fee_bps: u32,
+    treasury: Option<usize>,
     payee: Option<Who>,
     evidence: Option<u8>,
     submitted_at: u64,
@@ -492,8 +561,11 @@ fn ended(state: TaskState) -> bool {
 struct Model {
     window: u64,
     dispute_timeout: u64,
+    fee_bps: u32,
+    treasury: Option<usize>,
     tasks: [Option<MTask>; TASKS],
     balances: [i128; 4],
+    treasury_balances: [i128; 2],
     held: i128,
     /// Test-only corruption for the P5 self-check: skim one stroop from
     /// every payee payout, mimicking an off-by-one payout bug. Always
@@ -536,6 +608,14 @@ impl Model {
         self.balances[to as usize] += amount;
     }
 
+    fn pay_fee(&mut self, treasury: Option<usize>, amount: i128) {
+        if amount > 0 {
+            let which = treasury.expect("non-zero fee must have treasury");
+            self.held -= amount;
+            self.treasury_balances[which] += amount;
+        }
+    }
+
     /// Predicts the result of `op` and, when it succeeds, applies it. The
     /// checks mirror the contract's, in the contract's order, so the
     /// predicted error is exact.
@@ -555,12 +635,19 @@ impl Model {
                 if self.tasks[task].is_some() {
                     return Err(Error::TaskExists);
                 }
+                let snapshot_treasury = if self.fee_bps > 0 {
+                    self.treasury
+                } else {
+                    None
+                };
                 self.tasks[task] = Some(MTask {
                     amount,
                     deadline: now + deadline_in,
                     window: self.window,
                     dispute_timeout: self.dispute_timeout,
                     disputed_at: None,
+                    fee_bps: self.fee_bps,
+                    treasury: snapshot_treasury,
                     payee: None,
                     evidence: None,
                     submitted_at: 0,
@@ -623,9 +710,12 @@ impl Model {
                 if t.state != TaskState::Submitted {
                     return Err(Error::InvalidState);
                 }
-                let (payee, amount) = (t.payee.unwrap(), t.amount);
+                let (payee, amount, fee_bps, treasury) =
+                    (t.payee.unwrap(), t.amount, t.fee_bps, t.treasury);
+                let (net, fee) = split_fee(amount, fee_bps);
                 self.tasks[task].as_mut().unwrap().state = TaskState::Released;
-                self.pay(payee, amount);
+                self.pay(payee, net);
+                self.pay_fee(treasury, fee);
                 Ok(())
             }
             Op::Claim { task } => {
@@ -636,9 +726,12 @@ impl Model {
                 if now < t.submitted_at + t.window {
                     return Err(Error::ReviewWindowOpen);
                 }
-                let (payee, amount) = (t.payee.unwrap(), t.amount);
+                let (payee, amount, fee_bps, treasury) =
+                    (t.payee.unwrap(), t.amount, t.fee_bps, t.treasury);
+                let (net, fee) = split_fee(amount, fee_bps);
                 self.tasks[task].as_mut().unwrap().state = TaskState::Released;
-                self.pay(payee, amount);
+                self.pay(payee, net);
+                self.pay_fee(treasury, fee);
                 Ok(())
             }
             Op::Abandon { task } => {
@@ -669,9 +762,11 @@ impl Model {
                     }
                     _ => return Err(Error::InvalidState),
                 }
-                let amount = t.amount;
+                let (amount, fee_bps, treasury) = (t.amount, t.fee_bps, t.treasury);
+                let (net, fee) = split_fee(amount, fee_bps);
                 self.tasks[task].as_mut().unwrap().state = TaskState::Refunded;
-                self.pay(Who::Client, amount);
+                self.pay(Who::Client, net);
+                self.pay_fee(treasury, fee);
                 Ok(())
             }
             Op::Dispute { task, by } => {
@@ -695,12 +790,15 @@ impl Model {
                 if bps > BPS_DENOMINATOR {
                     return Err(Error::InvalidBps);
                 }
-                let payee = t.payee.unwrap();
-                let to_payee = t.amount * bps as i128 / BPS_DENOMINATOR as i128;
-                let to_client = t.amount - to_payee;
+                let (payee, fee_bps, treasury) = (t.payee.unwrap(), t.fee_bps, t.treasury);
+                let gross_payee = bps_of(t.amount, bps);
+                let gross_client = t.amount - gross_payee;
+                let (to_payee, p_fee) = split_fee(gross_payee, fee_bps);
+                let (to_client, c_fee) = split_fee(gross_client, fee_bps);
                 self.tasks[task].as_mut().unwrap().state = TaskState::Resolved;
                 self.pay(payee, to_payee);
                 self.pay(Who::Client, to_client);
+                self.pay_fee(treasury, p_fee + c_fee);
                 Ok(())
             }
             Op::SettleAfterTimeout { task } => {
@@ -711,12 +809,15 @@ impl Model {
                 if now < t.disputed_at.unwrap() + t.dispute_timeout {
                     return Err(Error::DisputeTimeoutNotPassed);
                 }
-                let payee = t.payee.unwrap();
-                let to_payee = t.amount * TIMEOUT_PAYEE_BPS as i128 / BPS_DENOMINATOR as i128;
-                let to_client = t.amount - to_payee;
+                let (payee, fee_bps, treasury) = (t.payee.unwrap(), t.fee_bps, t.treasury);
+                let gross_payee = bps_of(t.amount, TIMEOUT_PAYEE_BPS);
+                let gross_client = t.amount - gross_payee;
+                let (to_payee, p_fee) = split_fee(gross_payee, fee_bps);
+                let (to_client, c_fee) = split_fee(gross_client, fee_bps);
                 self.tasks[task].as_mut().unwrap().state = TaskState::Resolved;
                 self.pay(payee, to_payee);
                 self.pay(Who::Client, to_client);
+                self.pay_fee(treasury, p_fee + c_fee);
                 Ok(())
             }
             Op::SetReviewWindow { secs } => {
@@ -731,6 +832,20 @@ impl Model {
                     return Err(Error::InvalidConfig);
                 }
                 self.dispute_timeout = secs;
+                Ok(())
+            }
+            Op::SetTreasury { which } => {
+                self.treasury = Some(which);
+                Ok(())
+            }
+            Op::SetFeeBps { bps } => {
+                if bps > MAX_FEE_BPS {
+                    return Err(Error::InvalidBps);
+                }
+                if bps > 0 && self.treasury.is_none() {
+                    return Err(Error::TreasuryNotSet);
+                }
+                self.fee_bps = bps;
                 Ok(())
             }
             Op::Advance { .. } | Op::AdvanceToEdge { .. } => Ok(()),
@@ -766,6 +881,8 @@ fn run(w: &World, op: &Op, step: u8) -> Result<(), Error> {
         }
         Op::SetReviewWindow { secs } => outcome(e.try_set_review_window(&secs)),
         Op::SetDisputeTimeout { secs } => outcome(e.try_set_dispute_timeout(&secs)),
+        Op::SetTreasury { which } => outcome(e.try_set_treasury(&w.treasuries[which])),
+        Op::SetFeeBps { bps } => outcome(e.try_set_fee_bps(&bps)),
         Op::Advance { secs } => {
             w.advance(secs);
             Ok(())
@@ -789,8 +906,11 @@ proptest! {
         let mut m = Model {
             window,
             dispute_timeout: DEFAULT_DISPUTE_TIMEOUT_SECS,
+            fee_bps: 0,
+            treasury: None,
             tasks: [None, None, None],
             balances: [start_balance, 0, 0, 0],
+            treasury_balances: [0, 0],
             held: 0,
             planted_bug: false,
         };
@@ -813,10 +933,26 @@ proptest! {
                 "step {}: dispute timeout setting",
                 i
             );
+            prop_assert_eq!(w.escrow.get_fee_bps(), m.fee_bps, "step {}: fee bps setting", i);
+            prop_assert_eq!(
+                w.escrow.get_treasury(),
+                m.treasury.map(|idx| w.treasuries[idx].clone()),
+                "step {}: treasury setting",
+                i
+            );
 
             // Every balance is exactly what the model says.
             for who in [Who::Client, Who::PayeeA, Who::PayeeB, Who::Outsider] {
                 prop_assert_eq!(w.balance(who), m.balances[who as usize], "step {}: {:?} balance", i, who);
+            }
+            for (which, &expected) in m.treasury_balances.iter().enumerate() {
+                prop_assert_eq!(
+                    w.treasury_balance(which),
+                    expected,
+                    "step {}: treasury {} balance",
+                    i,
+                    which
+                );
             }
             prop_assert_eq!(w.held(), m.held, "step {}: contract balance", i);
             prop_assert_eq!(w.balance(Who::Outsider), 0);
@@ -824,7 +960,8 @@ proptest! {
 
             // Conservation, and the contract holds exactly the open tasks.
             let parties: i128 = m.balances.iter().sum();
-            prop_assert_eq!(parties + w.held(), total, "step {}: value created or destroyed", i);
+            let treasuries: i128 = m.treasury_balances.iter().sum();
+            prop_assert_eq!(parties + treasuries + w.held(), total, "step {}: value created or destroyed", i);
             let open: i128 = m.tasks.iter().flatten()
                 .filter(|t| !ended(t.state))
                 .map(|t| t.amount)
@@ -849,6 +986,13 @@ proptest! {
                             mt.dispute_timeout
                         );
                         prop_assert_eq!(w.escrow.get_disputed_at(&w.tid(n)), mt.disputed_at);
+                        prop_assert_eq!(
+                            w.escrow.get_task_fee(&w.tid(n)),
+                            FeeSnapshot {
+                                fee_bps: mt.fee_bps,
+                                treasury: mt.treasury.map(|idx| w.treasuries[idx].clone()),
+                            }
+                        );
                         prop_assert_eq!(t.payee, mt.payee.map(|p| w.addr(p).clone()));
                         prop_assert_eq!(t.evidence, mt.evidence.map(|e| w.evidence(e)));
                         prop_assert_eq!(t.submitted_at, mt.submitted_at);
@@ -876,10 +1020,14 @@ proptest! {
         new_window in MIN_REVIEW_WINDOW_SECS..=MAX_REVIEW_WINDOW_SECS,
         dispute_timeout in MIN_DISPUTE_TIMEOUT_SECS..=MAX_DISPUTE_TIMEOUT_SECS,
         new_dispute_timeout in MIN_DISPUTE_TIMEOUT_SECS..=MAX_DISPUTE_TIMEOUT_SECS,
+        fee_bps in 0u32..=MAX_FEE_BPS,
+        new_fee_bps in 0u32..=MAX_FEE_BPS,
         bps in 0u32..=BPS_DENOMINATOR,
     ) {
         let w = World::new(window, amount);
         w.escrow.set_dispute_timeout(&dispute_timeout);
+        w.escrow.set_treasury(&w.treasuries[0]);
+        w.escrow.set_fee_bps(&fee_bps);
         let id = w.tid(0);
         let payee = w.addr(Who::PayeeA).clone();
         w.escrow.fund(&id, w.addr(Who::Client), &w.token.address, &amount, &(START + 86_400));
@@ -890,11 +1038,25 @@ proptest! {
         w.escrow.set_arbiter(&new_arbiter);
         w.escrow.set_review_window(&new_window);
         w.escrow.set_dispute_timeout(&new_dispute_timeout);
+        w.escrow.set_treasury(&w.treasuries[1]);
+        w.escrow.set_fee_bps(&new_fee_bps);
 
         let t = w.escrow.get_task(&id);
         prop_assert_eq!(&t.arbiter, &w.arbiter);
         prop_assert_eq!(t.review_window, window);
         prop_assert_eq!(w.escrow.get_task_dispute_timeout(&id), dispute_timeout);
+        let expected_treasury = if fee_bps > 0 {
+            Some(w.treasuries[0].clone())
+        } else {
+            None
+        };
+        prop_assert_eq!(
+            w.escrow.get_task_fee(&id),
+            FeeSnapshot {
+                fee_bps,
+                treasury: expected_treasury,
+            }
+        );
 
         // The claim opens on the funded window, not the new one.
         w.advance(window - 1);
@@ -911,11 +1073,19 @@ proptest! {
         );
 
         // Only the arbiter fixed at funding may resolve: its address is the one
-        // `resolve` requires.
+        // `resolve` requires, and the fee goes to the snapshotted treasury.
         w.escrow.resolve(&id, &bps);
         let auths = w.env.auths();
         prop_assert_eq!(auths.len(), 1);
         prop_assert_eq!(&auths[0].0, &w.arbiter);
+        let gp = bps_of(amount, bps);
+        let gc = amount - gp;
+        let (np, fp) = split_fee(gp, fee_bps);
+        let (nc, fc) = split_fee(gc, fee_bps);
+        prop_assert_eq!(w.balance(Who::PayeeA), np);
+        prop_assert_eq!(w.balance(Who::Client), nc);
+        prop_assert_eq!(w.treasury_balance(0), fp + fc);
+        prop_assert_eq!(w.treasury_balance(1), 0);
         prop_assert_eq!(w.held(), 0);
     }
 }
@@ -1102,7 +1272,7 @@ fn gen_ops(seed: u64, len: usize) -> Vec<Op> {
     let mut ops = Vec::with_capacity(len);
     for _ in 0..len {
         let task = rng.pick_task();
-        let op = match rng.below(36) {
+        let op = match rng.below(38) {
             0..=2 => Op::Fund {
                 task,
                 // Mostly fundable amounts, sometimes invalid ones.
@@ -1170,6 +1340,16 @@ fn gen_ops(seed: u64, len: usize) -> Vec<Op> {
                     _ => rng.range(50_000, 250_000),
                 },
             },
+            29 => Op::SetTreasury {
+                which: rng.below(2) as usize,
+            },
+            30 => Op::SetFeeBps {
+                bps: match rng.below(10) {
+                    0 => 0,
+                    1 => rng.range(MAX_FEE_BPS as u64 + 1, BPS_DENOMINATOR as u64) as u32,
+                    _ => rng.range(1, MAX_FEE_BPS as u64) as u32,
+                },
+            },
             _ => Op::AdvanceToEdge {
                 task,
                 edge: match rng.below(4) {
@@ -1233,8 +1413,11 @@ fn run_differential(seed: u64, ops: &[Op], planted_bug: bool) -> Result<(), Dive
     let mut m = Model {
         window,
         dispute_timeout: DEFAULT_DISPUTE_TIMEOUT_SECS,
+        fee_bps: 0,
+        treasury: None,
         tasks: [None, None, None],
         balances: [start_balance, 0, 0, 0],
+        treasury_balances: [0, 0],
         held: 0,
         planted_bug,
     };
@@ -1268,6 +1451,17 @@ fn run_differential(seed: u64, ops: &[Op], planted_bug: bool) -> Result<(), Dive
                 return Err(fail(
                     i,
                     std::format!("{op:?}: {who:?} balance is {actual}, model says {expected}"),
+                ));
+            }
+        }
+        for (which, &expected) in m.treasury_balances.iter().enumerate() {
+            let actual = w.treasury_balance(which);
+            if actual != expected {
+                return Err(fail(
+                    i,
+                    std::format!(
+                        "{op:?}: treasury {which} balance is {actual}, model says {expected}"
+                    ),
                 ));
             }
         }
@@ -1316,6 +1510,11 @@ fn run_differential(seed: u64, ops: &[Op], planted_bug: bool) -> Result<(), Dive
                         || t.rejected_at != mt.rejected_at
                         || w.escrow.get_task_dispute_timeout(&w.tid(n)) != mt.dispute_timeout
                         || w.escrow.get_disputed_at(&w.tid(n)) != mt.disputed_at
+                        || w.escrow.get_task_fee(&w.tid(n))
+                            != (FeeSnapshot {
+                                fee_bps: mt.fee_bps,
+                                treasury: mt.treasury.map(|idx| w.treasuries[idx].clone()),
+                            })
                     {
                         return Err(fail(
                             i,
@@ -1395,5 +1594,99 @@ fn p5_planted_bug_is_detected_and_reported() {
             report.contains(needle),
             "report must show the failing sequence ({needle} missing):\n{report}"
         );
+    }
+}
+
+// ---------------------------------------------------------------------------
+// P6: migrating legacy v1 task records never changes task outcomes
+// ---------------------------------------------------------------------------
+
+proptest! {
+    #![proptest_config(ProptestConfig::with_cases(64))]
+
+    #[test]
+    fn p6_migration_never_changes_task_outcomes(
+        amount in 1i128..=MAX_AMOUNT,
+        window in MIN_REVIEW_WINDOW_SECS..=7 * 24 * 3600,
+        deadline_in in 1u64..=MAX_DEADLINE_SECS,
+        fee_bps in 0u32..=MAX_FEE_BPS,
+        end in ending(),
+    ) {
+        let run_case = |migrate: bool| -> (i128, i128, i128, i128, TaskState) {
+            let w = World::new(window, amount);
+            if fee_bps > 0 {
+                w.escrow.set_treasury(&w.treasuries[0]);
+                w.escrow.set_fee_bps(&fee_bps);
+            }
+            let id = w.tid(0);
+            let client = w.addr(Who::Client).clone();
+            let payee = w.addr(Who::PayeeA).clone();
+            let deadline = START + deadline_in;
+            w.escrow.fund(&id, &client, &w.token.address, &amount, &deadline);
+
+            // Simulate a legacy unversioned task record.
+            let env = w.env.clone();
+            let raw_id = id.clone();
+            env.as_contract(&w.escrow.address, || {
+                env.storage().instance().remove(&DataKey::SchemaVersion);
+                env.storage()
+                    .persistent()
+                    .remove(&DataKey::TaskVersion(raw_id));
+            });
+
+            if migrate {
+                let r = w.escrow.migrate_tasks(&soroban_sdk::vec![&w.env, id.clone()]);
+                assert_eq!(r, MigrationReport { migrated: 1, skipped: 0 });
+                let r2 = w.escrow.migrate_tasks(&soroban_sdk::vec![&w.env, id.clone()]);
+                assert_eq!(r2, MigrationReport { migrated: 0, skipped: 1 });
+            }
+
+            match end {
+                Ending::RefundUnassigned => w.escrow.refund(&id),
+                Ending::Approve => {
+                    w.escrow.assign(&id, &payee);
+                    w.escrow.submit(&id, &w.evidence(0xaa));
+                    w.escrow.approve(&id);
+                }
+                Ending::Claim => {
+                    w.escrow.assign(&id, &payee);
+                    w.escrow.submit(&id, &w.evidence(0xaa));
+                    w.advance(window);
+                    w.escrow.claim(&id);
+                }
+                Ending::RefundAfterDeadline => {
+                    w.escrow.assign(&id, &payee);
+                    w.env.ledger().set_timestamp(deadline + 1);
+                    w.escrow.refund(&id);
+                }
+                Ending::Resolve { by_payee, bps } => {
+                    w.escrow.assign(&id, &payee);
+                    if by_payee {
+                        w.escrow.submit(&id, &w.evidence(0xaa));
+                    }
+                    w.escrow.dispute(&id, if by_payee { &payee } else { &client });
+                    w.escrow.resolve(&id, &bps);
+                }
+                Ending::TimeoutSettle { by_payee } => {
+                    w.escrow.assign(&id, &payee);
+                    if by_payee {
+                        w.escrow.submit(&id, &w.evidence(0xaa));
+                    }
+                    w.escrow.dispute(&id, if by_payee { &payee } else { &client });
+                    w.advance(DEFAULT_DISPUTE_TIMEOUT_SECS);
+                    w.escrow.settle_dispute_after_timeout(&id);
+                }
+            }
+
+            (
+                w.balance(Who::Client),
+                w.balance(Who::PayeeA),
+                w.treasury_balance(0),
+                w.held(),
+                w.escrow.get_task(&id).state,
+            )
+        };
+
+        prop_assert_eq!(run_case(false), run_case(true));
     }
 }
