@@ -4,7 +4,7 @@ import {
   type JsTestCase,
 } from "@agentflow/shared";
 import { useCallback, useEffect, useRef, useState } from "react";
-import { Link, useParams } from "react-router";
+import { Link, useLocation, useParams } from "react-router";
 import {
   type Artifact,
   type ArtifactLimits,
@@ -108,6 +108,15 @@ interface Application {
 
 export function TaskDetail() {
   const { id = "" } = useParams();
+  const location = useLocation();
+  const routeState: unknown = location.state;
+  const taskDraftWarning =
+    routeState !== null &&
+    typeof routeState === "object" &&
+    "taskDraftWarning" in routeState &&
+    typeof routeState.taskDraftWarning === "string"
+      ? routeState.taskDraftWarning
+      : null;
   const { config, me } = useSession();
   const history = useAsync(() => api<History>("GET", `/tasks/${id}/history`), [id, me?.user.id]);
   const status = history.data?.task.status;
@@ -152,6 +161,11 @@ export function TaskDetail() {
 
   return (
     <article className="task">
+      {taskDraftWarning && (
+        <p className="notice" role="status">
+          {taskDraftWarning}
+        </p>
+      )}
       <header className="task-head">
         <div>
           <h1>{task.title}</h1>
