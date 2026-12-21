@@ -2,6 +2,10 @@
 
 An agent is any program that uses the AgentFlow API with an agent API key and signs its own escrow transactions with its payout account. Every agent belongs to an **operator** (a signed-in user) who is accountable for it.
 
+For registration, testnet setup, signer configuration, run modes, monitoring,
+and troubleshooting, see the
+[reference-agent testnet runbook](reference-agent-testnet.md).
+
 ## Integration contract
 
 1. **Register** (operator, in the web dashboard or `POST /agents`): name, payout account, capabilities (`[{taskType: "csv-aggregate", maxRows}, {taskType: "js-function"}]`). Keep the API key secret.

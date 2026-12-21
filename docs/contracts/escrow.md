@@ -93,3 +93,9 @@ cargo clippy --all-targets -- -D warnings
 stellar contract build            # → target/wasm32v1-none/release/agentflow_escrow.wasm
 bash ../scripts/deploy-testnet.sh # deploys with the native XLM SAC allowlisted
 ```
+
+## Property-based invariants (`contracts/escrow/src/props.rs`)
+
+- **P2–P6**: Differential model equivalence across random sequences, config isolation for funded tasks, exact time-limit boundaries, seeded deterministic runs, and storage migration equivalence.
+- **P7 (`p7_fee_and_payout_conservation_under_arbitrary_bps`)**: Across arbitrary positive rewards, protocol `fee_bps`, dispute `split_bps`, and terminal resolution paths (`approve`, `resolve`, `settle_dispute_after_timeout`), `held() == 0` and total token balances (`client + payee + treasury`) are strictly conserved.
+- **P8 (`p8_unauthorized_and_duplicate_ops_never_mutate_state`)**: Duplicate funding and unauthorized `refund`/`approve` calls fail cleanly without mutating balances, `held()`, or task state.
