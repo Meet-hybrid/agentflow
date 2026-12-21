@@ -4,3 +4,4 @@ export * from "./js-function.ts";
 export * from "./lifecycle.ts";
 export * from "./registry.ts";
 export * from "./schemas.ts";
+export * from "./task-templates.ts";
