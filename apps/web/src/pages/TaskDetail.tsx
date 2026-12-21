@@ -14,21 +14,28 @@ import { Link, useParams } from "react-router";
 import {
   type Artifact,
   type ArtifactLimits,
+  acceptTaskInvitation,
   api,
   type ChainOp,
+  createTaskInvitations,
   createTaskReview,
+  declineTaskInvitation,
   downloadArtifact,
   editTaskReview,
   formatBytes,
   getDisputeCase,
   getTaskReview,
   listArtifacts,
+  listTaskInvitations,
   listTaskMessages,
   openTaskStream,
   postTaskMessage,
   replyTaskReview,
+  revokeTaskInvitation,
   saveDisputeCase,
   type Task,
+  type TaskInvitation,
+  updateTaskPrivacy,
   uploadArtifact,
   validateArtifactFile,
 } from "../api.ts";
@@ -44,6 +51,7 @@ import {
   TxProgress,
   useAsync,
 } from "../components/ui.tsx";
+import { compareRevisionOutputs } from "../lib/revisionDiff.ts";
 import { useSession } from "../session.tsx";
 import { type Step, useChainOp } from "../useChainOp.ts";
 import { ResultTable } from "./CreateTask.tsx";
@@ -72,6 +80,8 @@ interface History {
   submissions: {
     id: string;
     attempt: number;
+    revision?: number;
+    run_id?: string | null;
     status: string;
     output?:
       | { columns: string[]; rows: string[][]; inputRows: number }
@@ -178,7 +188,9 @@ export function TaskDetail() {
       {history.error && <ErrorBox message={history.error} autoFocus={false} />}
       <header className="task-head">
         <div>
-          <h1>{task.title}</h1>
+          <h1>
+            {task.title} {task.isPrivate && <span className="badge">Private</span>}
+          </h1>
           <p className="muted">
             Posted by <span className="mono">{short(task.client.address)}</span> ·{" "}
             {fmtDate(task.createdAt)}
@@ -263,6 +275,14 @@ export function TaskDetail() {
                 <dd>{Math.round(task.reviewWindowSeconds / 60)} min after submission</dd>
               </div>
             )}
+            {(task.revisionCount ?? 0) > 0 && (
+              <div>
+                <dt>Revisions</dt>
+                <dd>
+                  Latest #{task.latestRevision ?? task.revisionCount} ({task.revisionCount} total)
+                </dd>
+              </div>
+            )}
           </dl>
           <button
             type="button"
@@ -287,6 +307,8 @@ export function TaskDetail() {
           network={network}
         />
       )}
+
+      {me && <InvitationsPanel task={task} viewerRole={role} reloadTask={history.reload} />}
 
       {(role === "client" || (role === "arbiter" && task.status === "disputed")) && (
         <Artifacts task={task} role={role} limits={config.artifacts} />
@@ -801,44 +823,262 @@ export function verificationText(v: History["submissions"][number]["verification
     : `Does not match recomputation${v.error ? ` (${v.error})` : ""}.`;
 }
 
-function Submissions({ history }: { history: History }) {
-  if (!history.submissions.length) return null;
+export function InvitationsPanel({
+  task,
+  viewerRole,
+  reloadTask,
+}: {
+  task: Task;
+  viewerRole: string | null;
+  reloadTask: () => Promise<void>;
+}) {
+  const invites = useAsync(
+    () => listTaskInvitations(task.id),
+    [task.id, task.isPrivate, viewerRole],
+  );
+  const [addressInput, setAddressInput] = useState("");
+  const [busy, setBusy] = useState(false);
+  const [actionError, setActionError] = useState<string | null>(null);
+
+  const isClient = viewerRole === "client";
+  const items = invites.data ?? [];
+  if (!isClient && !task.isPrivate && !invites.loading && items.length === 0 && !invites.error) {
+    return null;
+  }
+
+  const runAction = async (fn: () => Promise<unknown>) => {
+    setBusy(true);
+    setActionError(null);
+    try {
+      await fn();
+      await Promise.all([invites.reload(), reloadTask()]);
+    } catch (err) {
+      setActionError((err as Error).message);
+    } finally {
+      setBusy(false);
+    }
+  };
+
+  const addInvites = async () => {
+    const addresses = addressInput
+      .split(/[\s,]+/)
+      .map((s) => s.trim())
+      .filter(Boolean);
+    if (!addresses.length) return;
+    await runAction(async () => {
+      await createTaskInvitations(task.id, addresses);
+      setAddressInput("");
+    });
+  };
+
+  return (
+    <section className="panel">
+      <div className="card-head">
+        <h2>Invitations</h2>
+        {isClient && (
+          <button
+            type="button"
+            className="ghost"
+            disabled={busy}
+            onClick={() => void runAction(() => updateTaskPrivacy(task.id, !task.isPrivate))}
+          >
+            {task.isPrivate ? "Make public" : "Make private"}
+          </button>
+        )}
+      </div>
+      {invites.loading && <Loading what="Loading invitations" />}
+      {invites.error && <ErrorBox message={invites.error} />}
+      {actionError && <ErrorBox message={actionError} />}
+      {!invites.loading && !invites.error && items.length === 0 && (
+        <Empty>No invitations yet.</Empty>
+      )}
+      {items.length > 0 && (
+        <ul className="list">
+          {items.map((inv: TaskInvitation) => (
+            <li key={inv.id} className="card-head">
+              <div>
+                <span className="mono">{inv.agentAddress}</span> <StatusBadge status={inv.status} />
+              </div>
+              <div className="btns">
+                {isClient && inv.status !== "revoked" && (
+                  <button
+                    type="button"
+                    className="ghost"
+                    disabled={busy}
+                    onClick={() => void runAction(() => revokeTaskInvitation(task.id, inv.id))}
+                  >
+                    Revoke
+                  </button>
+                )}
+                {!isClient && inv.status === "pending" && (
+                  <>
+                    <button
+                      type="button"
+                      disabled={busy}
+                      onClick={() => void runAction(() => acceptTaskInvitation(task.id, inv.id))}
+                    >
+                      Accept invitation
+                    </button>
+                    <button
+                      type="button"
+                      className="ghost"
+                      disabled={busy}
+                      onClick={() => void runAction(() => declineTaskInvitation(task.id, inv.id))}
+                    >
+                      Decline
+                    </button>
+                  </>
+                )}
+              </div>
+            </li>
+          ))}
+        </ul>
+      )}
+      {isClient && (
+        <div className="row">
+          <label>
+            Invite agent Stellar address
+            <input
+              className="mono"
+              value={addressInput}
+              onChange={(e) => setAddressInput(e.target.value)}
+              placeholder="G..."
+              disabled={busy}
+            />
+          </label>
+          <button
+            type="button"
+            disabled={busy || !addressInput.trim()}
+            onClick={() => void addInvites()}
+          >
+            {busy ? "Sending…" : "Send invite"}
+          </button>
+        </div>
+      )}
+    </section>
+  );
+}
+
+export function Submissions({ history }: { history: History }) {
+  const ordered = [...history.submissions].sort(
+    (a, b) => (b.revision ?? b.attempt) - (a.revision ?? a.attempt),
+  );
+  const [baseRev, setBaseRev] = useState<number>(() =>
+    ordered.length >= 2 ? (ordered[1]?.revision ?? ordered[1]?.attempt ?? 1) : 1,
+  );
+  const [targetRev, setTargetRev] = useState<number>(() =>
+    ordered.length >= 1 ? (ordered[0]?.revision ?? ordered[0]?.attempt ?? 1) : 1,
+  );
+
+  if (!ordered.length) return null;
+
+  const baseSub = ordered.find((s) => (s.revision ?? s.attempt) === baseRev) ?? ordered[1];
+  const targetSub = ordered.find((s) => (s.revision ?? s.attempt) === targetRev) ?? ordered[0];
+  const diff =
+    ordered.length >= 2 && baseSub && targetSub
+      ? compareRevisionOutputs(baseSub.output, targetSub.output)
+      : null;
+
   return (
     <section>
-      <h2>Submissions</h2>
-      {[...history.submissions].reverse().map((s) => (
-        <div key={s.id} className="panel">
-          <div className="card-head">
-            <strong>Attempt {s.attempt}</strong>
-            <StatusBadge status={s.status} />
+      <h2>Submissions ({ordered.length})</h2>
+      {ordered.length >= 2 && diff && (
+        <div className="panel">
+          <h3>Compare revisions</h3>
+          <div className="row">
+            <label>
+              From revision
+              <select
+                aria-label="From revision"
+                value={baseSub ? (baseSub.revision ?? baseSub.attempt) : ""}
+                onChange={(e) => setBaseRev(Number(e.target.value))}
+              >
+                {ordered.map((s) => {
+                  const r = s.revision ?? s.attempt;
+                  return (
+                    <option key={s.id} value={r}>
+                      Revision #{r} ({s.status})
+                    </option>
+                  );
+                })}
+              </select>
+            </label>
+            <label>
+              To revision
+              <select
+                aria-label="To revision"
+                value={targetSub ? (targetSub.revision ?? targetSub.attempt) : ""}
+                onChange={(e) => setTargetRev(Number(e.target.value))}
+              >
+                {ordered.map((s) => {
+                  const r = s.revision ?? s.attempt;
+                  return (
+                    <option key={s.id} value={r}>
+                      Revision #{r} ({s.status})
+                    </option>
+                  );
+                })}
+              </select>
+            </label>
           </div>
-          <p className={s.verification.matches ? "ok-text" : "error-text"}>
-            {verificationText(s.verification)}
-          </p>
-          <p className="muted small">
-            Output sha256 <span className="mono">{short(s.output_sha256, 10)}</span> · on-chain
-            evidence <span className="mono">{short(s.digest, 10)}</span>
-            {s.evidence?.artifactSha256?.length ? (
-              <>
-                {" "}
-                · artifacts{" "}
-                {s.evidence.artifactSha256.map((h) => (
-                  <span key={h} className="mono">
-                    {short(h, 10)}{" "}
-                  </span>
-                ))}
-              </>
-            ) : null}
-          </p>
-          {s.output && "code" in s.output ? (
-            <pre className="mono scroll">{s.output.code}</pre>
-          ) : s.output ? (
-            <ResultTable columns={s.output.columns} rows={s.output.rows.slice(0, 50)} />
+          {diff.hidden ? (
+            <p className="muted">Output is hidden for one or both selected revisions.</p>
+          ) : diff.identical ? (
+            <p className="muted">Selected revisions have identical output.</p>
           ) : (
-            <p className="muted">Output is visible to the task's parties.</p>
+            <ul className="list">
+              {diff.entries.map((entry) => (
+                <li key={`${entry.kind}-${entry.path}`} className="mono small">
+                  <span>[{entry.kind.toUpperCase()}]</span> <strong>{entry.path}</strong>
+                  {entry.before !== undefined && <span> · before: {entry.before}</span>}
+                  {entry.after !== undefined && <span> · after: {entry.after}</span>}
+                </li>
+              ))}
+            </ul>
+          )}
+          {diff.truncated && (
+            <p className="muted small">Long output was truncated at a safe display limit.</p>
           )}
         </div>
-      ))}
+      )}
+      {ordered.map((s) => {
+        const rev = s.revision ?? s.attempt;
+        return (
+          <div key={s.id} className="panel">
+            <div className="card-head">
+              <strong>Revision #{rev}</strong>
+              <StatusBadge status={s.status} />
+            </div>
+            <p className={s.verification.matches ? "ok-text" : "error-text"}>
+              {verificationText(s.verification)}
+            </p>
+            <p className="muted small">
+              {fmtDate(s.created_at)}
+              {s.run_id ? <> · run #{s.run_id}</> : null} · Output sha256{" "}
+              <span className="mono">{short(s.output_sha256, 10)}</span> · on-chain evidence{" "}
+              <span className="mono">{short(s.digest, 10)}</span>
+              {s.evidence?.artifactSha256?.length ? (
+                <>
+                  {" "}
+                  · artifacts{" "}
+                  {s.evidence.artifactSha256.map((h) => (
+                    <span key={h} className="mono">
+                      {short(h, 10)}{" "}
+                    </span>
+                  ))}
+                </>
+              ) : null}
+            </p>
+            {s.output && "code" in s.output ? (
+              <pre className="mono scroll">{s.output.code}</pre>
+            ) : s.output ? (
+              <ResultTable columns={s.output.columns} rows={s.output.rows.slice(0, 50)} />
+            ) : (
+              <p className="muted">Output is visible to the task's parties.</p>
+            )}
+          </div>
+        );
+      })}
     </section>
   );
 }

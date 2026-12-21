@@ -10,6 +10,7 @@ import {
   MAX_JS_TESTS,
   parseCsv,
   runCsvAggregate,
+  substituteTaskTemplate,
 } from "@agentflow/shared";
 import { type FormEvent, useEffect, useId, useMemo, useRef, useState } from "react";
 import { useNavigate } from "react-router";
@@ -229,20 +230,60 @@ function defaultDeadline() {
   return new Date(d.getTime() - d.getTimezoneOffset() * 60_000).toISOString().slice(0, 16);
 }
 
-/** Form values a loaded template fills in; deadline is now + its length. */
-export function templateToForm(t: TaskTemplate, now = Date.now()) {
-  const spec = t.spec.type === "csv-aggregate" ? t.spec : null;
-  return {
-    title: t.title,
-    description: t.description,
-    criteria: t.acceptanceCriteria,
-    csv: spec?.csv ?? "",
-    groupBy: spec?.groupBy ?? "",
-    metrics: (spec?.metrics ?? []).map((m, i) => ({ id: `m${i + 1}`, column: m.column, op: m.op })),
-    decimals: spec?.decimals ?? 2,
-    amount: t.reward.amount,
-    asset: t.reward.asset,
+/** Form values a resolved template fills in; deadline is now + its length. */
+export function templateToForm(
+  t: TaskTemplate,
+  now = Date.now(),
+  variables: Readonly<Record<string, string>> = {},
+) {
+  const resolved = substituteTaskTemplate(
+    {
+      title: t.title,
+      description: t.description,
+      acceptanceCriteria: t.acceptanceCriteria,
+      spec: t.spec,
+      reward: t.reward,
+    },
+    variables,
+  );
+  const common = {
+    title: resolved.title,
+    description: resolved.description,
+    criteria: resolved.acceptanceCriteria,
+    taskType: resolved.spec.type,
+    amount: resolved.reward.amount,
+    asset: resolved.reward.asset,
     deadline: new Date(now + t.deadlineLengthSeconds * 1000),
+    csv: "",
+    groupBy: "",
+    metrics: [] as { id: string; column: string; op: (typeof OPS)[number] }[],
+    decimals: 2,
+    functionName: "solve",
+    prompt: "",
+    publicTests: [] as JsTestRow[],
+  };
+  if (resolved.spec.type === "csv-aggregate") {
+    return {
+      ...common,
+      csv: resolved.spec.csv,
+      groupBy: resolved.spec.groupBy,
+      metrics: resolved.spec.metrics.map((m, i) => ({
+        id: `m${i + 1}`,
+        column: m.column,
+        op: m.op,
+      })),
+      decimals: resolved.spec.decimals,
+    };
+  }
+  return {
+    ...common,
+    functionName: resolved.spec.functionName,
+    prompt: resolved.spec.prompt,
+    publicTests: resolved.spec.tests.map((test, i) => ({
+      id: `p${i + 1}`,
+      args: JSON.stringify(test.args),
+      expected: JSON.stringify(test.expected),
+    })),
   };
 }
 
@@ -278,6 +319,7 @@ export function CreateTask() {
   const [deadline, setDeadline] = useState(defaultDeadline);
   const [templates, setTemplates] = useState<TaskTemplate[]>([]);
   const [templateId, setTemplateId] = useState("");
+  const [templateValues, setTemplateValues] = useState<Record<string, string>>({});
   const [notice, setNotice] = useState<string | null>(null);
   const [error, setError] = useState<string | null>(null);
   const [busy, setBusy] = useState(false);
@@ -318,6 +360,8 @@ export function CreateTask() {
   const deadlineErrorId = `${uid}-deadline-error`;
   const clearFieldError = (field: keyof typeof fieldErrors) =>
     setFieldErrors((prev) => ({ ...prev, [field]: undefined }));
+  const [isPrivate, setIsPrivate] = useState(false);
+  const [inviteInput, setInviteInput] = useState("");
 
   const columns = useMemo(() => {
     try {
@@ -364,7 +408,19 @@ export function CreateTask() {
   }, [functionName, prompt, publicTests, hiddenTests]);
 
   useEffect(() => {
-    if (me) api<TaskTemplate[]>("GET", "/templates").then(setTemplates, () => {});
+    if (!me) return;
+    let active = true;
+    api<TaskTemplate[]>("GET", "/templates").then(
+      (items) => {
+        if (active) setTemplates(items);
+      },
+      (err) => {
+        if (active) setError(err instanceof Error ? err.message : String(err));
+      },
+    );
+    return () => {
+      active = false;
+    };
   }, [me]);
 
   if (!me) return <p>Connect your wallet to post a task.</p>;
@@ -382,43 +438,76 @@ export function CreateTask() {
   const loadTemplate = () => {
     const t = templates.find((x) => x.id === templateId);
     if (!t) return;
-    if (t.spec.type !== "csv-aggregate")
-      return setError(
-        `Template "${t.title}" is a ${t.taskType} task, which this form cannot edit yet.`,
+    try {
+      const f = templateToForm(t, Date.now(), templateValues);
+      setTaskType(f.taskType);
+      setTitle(f.title);
+      setDescription(f.description);
+      setCriteria(f.criteria);
+      setCsv(f.csv);
+      setGroupBy(f.groupBy);
+      setMetrics(f.metrics.length ? f.metrics : metrics);
+      setDecimals(f.decimals);
+      setFunctionName(f.functionName);
+      setPrompt(f.prompt);
+      setPublicTests(f.publicTests.length ? f.publicTests : [newJsTestRow()]);
+      setHiddenTests([]);
+      setAmount(f.amount);
+      setAsset(f.asset);
+      setDeadline(
+        new Date(f.deadline.getTime() - f.deadline.getTimezoneOffset() * 60_000)
+          .toISOString()
+          .slice(0, 16),
       );
-    const f = templateToForm(t);
-    setTitle(f.title);
-    setDescription(f.description);
-    setCriteria(f.criteria);
-    setCsv(f.csv);
-    setGroupBy(f.groupBy);
-    setMetrics(f.metrics.length ? f.metrics : metrics);
-    setDecimals(f.decimals);
-    setAmount(f.amount);
-    setAsset(f.asset);
-    setDeadline(
-      new Date(f.deadline.getTime() - f.deadline.getTimezoneOffset() * 60_000)
-        .toISOString()
-        .slice(0, 16),
-    );
+      setError(null);
+      setNotice(`Loaded template "${t.title}". Funding still happens through the normal flow.`);
+    } catch (err) {
+      setError((err as Error).message);
+    }
+  };
+
+  const instantiateTemplate = async () => {
+    const t = templates.find((x) => x.id === templateId);
+    if (!t) return;
+    setBusy(true);
     setError(null);
-    setNotice(`Loaded template "${t.title}". Funding still happens through the normal flow.`);
+    try {
+      const task = await api<Task>("POST", `/templates/${t.id}/instantiate`, {
+        variables: templateValues,
+      });
+      navigate(`/tasks/${task.id}`);
+    } catch (err) {
+      setError((err as Error).message);
+    } finally {
+      setBusy(false);
+    }
   };
 
   const saveTemplate = async () => {
     setError(null);
     try {
       const length = Math.max(600, Math.round((new Date(deadline).getTime() - Date.now()) / 1000));
+      const templateSpec =
+        taskType === "js-function"
+          ? {
+              type: JS_FUNCTION,
+              version: 1 as const,
+              functionName: functionName.trim(),
+              prompt,
+              tests: parseJsTestRows(publicTests, "Public"),
+            }
+          : spec;
       const saved = await api<TaskTemplate>("POST", "/templates", {
         title,
         description,
         acceptanceCriteria: criteria,
-        spec,
+        spec: templateSpec,
         reward: { asset, amount },
         deadlineLengthSeconds: length,
       });
       setTemplates([saved, ...templates]);
       setTemplateId(saved.id);
+      setTemplateValues(Object.fromEntries(saved.variables.map((name) => [name, ""])));
       setNotice(`Saved template "${saved.title}".`);
     } catch (err) {
       setError((err as Error).message);
@@ -478,6 +567,14 @@ export function CreateTask() {
     }
     setBusy(true);
     try {
+      const invitedAddresses = inviteInput
+        .split(/[\s,]+/)
+        .map((s) => s.trim())
+        .filter(Boolean);
+      const privacyFields = {
+        isPrivate,
+        ...(invitedAddresses.length ? { invitedAddresses } : {}),
+      };
       const body =
         taskType === "js-function"
           ? {
@@ -491,6 +588,7 @@ export function CreateTask() {
               constraints: { maxDurationSeconds: 120 },
               reward: { asset, amount },
               deadline: new Date(deadline).toISOString(),
+              ...privacyFields,
             }
           : {
               title,
@@ -499,6 +597,7 @@ export function CreateTask() {
               spec,
               reward: { asset, amount },
               deadline: new Date(deadline).toISOString(),
+              ...privacyFields,
             };
       const task = await api<Task>("POST", "/tasks", body);
       navigate(`/tasks/${task.id}`);
@@ -524,10 +623,24 @@ export function CreateTask() {
         secrets — the one exception is a js-function task's hidden tests, which only you and the
         platform can see.
       </p>
+      <p className="muted">
+        Save reusable task forms as templates. Use <code>{"{{name}}"}</code> in text fields, reward
+        amount, or string values in the task specification; saved templates prompt for each value.
+      </p>
       <div className="filters">
         <label>
           Template
-          <select value={templateId} onChange={(e) => setTemplateId(e.target.value)}>
+          <select
+            value={templateId}
+            onChange={(e) => {
+              const nextId = e.target.value;
+              const selected = templates.find((t) => t.id === nextId);
+              setTemplateId(nextId);
+              setTemplateValues(
+                Object.fromEntries((selected?.variables ?? []).map((name) => [name, ""])),
+              );
+            }}
+          >
             <option value="">choose a saved template</option>
             {templates.map((t) => (
               <option key={t.id} value={t.id}>
@@ -539,10 +652,40 @@ export function CreateTask() {
         <button type="button" className="ghost" onClick={loadTemplate} disabled={!templateId}>
           Load template
         </button>
+        <button
+          type="button"
+          className="ghost"
+          onClick={instantiateTemplate}
+          disabled={!templateId || busy}
+        >
+          {busy ? "Creating…" : "Create draft from template"}
+        </button>
         <button type="button" className="ghost" onClick={saveTemplate}>
           Save current form as template
         </button>
       </div>
+      {templates.find((t) => t.id === templateId)?.variables.length ? (
+        <fieldset>
+          <legend>Template variables</legend>
+          <p className="muted">Values replace matching {"{{name}}"} placeholders.</p>
+          {templates
+            .find((t) => t.id === templateId)
+            ?.variables.map((name) => (
+              <label key={name}>
+                {name}
+                <input
+                  value={templateValues[name] ?? ""}
+                  onChange={(e) => setTemplateValues({ ...templateValues, [name]: e.target.value })}
+                />
+              </label>
+            ))}
+        </fieldset>
+      ) : null}
+      {taskType === "js-function" && hiddenTests.length > 0 && (
+        <p className="muted">
+          Task templates save public tests only; hidden tests are not included.
+        </p>
+      )}
       {notice && <p className="notice">{notice}</p>}
       <form
         onSubmit={submit}
@@ -821,6 +964,12 @@ export function CreateTask() {
             <FieldError id={deadlineErrorId}>{fieldErrors.deadline}</FieldError>
           </div>
         </div>
+        <PrivacyInviteFields
+          isPrivate={isPrivate}
+          setIsPrivate={setIsPrivate}
+          inviteInput={inviteInput}
+          setInviteInput={setInviteInput}
+        />
         {asset === "USDC" && (
           <p className="notice">
             USDC funding requires the payee account to have a testnet USDC trustline before funding.
@@ -839,6 +988,42 @@ export function CreateTask() {
         </button>
       </form>
     </section>
+  );
+}
+
+export function PrivacyInviteFields({
+  isPrivate,
+  setIsPrivate,
+  inviteInput,
+  setInviteInput,
+}: {
+  isPrivate: boolean;
+  setIsPrivate: (v: boolean) => void;
+  inviteInput: string;
+  setInviteInput: (v: string) => void;
+}) {
+  return (
+    <fieldset>
+      <legend>Visibility & invitations</legend>
+      <label className="inline">
+        <input
+          type="checkbox"
+          checked={isPrivate}
+          onChange={(e) => setIsPrivate(e.target.checked)}
+        />{" "}
+        Private task (visible only to you, invited agents, and the arbiter)
+      </label>
+      <label>
+        Invite agent Stellar addresses (optional, up to 20, comma or newline separated)
+        <textarea
+          className="mono"
+          rows={2}
+          value={inviteInput}
+          onChange={(e) => setInviteInput(e.target.value)}
+          placeholder="G..."
+        />
+      </label>
+    </fieldset>
   );
 }
 
