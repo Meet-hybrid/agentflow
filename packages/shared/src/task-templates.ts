@@ -12,7 +12,8 @@ export function taskTemplateVariableNames(value: unknown): string[] {
         const name = match[1];
         if (name) names.add(name);
       }
-      if (item.replace(VARIABLE_PATTERN, "").includes("{{") || item.includes("}}")) {
+      const textWithoutVariables = item.replace(VARIABLE_PATTERN, "");
+      if (textWithoutVariables.includes("{{") || textWithoutVariables.includes("}}")) {
         throw new Error("template variables must use the form {{name}}");
       }
       return;
