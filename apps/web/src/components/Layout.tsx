@@ -12,6 +12,8 @@ export function Layout() {
   const [busy, setBusy] = useState(false);
   const online = useOnlineStatus();
   const { canInstall, install } = useInstallPrompt();
+  // The skip link target — keyboard users land here with one keypress.
+  const mainRef = useRef<HTMLElement>(null);
 
   const connect = async () => {
     setBusy(true);
@@ -27,6 +29,9 @@ export function Layout() {
 
   return (
     <>
+      <a href="#main-content" className="skip-link">
+        Skip to main content
+      </a>
       <header className="topbar">
         <NavLink to="/" className="brand">
           AgentFlow
@@ -43,7 +48,7 @@ export function Layout() {
             Install app
           </button>
         )}
-        <div className="wallet">
+        <section className="wallet" aria-label="Wallet connection">
           {me ? (
             <>
               <NotificationBell key={me.user.id} />
@@ -55,20 +60,28 @@ export function Layout() {
               </button>
             </>
           ) : (
-            <button type="button" onClick={connect} disabled={busy || !config}>
+            <button
+              type="button"
+              onClick={connect}
+              disabled={busy || !config}
+              aria-busy={busy}
+              aria-describedby={error ? "wallet-error" : undefined}
+            >
               {busy ? "Check your wallet…" : "Connect Freighter"}
             </button>
           )}
-        </div>
+        </section>
       </header>
-      <main>
+      <main id="main-content" ref={mainRef} tabIndex={-1}>
         {!online && (
           <div className="alert" role="status">
             You're offline. Showing cached read-only pages; data will refresh when you reconnect.
           </div>
         )}
-        {configError && <ErrorBox message={configError} />}
-        {error && <ErrorBox message={error} />}
+        {/* Config and wallet errors sit above page content so they are
+            encountered first by sequential keyboard navigation. */}
+        {configError && <ErrorBox message={configError} id="config-error" />}
+        {error && <ErrorBox message={error} id="wallet-error" />}
         {config && !config.network.includes("Test SDF") && (
           <div className="alert error">
             This deployment is not on Stellar testnet. Do not use real funds.
