@@ -100,6 +100,9 @@ export interface Task {
   rejections: number;
   reviewWindowSeconds: number | null;
   submittedAt: string | null;
+  isPrivate?: boolean;
+  latestRevision?: number | null;
+  revisionCount?: number;
   escrow: { contractId: string; network: string };
   createdAt: string;
   updatedAt: string;
@@ -413,6 +416,80 @@ export function getAgentReputation(agentId: string, cursor?: string): Promise<Ag
   const params = new URLSearchParams({ limit: "10" });
   if (cursor) params.set("cursor", cursor);
   return api<AgentReputation>("GET", `/agents/${agentId}/reviews?${params.toString()}`);
+}
+
+export interface TaskInvitation {
+  id: string;
+  taskId: string;
+  agentAddress: string;
+  status: "pending" | "accepted" | "declined" | "revoked";
+  createdAt: string;
+  updatedAt: string;
+}
+
+export function listTaskInvitations(taskId: string): Promise<TaskInvitation[]> {
+  return api<TaskInvitation[]>("GET", `/tasks/${taskId}/invitations`);
+}
+
+export function createTaskInvitations(
+  taskId: string,
+  addresses: string[],
+): Promise<TaskInvitation[]> {
+  return api<TaskInvitation[]>("POST", `/tasks/${taskId}/invitations`, { addresses });
+}
+
+export function acceptTaskInvitation(taskId: string, inviteId: string): Promise<TaskInvitation> {
+  return api<TaskInvitation>("POST", `/tasks/${taskId}/invitations/${inviteId}/accept`);
+}
+
+export function declineTaskInvitation(taskId: string, inviteId: string): Promise<TaskInvitation> {
+  return api<TaskInvitation>("POST", `/tasks/${taskId}/invitations/${inviteId}/decline`);
+}
+
+export function revokeTaskInvitation(taskId: string, inviteId: string): Promise<TaskInvitation> {
+  return api<TaskInvitation>("POST", `/tasks/${taskId}/invitations/${inviteId}/revoke`);
+}
+
+export function updateTaskPrivacy(taskId: string, isPrivate: boolean): Promise<Task> {
+  return api<Task>("PATCH", `/tasks/${taskId}/privacy`, { isPrivate });
+}
+
+export interface SubmissionRevision {
+  id: string;
+  task_id: string;
+  agent_id: string;
+  attempt: number;
+  revision: number;
+  run_id?: string | null;
+  status: string;
+  output?:
+    | { columns: string[]; rows: string[][]; inputRows: number }
+    | { language: "javascript"; code: string };
+  output_sha256: string;
+  digest: string;
+  evidence?: { artifactSha256?: string[] };
+  verification: {
+    matches: boolean;
+    expectedOutputSha256?: string;
+    error?: string;
+    method: string;
+    passed?: number;
+    total?: number;
+    hiddenTestsPassed?: boolean;
+    failures?: { test: number; error?: string; actual?: unknown; expected?: unknown }[];
+  };
+  created_at: string;
+}
+
+export function listSubmissionRevisions(taskId: string): Promise<SubmissionRevision[]> {
+  return api<SubmissionRevision[]>("GET", `/tasks/${taskId}/submissions`);
+}
+
+export function getSubmissionRevision(
+  taskId: string,
+  revision: number,
+): Promise<SubmissionRevision> {
+  return api<SubmissionRevision>("GET", `/tasks/${taskId}/submissions/${revision}`);
 }
 
 export function getDisputeCase(taskId: string): Promise<DisputeCaseView> {
