@@ -100,7 +100,10 @@ export function useChainOp(taskId: string, onDone: () => void) {
       setStep("signing");
       const signed = await signXdr(op.xdr, config.network, me.user.address);
       setStep("submitting");
-      let current = await api<ChainOp>("POST", `/chain-ops/${op.id}/signed`, { signedXdr: signed });
+      let current = await api<ChainOp>("POST", `/chain-ops/${op.id}/signed`, {
+        signedXdr: signed,
+        sponsor: config.sponsorshipEnabled,
+      });
       setOp(current);
       setStep("confirming");
       const until = Date.now() + 180_000;

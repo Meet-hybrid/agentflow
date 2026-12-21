@@ -1,4 +1,5 @@
 import { createReadStream } from "node:fs";
+import { randomUUID } from "node:crypto";
 import {
   addTeamMemberRequest,
   agentReviewReplyRequest,
@@ -157,6 +158,7 @@ import {
 declare module "fastify" {
   interface FastifyRequest {
     principal: Principal | null;
+    traceId: string;
     auditWritten: boolean;
     auditErrorCode: string | null;
   }
@@ -183,10 +185,16 @@ const idParams = z.object({ id: uuid });
 
 export function buildApp({ config, db, chain }: AppDeps) {
   const app = Fastify({
+    requestIdHeader: "x-request-id",
+    requestIdLogLabel: "trace_id",
+    genReqId: randomUUID,
     logger:
       config.LOG_LEVEL === "silent"
         ? false
-        : { level: config.LOG_LEVEL, redact: ["req.headers.authorization", "req.headers.cookie"] },
+        : {
+            level: config.LOG_LEVEL,
+            redact: ["req.headers.authorization", "req.headers.cookie", "req.headers.x-api-key"],
+          },
     bodyLimit: 1024 * 1024,
     trustProxy: false,
   });
@@ -249,6 +257,15 @@ export function buildApp({ config, db, chain }: AppDeps) {
   app.register(helmet);
   app.register(cors, {
     origin: [config.WEB_ORIGIN],
+    methods: ["GET", "POST", "PATCH", "DELETE"],
+    allowedHeaders: [
+      "authorization",
+      "content-type",
+      "x-artifact-filename",
+      "x-artifact-sha256",
+      "x-request-id",
+    ],
+    exposedHeaders: ["content-disposition", "content-length", "x-request-id"],
     methods: ["GET", "POST", "PUT", "PATCH", "DELETE"],
     allowedHeaders: ["authorization", "content-type", "x-artifact-filename", "x-artifact-sha256"],
     exposedHeaders: ["content-disposition", "content-length"],
@@ -260,6 +277,16 @@ export function buildApp({ config, db, chain }: AppDeps) {
   });
 
   app.decorateRequest("principal", null);
+  app.decorateRequest("traceId", "");
+  app.addHook("onRequest", async (req) => {
+    const header = req.headers["x-request-id"];
+    const traceId =
+      typeof header === "string" && /^[A-Za-z0-9._-]{1,128}$/.test(header)
+        ? header
+        : randomUUID();
+    req.traceId = traceId;
+    (req as FastifyRequest & { id: string }).id = traceId;
+    req.principal = await authenticate(db, req);
   app.decorateRequest("auditWritten", false);
   app.decorateRequest("auditErrorCode", null);
 
@@ -278,6 +305,21 @@ export function buildApp({ config, db, chain }: AppDeps) {
       const scope = requiredScope(req.method, url);
       if (scope && !req.principal.scopes.includes(scope)) throw forbidden(`missing scope ${scope}`);
     }
+  });
+  app.addHook("onSend", async (req, reply) => {
+    reply.header("x-request-id", req.traceId);
+  });
+  app.addHook("onResponse", async (req, reply) => {
+    req.log.info(
+      {
+        event: "request",
+        traceId: req.traceId,
+        method: req.method,
+        url: req.url,
+        statusCode: reply.statusCode,
+      },
+      "request completed",
+    );
   });
 
   app.addHook("onRoute", (routeOptions) => {
@@ -402,6 +444,7 @@ export function buildApp({ config, db, chain }: AppDeps) {
     escrowContractId: config.ESCROW_CONTRACT_ID,
     arbiter: config.ARBITER_ADDRESS,
     assets: config.ASSETS,
+    sponsorshipEnabled: config.SPONSOR_ENABLED,
     artifacts: {
       maxBytes: config.ARTIFACT_MAX_BYTES,
       maxPerTask: config.ARTIFACT_MAX_PER_TASK,
@@ -875,6 +918,7 @@ export function buildApp({ config, db, chain }: AppDeps) {
       anyone(req),
       parse(idParams, req.params).id,
       parse(prepareChainOpRequest, req.body),
+      req.traceId,
     );
     reply.status(201);
     return op;
@@ -885,8 +929,16 @@ export function buildApp({ config, db, chain }: AppDeps) {
   );
 
   app.post("/chain-ops/:id/signed", async (req) => {
-    const { signedXdr } = parse(signedTxRequest, req.body);
-    return submitSigned(db, config, chain, anyone(req), parse(idParams, req.params).id, signedXdr);
+    const { signedXdr, sponsor } = parse(signedTxRequest, req.body);
+    return submitSigned(
+      db,
+      config,
+      chain,
+      anyone(req),
+      parse(idParams, req.params).id,
+      signedXdr,
+      sponsor,
+    );
   });
 
   app.get("/chain-ops", async (req) => {

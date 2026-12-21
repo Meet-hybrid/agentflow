@@ -421,7 +421,10 @@ export const prepareChainOpRequest = z.discriminatedUnion("action", [
 ]);
 export type PrepareChainOpRequest = z.infer<typeof prepareChainOpRequest>;
 
-export const signedTxRequest = z.object({ signedXdr: z.string().min(1).max(20_000) });
+export const signedTxRequest = z.object({
+  signedXdr: z.string().min(1).max(20_000),
+  sponsor: z.boolean().optional(),
+});
 
 export const CHAIN_OP_STATUSES = [
   "prepared",

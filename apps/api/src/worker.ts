@@ -38,7 +38,7 @@ export async function pollSubmittedOps({ db, chain, log }: WorkerDeps) {
     try {
       if (await pollOp(db, chain, op, log)) finished++;
     } catch (e) {
-      log.warn({ opId: op.id, err: String(e) }, "poll failed");
+      log.warn({ event: "worker", traceId: op.trace_id, opId: op.id, err: String(e) }, "poll failed");
     }
   }
   return { checked: rows.length, finished };
@@ -80,7 +80,7 @@ export async function reconcileTasks({ db, chain, log }: WorkerDeps, staleSecond
   );
   for (const { id } of rows) {
     await syncTask(db, chain, id).catch((e: unknown) =>
-      log.warn({ taskId: id, err: String(e) }, "sync failed"),
+      log.warn({ event: "worker", taskId: id, err: String(e) }, "sync failed"),
     );
   }
   return rows.length;
