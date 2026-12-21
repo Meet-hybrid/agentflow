@@ -12,9 +12,7 @@ describe("task template variables", () => {
       spec: { csv: "region,amount\n{{region}},{{amount}}\n", decimals: 2 },
     };
     expect(taskTemplateVariableNames(template)).toEqual(["amount", "region"]);
-    expect(
-      substituteTaskTemplate(template, { region: "eu", amount: "$&" }),
-    ).toEqual({
+    expect(substituteTaskTemplate(template, { region: "eu", amount: "$&" })).toEqual({
       title: "Sales for eu",
       spec: { csv: "region,amount\neu,$&\n", decimals: 2 },
     });

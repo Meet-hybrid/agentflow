@@ -2,20 +2,20 @@
 import { z } from "zod";
 import {
   CSV_AGGREGATE,
-  MAX_CSV_BYTES,
   csvAggregateOutputSchema,
   csvAggregateSpecSchema,
+  MAX_CSV_BYTES,
 } from "./csv-aggregate.ts";
+import { canonicalJson } from "./digest.ts";
 import {
   JS_FUNCTION,
-  MAX_JS_SPEC_BYTES,
-  MAX_JS_TESTS,
   jsFunctionOutputSchema,
   jsFunctionSpecSchema,
   jsHiddenTestsSchema,
   jsTestCaseSchema,
+  MAX_JS_SPEC_BYTES,
+  MAX_JS_TESTS,
 } from "./js-function.ts";
-import { canonicalJson } from "./digest.ts";
 import { TASK_STATUSES } from "./lifecycle.ts";
 import { MAX_TEMPLATE_VARIABLES, taskTemplateVariableNames } from "./task-templates.ts";
 
@@ -174,18 +174,25 @@ const templateSpecSchema = z.discriminatedUnion("type", [
     }),
 ]);
 
-const templateRewardAmount = z.string().min(1).max(128).superRefine((amount, ctx) => {
-  try {
-    if (taskTemplateVariableNames(amount).length === 0) {
-      const result = decimalAmount.safeParse(amount);
-      if (!result.success) {
-        ctx.addIssue({ code: "custom", message: result.error.issues[0]?.message ?? "invalid amount" });
+const templateRewardAmount = z
+  .string()
+  .min(1)
+  .max(128)
+  .superRefine((amount, ctx) => {
+    try {
+      if (taskTemplateVariableNames(amount).length === 0) {
+        const result = decimalAmount.safeParse(amount);
+        if (!result.success) {
+          ctx.addIssue({
+            code: "custom",
+            message: result.error.issues[0]?.message ?? "invalid amount",
+          });
+        }
       }
+    } catch (error) {
+      ctx.addIssue({ code: "custom", message: (error as Error).message });
     }
-  } catch (error) {
-    ctx.addIssue({ code: "custom", message: (error as Error).message });
-  }
-});
+  });
 
 const taskTemplateFields = z.object({
   title: z.string().trim().min(3).max(120),
@@ -193,7 +200,11 @@ const taskTemplateFields = z.object({
   acceptanceCriteria: z.string().trim().min(1).max(4000),
   spec: templateSpecSchema,
   reward: z.object({ asset: z.string().min(1).max(12), amount: templateRewardAmount }),
-  deadlineLengthSeconds: z.number().int().min(600).max(89 * 86_400),
+  deadlineLengthSeconds: z
+    .number()
+    .int()
+    .min(600)
+    .max(89 * 86_400),
 });
 
 function validateTemplateVariables(value: unknown, ctx: z.RefinementCtx) {
@@ -230,7 +241,10 @@ export const instantiateTaskTemplateRequest = z
         message: `at most ${MAX_TEMPLATE_VARIABLES} variables may be supplied`,
       });
     }
-    if (entries.reduce((bytes, [name, value]) => bytes + name.length + value.length, 0) > 512 * 1024) {
+    if (
+      entries.reduce((bytes, [name, value]) => bytes + name.length + value.length, 0) >
+      512 * 1024
+    ) {
       ctx.addIssue({
         code: "custom",
         path: ["variables"],

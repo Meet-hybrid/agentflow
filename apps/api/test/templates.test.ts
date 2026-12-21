@@ -94,21 +94,15 @@ describe("task templates (#92)", () => {
       "reward",
     ]);
 
-    const instantiated = await call(
-      h,
-      "POST",
-      `/templates/${created.body.id}/instantiate`,
-      me,
-      {
-        variables: {
-          region: "eu",
-          amount: "12.5",
-          groupColumn: "region",
-          metricColumn: "amount",
-          reward: "2.75",
-        },
+    const instantiated = await call(h, "POST", `/templates/${created.body.id}/instantiate`, me, {
+      variables: {
+        region: "eu",
+        amount: "12.5",
+        groupColumn: "region",
+        metricColumn: "amount",
+        reward: "2.75",
       },
-    );
+    });
     expect(instantiated.status).toBe(201);
     expect(instantiated.body).toMatchObject({
       title: "Sales for eu",
@@ -127,13 +121,11 @@ describe("task templates (#92)", () => {
 
   it("rejects missing, extra, and invalid variable values", async () => {
     const me = await signIn(h);
-    const created = await call(
-      h,
-      "POST",
-      "/templates",
-      me,
-      { ...body, title: "Sales for {{region}}", reward: { asset: "XLM", amount: "{{reward}}" } },
-    );
+    const created = await call(h, "POST", "/templates", me, {
+      ...body,
+      title: "Sales for {{region}}",
+      reward: { asset: "XLM", amount: "{{reward}}" },
+    });
     const path = `/templates/${created.body.id}/instantiate`;
     expect((await call(h, "POST", path, me, { variables: { reward: "2" } })).status).toBe(400);
     expect(

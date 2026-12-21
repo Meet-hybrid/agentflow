@@ -595,16 +595,16 @@ export function CreateTask() {
                 {name}
                 <input
                   value={templateValues[name] ?? ""}
-                  onChange={(e) =>
-                    setTemplateValues({ ...templateValues, [name]: e.target.value })
-                  }
+                  onChange={(e) => setTemplateValues({ ...templateValues, [name]: e.target.value })}
                 />
               </label>
             ))}
         </fieldset>
       ) : null}
       {taskType === "js-function" && hiddenTests.length > 0 && (
-        <p className="muted">Task templates save public tests only; hidden tests are not included.</p>
+        <p className="muted">
+          Task templates save public tests only; hidden tests are not included.
+        </p>
       )}
       {notice && <p className="notice">{notice}</p>}
       <form onSubmit={submit} className="form">
