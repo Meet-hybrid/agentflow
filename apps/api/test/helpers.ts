@@ -30,6 +30,7 @@ export interface SetupOptions {
   artifactMaxPerTask?: number;
   artifactContentTypes?: string;
   adminApiKey?: string;
+  rateLimits?: string;
 }
 
 export async function setup(options: SetupOptions = {}): Promise<Harness> {
@@ -57,6 +58,7 @@ export async function setup(options: SetupOptions = {}): Promise<Harness> {
     ...(options.artifactContentTypes
       ? { ARTIFACT_ALLOWED_CONTENT_TYPES: options.artifactContentTypes }
       : {}),
+    ...(options.rateLimits ? { API_RATE_LIMITS: options.rateLimits } : {}),
   });
   const chain = new FakeChain(contractId, PASS);
   const app = buildApp({ config, db, chain });

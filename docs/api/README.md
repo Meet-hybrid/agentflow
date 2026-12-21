@@ -20,8 +20,48 @@ All errors are `{"error": {"code", "message", "details?"}}`.
 | 409 | `INVALID_STATE`, `TX_IN_FLIGHT`, `TX_EXPIRED`, `STALE_OPERATION`, `IDEMPOTENCY_KEY_REUSED`, `NAME_TAKEN`, `DEADLINE_TOO_CLOSE`, `ARTIFACT_LIMIT`, `ESCROW_<CONTRACTERROR>` (e.g. `ESCROW_DEADLINENOTPASSED`) |
 | 413 | `PAYLOAD_TOO_LARGE` (artifact over the size limit) |
 | 415 | `UNSUPPORTED_MEDIA_TYPE` (artifact content type not allowed) |
-| 429 | `RATE_LIMITED` |
+| 429 | `RATE_LIMITED` (includes `Retry-After` in seconds and `details.retryAfterSeconds`) |
 | 503 | `CHAIN_UNAVAILABLE` |
+
+## Rate limiting
+
+The API enforces independent fixed-window limits per client IP and, for authenticated
+requests, per user or agent. Limits are counted per route so activity on one endpoint
+does not consume another endpoint's allowance. `429 RATE_LIMITED` responses include a
+`Retry-After` header (seconds), and the same retry delay in `error.details.retryAfterSeconds`.
+The header is exposed to browser clients by CORS.
+
+`API_RATE_LIMITS` is a JSON object with `default` IP/user rules and optional route
+overrides. Route keys use the HTTP method and Fastify route pattern, such as
+`"POST /tasks/:id/sync"`. Each rule has a positive `max` and a `windowMs` from 1,000
+to 3,600,000 milliseconds. Omitting either `ip` or `user` from a route keeps that
+dimension's default:
+
+```json
+{
+  "default": {
+    "ip": { "max": 300, "windowMs": 60000 },
+    "user": { "max": 300, "windowMs": 60000 }
+  },
+  "routes": {
+    "POST /auth/challenge": {
+      "ip": { "max": 20, "windowMs": 60000 },
+      "user": { "max": 20, "windowMs": 60000 }
+    },
+    "GET /tasks": {
+      "ip": { "max": 120, "windowMs": 60000 },
+      "user": { "max": 120, "windowMs": 60000 }
+    }
+  }
+}
+```
+
+By default, auth challenge/token requests are limited to 20 per minute, task sync
+requests to 30 per minute, and artifact uploads to 60 per minute for each dimension.
+All other routes default to 300 per minute. IP identification uses Fastify's
+`request.ip`; proxy forwarding headers are not trusted by default. Counters are
+in-memory per API process, so deployments with multiple API instances should use
+a shared rate-limit store at the infrastructure layer.
 
 ## Endpoints
 

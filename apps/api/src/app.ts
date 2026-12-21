@@ -168,6 +168,11 @@ export interface AppDeps {
   chain: ChainGateway;
 }
 
+interface UserRateLimitBucket {
+  count: number;
+  resetAt: number;
+}
+
 function parse<S extends z.ZodType>(schema: S, value: unknown): z.infer<S> {
   const result = schema.safeParse(value);
   if (!result.success) {
@@ -182,6 +187,15 @@ function parse<S extends z.ZodType>(schema: S, value: unknown): z.infer<S> {
 const idParams = z.object({ id: uuid });
 
 export function buildApp({ config, db, chain }: AppDeps) {
+  const rateLimitsFor = (method: string, route: string) => {
+    const endpoint = config.API_RATE_LIMITS.routes[`${method} ${route}`];
+    return {
+      ip: endpoint?.ip ?? config.API_RATE_LIMITS.default.ip,
+      user: endpoint?.user ?? config.API_RATE_LIMITS.default.user,
+    };
+  };
+  const userRateLimitBuckets = new Map<string, UserRateLimitBucket>();
+  const registeredRateLimitRoutes = new Set<string>();
   const app = Fastify({
     logger:
       config.LOG_LEVEL === "silent"
@@ -251,17 +265,27 @@ export function buildApp({ config, db, chain }: AppDeps) {
     origin: [config.WEB_ORIGIN],
     methods: ["GET", "POST", "PUT", "PATCH", "DELETE"],
     allowedHeaders: ["authorization", "content-type", "x-artifact-filename", "x-artifact-sha256"],
-    exposedHeaders: ["content-disposition", "content-length"],
+    exposedHeaders: ["content-disposition", "content-length", "retry-after"],
   });
   app.register(rateLimit, {
-    max: 300,
-    timeWindow: "1 minute",
-    keyGenerator: (req) => req.headers.authorization?.slice(7, 40) ?? req.ip,
+    max: config.API_RATE_LIMITS.default.ip.max,
+    timeWindow: config.API_RATE_LIMITS.default.ip.windowMs,
+    keyGenerator: (req) =>
+      `${req.ip}:${req.method}:${req.routeOptions.url ?? "__unmatched__"}`,
   });
 
   app.decorateRequest("principal", null);
   app.decorateRequest("auditWritten", false);
   app.decorateRequest("auditErrorCode", null);
+
+  const userBucketCleanup = setInterval(() => {
+    const now = Date.now();
+    for (const [key, bucket] of userRateLimitBuckets) {
+      if (bucket.resetAt <= now) userRateLimitBuckets.delete(key);
+    }
+  }, 60_000);
+  userBucketCleanup.unref();
+  app.addHook("onClose", async () => clearInterval(userBucketCleanup));
 
   app.addHook("onRequest", async (req) => {
     const url = req.routeOptions.url ?? "";
@@ -280,10 +304,50 @@ export function buildApp({ config, db, chain }: AppDeps) {
     }
   });
 
+  app.addHook("preHandler", async (req, reply) => {
+    const principal = req.principal;
+    if (!principal) return;
+
+    const route = req.routeOptions.url ?? "__unmatched__";
+    const rule = rateLimitsFor(req.method, route).user;
+    const key = `${principal.kind}:${principal.id}:${req.method}:${route}`;
+    const now = Date.now();
+    let bucket = userRateLimitBuckets.get(key);
+    if (!bucket || bucket.resetAt <= now) {
+      bucket = { count: 0, resetAt: now + rule.windowMs };
+    }
+    bucket.count++;
+    userRateLimitBuckets.set(key, bucket);
+    if (bucket.count <= rule.max) return;
+
+    const retryAfterSeconds = Math.max(1, Math.ceil((bucket.resetAt - now) / 1000));
+    reply
+      .header("retry-after", String(retryAfterSeconds))
+      .header("x-ratelimit-limit", String(rule.max))
+      .header("x-ratelimit-remaining", "0")
+      .header("x-ratelimit-reset", String(Math.ceil(bucket.resetAt / 1000)));
+    throw new ApiError(
+      429,
+      "RATE_LIMITED",
+      `Rate limit exceeded. Retry after ${retryAfterSeconds} seconds.`,
+      { retryAfterSeconds },
+    );
+  });
+
   app.addHook("onRoute", (routeOptions) => {
     const methods = Array.isArray(routeOptions.method)
       ? routeOptions.method
       : [routeOptions.method];
+    const route = routeOptions.url ?? "";
+    for (const method of methods) registeredRateLimitRoutes.add(`${method} ${route}`);
+    const ipRules = methods.map((method) => rateLimitsFor(method, route).ip);
+    const ipRule = ipRules.reduce((strictest, rule) =>
+      rule.max < strictest.max ? rule : strictest,
+    );
+    routeOptions.config = {
+      ...routeOptions.config,
+      rateLimit: { max: ipRule.max, timeWindow: ipRule.windowMs },
+    };
     if (!methods.some((m) => isWriteRequest(m))) return;
     const orig = routeOptions.handler;
     routeOptions.handler = function auditedHandler(req, reply) {
@@ -324,6 +388,15 @@ export function buildApp({ config, db, chain }: AppDeps) {
         () => orig.call(this, req, reply),
       );
     };
+  });
+
+  app.addHook("onReady", async () => {
+    const unknownRoutes = Object.keys(config.API_RATE_LIMITS.routes).filter(
+      (route) => !registeredRateLimitRoutes.has(route),
+    );
+    if (unknownRoutes.length) {
+      throw new Error(`API_RATE_LIMITS contains unknown route(s): ${unknownRoutes.join(", ")}`);
+    }
   });
 
   app.addHook("onResponse", async (req, reply) => {
@@ -375,7 +448,24 @@ export function buildApp({ config, db, chain }: AppDeps) {
       }
       if (err.statusCode === 429) {
         req.auditErrorCode = "RATE_LIMITED";
-        return reply.status(429).send({ error: { code: "RATE_LIMITED", message: err.message } });
+        const retryAfterHeader = reply.getHeader("retry-after");
+        const fallbackRetryAfterSeconds = Math.ceil(
+          rateLimitsFor(req.method, req.routeOptions.url ?? "__unmatched__").ip.windowMs / 1000,
+        );
+        const parsedRetryAfter = Number(retryAfterHeader);
+        const retryAfterSeconds = Number.isFinite(parsedRetryAfter)
+          ? Math.max(1, Math.ceil(parsedRetryAfter))
+          : Math.max(1, fallbackRetryAfterSeconds);
+        if (retryAfterHeader === undefined) {
+          reply.header("retry-after", String(retryAfterSeconds));
+        }
+        return reply.status(429).send({
+          error: {
+            code: "RATE_LIMITED",
+            message: err.message,
+            details: { retryAfterSeconds },
+          },
+        });
       }
       if (err.statusCode && err.statusCode < 500) {
         req.auditErrorCode = err.code ?? "BAD_REQUEST";
@@ -418,9 +508,7 @@ export function buildApp({ config, db, chain }: AppDeps) {
 
   // ----- Auth -----------------------------------------------------------------
 
-  const authLimit = { config: { rateLimit: { max: 20, timeWindow: "1 minute" } } };
-
-  app.post("/auth/challenge", authLimit, async (req) => {
+  app.post("/auth/challenge", async (req) => {
     const { address } = parse(challengeRequest, req.body);
     return {
       transaction: createChallenge(sep10, address),
@@ -428,7 +516,7 @@ export function buildApp({ config, db, chain }: AppDeps) {
     };
   });
 
-  app.post("/auth/token", authLimit, async (req) => {
+  app.post("/auth/token", async (req) => {
     const { transaction } = parse(tokenRequest, req.body);
     let address: string;
     try {
@@ -720,15 +808,11 @@ export function buildApp({ config, db, chain }: AppDeps) {
     });
   });
 
-  app.post(
-    "/tasks/:id/sync",
-    { config: { rateLimit: { max: 30, timeWindow: "1 minute" } } },
-    async (req) => {
-      const who = anyone(req);
-      const task = await syncTask(db, chain, parse(idParams, req.params).id);
-      return taskView(config, task, { includeSpec: true, viewer: who });
-    },
-  );
+  app.post("/tasks/:id/sync", async (req) => {
+    const who = anyone(req);
+    const task = await syncTask(db, chain, parse(idParams, req.params).id);
+    return taskView(config, task, { includeSpec: true, viewer: who });
+  });
 
   app.post("/tasks/:id/applications", async (req, reply) => {
     const { message } = parse(applyRequest, req.body ?? {});
@@ -784,24 +868,20 @@ export function buildApp({ config, db, chain }: AppDeps) {
 
   // ----- Artifacts --------------------------------------------------------------
 
-  app.post(
-    "/tasks/:id/artifacts",
-    { config: { rateLimit: { max: 60, timeWindow: "1 minute" } } },
-    async (req, reply) => {
-      const who = anyone(req);
-      if (!Buffer.isBuffer(req.body)) {
-        throw unsupportedMediaType("send the file bytes as the request body");
-      }
-      const artifact = await uploadArtifact(db, config, who, parse(idParams, req.params).id, {
-        body: req.body,
-        contentType: req.headers["content-type"],
-        filename: req.headers["x-artifact-filename"],
-        providedSha256: req.headers["x-artifact-sha256"],
-      });
-      reply.status(201);
-      return artifact;
-    },
-  );
+  app.post("/tasks/:id/artifacts", async (req, reply) => {
+    const who = anyone(req);
+    if (!Buffer.isBuffer(req.body)) {
+      throw unsupportedMediaType("send the file bytes as the request body");
+    }
+    const artifact = await uploadArtifact(db, config, who, parse(idParams, req.params).id, {
+      body: req.body,
+      contentType: req.headers["content-type"],
+      filename: req.headers["x-artifact-filename"],
+      providedSha256: req.headers["x-artifact-sha256"],
+    });
+    reply.status(201);
+    return artifact;
+  });
 
   app.get("/tasks/:id/artifacts", async (req) =>
     listArtifacts(db, config, anyone(req), parse(idParams, req.params).id),
