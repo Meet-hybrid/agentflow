@@ -30,6 +30,8 @@ pnpm test
 
 The script creates `agentflow` and `agentflow_test` databases on `127.0.0.1:55432`. Tests connect to `agentflow_test` and recreate its `public` schema; use only this dedicated test database, as its data is discarded. Stop the container with `bash scripts/db.sh down`.
 
+For manual browser verification of funding, submission reviews, public reviews, disputes, and arbiter resolution, follow the [manual browser checklist](manual-browser-checklist.md).
+
 Rust stable (including `rustfmt`, `clippy`, and the `wasm32v1-none` target) is required for contract tests and builds. Stellar CLI 28 is needed to build the contract WASM; neither is needed for routine TypeScript work. Testnet deployment and running the full application require additional setup described in [the deployment guide](../deployment/testnet.md).
 
 | Command | What it does |
