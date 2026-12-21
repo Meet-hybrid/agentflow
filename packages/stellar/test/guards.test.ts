@@ -36,7 +36,7 @@ const user = Keypair.random();
 const source = user.publicKey();
 const contractId = StrKey.encodeContract(Buffer.alloc(32, 1));
 const taskId = "ab".repeat(32);
-const expected = { contractId, taskId, source, fn: "approve", maxFee: 500n };
+const expected = { contractId, taskId, source, fn: "approve", maxFee: 500n, args: [taskId] };
 const approve = new Contract(contractId).call("approve", bytes32(taskId));
 function build(op = approve, fee = "500", extra = false) {
   const builder = new TransactionBuilder(new Account(source, "1"), {
@@ -79,10 +79,74 @@ const validCalls: EscrowCall[] = [
   { fn: "abandon", taskId },
   { fn: "refund", taskId },
 ];
+
+function expectedArgs(call: EscrowCall): unknown[] {
+  switch (call.fn) {
+    case "fund":
+      return [
+        call.taskId,
+        call.client,
+        call.token,
+        call.amount.toString(),
+        String(call.deadline),
+      ];
+    case "assign":
+      return [call.taskId, call.payee];
+    case "submit":
+      return [call.taskId, call.evidence];
+    case "dispute":
+      return [call.taskId, call.by];
+    case "resolve":
+      return [call.taskId, call.payeeBps];
+    default:
+      return [call.taskId];
+  }
+}
+
 it.each(validCalls)("accepts the SDK encoding for $fn", (call) => {
   const tx = build(contract.call(call.fn, ...encodeArgs(call)));
   const invocation = inspectEscrowTx(tx.toXdr(), network);
-  assertEscrowTx(invocation, { ...expected, fn: call.fn });
+  assertEscrowTx(invocation, { ...expected, fn: call.fn, args: expectedArgs(call) });
+});
+
+it("blocks altered funding destinations and amounts by default", () => {
+  const call: EscrowCall = {
+    fn: "fund",
+    taskId,
+    client: source,
+    token: contractId,
+    amount: 100n,
+    deadline: 4102444800,
+  };
+  const altered = {
+    ...call,
+    client: Keypair.random().publicKey(),
+    token: Keypair.random().publicKey(),
+    amount: 200n,
+  };
+  const tx = build(contract.call("fund", ...encodeArgs(altered)));
+  const invocation = inspectEscrowTx(tx.toXdr(), network);
+  expect(() =>
+    assertEscrowTx(invocation, { ...expected, fn: "fund", args: expectedArgs(call) }),
+  ).toThrow(/argument 2 does not match; argument 3 does not match; argument 4 does not match/);
+});
+
+it("blocks invalid funding amounts and resolution splits during decoding", () => {
+  const invalidFund = {
+    fn: "fund" as const,
+    taskId,
+    client: source,
+    token: contractId,
+    amount: -1n,
+    deadline: 4102444800,
+  };
+  const badFund = build(contract.call("fund", ...encodeArgs(invalidFund)));
+  expect(() => inspectEscrowTx(badFund.toXdr(), network)).toThrow(/fund amount must be positive/);
+
+  const badResolve = build(
+    contract.call("resolve", bytes32(taskId), nativeToScVal(10_001, { type: "u32" })),
+  );
+  expect(() => inspectEscrowTx(badResolve.toXdr(), network)).toThrow(/must not exceed 10000/);
 });
 
 it.each([
