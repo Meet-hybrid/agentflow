@@ -22,7 +22,7 @@ describe("task template variables", () => {
     expect(() => taskTemplateVariableNames("Hello {{bad-name}}")).toThrow(
       "template variables must use the form {{name}}",
     );
-    expect(() => taskTemplateVariableNames("Hello {{name}}}")).toThrow(
+    expect(() => taskTemplateVariableNames("Hello {{name}}}}")).toThrow(
       "template variables must use the form {{name}}",
     );
     expect(() => substituteTaskTemplate("Hello {{name}}", {})).toThrow(
