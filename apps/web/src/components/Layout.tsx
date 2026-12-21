@@ -149,6 +149,7 @@ export function NotificationBell() {
         type="button"
         ref={trigger}
         aria-expanded={open}
+        aria-controls={open ? "notification-panel" : undefined}
         aria-label={`${count} unread notifications`}
         onClick={() => {
           setOpen(!open);
@@ -187,6 +188,7 @@ export function NotificationPanel({
 }) {
   return (
     <section
+      id="notification-panel"
       aria-label="Notifications"
       style={{
         position: "fixed",

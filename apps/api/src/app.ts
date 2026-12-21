@@ -109,6 +109,8 @@ import {
   revokeInvite,
   updateTaskPrivacy,
 } from "./services/invites.ts";
+import { metrics, withSpan } from "./services/metrics.ts";
+import { previousKeys } from "./services/secretsManager.ts";
 import {
   agentReputation,
   apply,
@@ -192,7 +194,9 @@ export function buildApp({ config, db, chain }: AppDeps) {
   });
 
   const sep10: Sep10Config = {
-    serverSecret: config.SEP10_SERVER_SECRET,
+    get serverSecret() {
+      return config.SEP10_SERVER_SECRET;
+    },
     homeDomain: config.SEP10_HOME_DOMAIN,
     webAuthDomain: config.SEP10_HOME_DOMAIN,
     networkPassphrase: config.STELLAR_NETWORK_PASSPHRASE,
@@ -411,6 +415,11 @@ export function buildApp({ config, db, chain }: AppDeps) {
 
   app.get("/openapi.json", async () => openApiDocument(config));
 
+  app.get("/metrics", async (_req, reply) => {
+    reply.header("content-type", "text/plain; version=0.0.4; charset=utf-8");
+    return metrics.renderPrometheus();
+  });
+
   app.get("/admin/audit-logs", async (req) => {
     requireAdmin(config, req);
     return listAuditLogs(db, parse(auditLogQuery, req.query));
@@ -434,7 +443,16 @@ export function buildApp({ config, db, chain }: AppDeps) {
     try {
       address = verifyChallenge(sep10, transaction);
     } catch (e) {
-      throw unauthorized(`challenge rejected: ${(e as Error).message}`);
+      const previous = previousKeys(config);
+      if (!previous) throw unauthorized(`challenge rejected: ${(e as Error).message}`);
+      try {
+        address = verifyChallenge(
+          { ...sep10, serverSecret: previous.SEP10_SERVER_SECRET },
+          transaction,
+        );
+      } catch {
+        throw unauthorized("challenge rejected");
+      }
     }
     const hash = Buffer.from(
       TransactionBuilder.fromXDR(transaction, config.STELLAR_NETWORK_PASSPHRASE).hash(),
@@ -661,7 +679,9 @@ export function buildApp({ config, db, chain }: AppDeps) {
 
   app.post("/tasks", async (req, reply) => {
     const client = user(req);
-    const task = await createTask(db, config, client, parse(createTaskRequest, req.body));
+    const task = await withSpan(req.log, "task.create", async (ctx) =>
+      createTask(db, config, client, parse(createTaskRequest, req.body), ctx.traceId),
+    );
     reply.status(201);
     return taskView(config, task, { includeSpec: true, viewer: client });
   });
@@ -868,13 +888,13 @@ export function buildApp({ config, db, chain }: AppDeps) {
   // ----- Chain operations -------------------------------------------------------
 
   app.post("/tasks/:id/chain-ops", async (req, reply) => {
-    const op = await prepareOp(
-      db,
-      config,
-      chain,
-      anyone(req),
-      parse(idParams, req.params).id,
-      parse(prepareChainOpRequest, req.body),
+    const taskId = parse(idParams, req.params).id;
+    const input = parse(prepareChainOpRequest, req.body);
+    const op = await withSpan(
+      req.log,
+      `task.${input.action}`,
+      () => prepareOp(db, config, chain, anyone(req), taskId, input),
+      taskId,
     );
     reply.status(201);
     return op;
@@ -886,7 +906,15 @@ export function buildApp({ config, db, chain }: AppDeps) {
 
   app.post("/chain-ops/:id/signed", async (req) => {
     const { signedXdr } = parse(signedTxRequest, req.body);
-    return submitSigned(db, config, chain, anyone(req), parse(idParams, req.params).id, signedXdr);
+    return submitSigned(
+      db,
+      config,
+      chain,
+      anyone(req),
+      parse(idParams, req.params).id,
+      signedXdr,
+      req.log,
+    );
   });
 
   app.get("/chain-ops", async (req) => {

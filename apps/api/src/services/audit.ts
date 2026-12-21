@@ -5,6 +5,7 @@ import type { Principal } from "../auth.ts";
 import type { Config } from "../config.ts";
 import type { Db, Tx } from "../db/pool.ts";
 import { forbidden, unauthorized } from "../errors.ts";
+import { previousKeys } from "./secretsManager.ts";
 
 const MAX_AUDIT_DETAIL_BYTES = 1024;
 const WRITE_METHODS = new Set(["POST", "PATCH", "PUT", "DELETE"]);
@@ -295,8 +296,12 @@ export function requireAdmin(config: Config, req: FastifyRequest): void {
     throw unauthorized("admin key not configured");
   }
   const a = Buffer.from(provided, "utf8");
-  const b = Buffer.from(config.ADMIN_API_KEY, "utf8");
-  if (a.length !== b.length || !timingSafeEqual(a, b)) {
+  const matches = (value: string) => {
+    const b = Buffer.from(value, "utf8");
+    return a.length === b.length && timingSafeEqual(a, b);
+  };
+  const previous = previousKeys(config)?.ADMIN_API_KEY;
+  if (!matches(config.ADMIN_API_KEY) && !(previous && matches(previous))) {
     throw unauthorized("invalid admin key");
   }
 }

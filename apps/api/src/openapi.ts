@@ -67,6 +67,7 @@ const routes: [string, string, string, Auth, z.ZodType?, QueryParam[]?][] = [
     "user",
   ],
   ["post", "/notifications/read-all", "Mark all your notices read", "user"],
+  ["get", "/metrics", "Prometheus text metrics", "none"],
   ["get", "/health", "Liveness and database check", "none"],
   ["get", "/config", "Network, escrow contract, arbiter and supported assets", "none"],
   [
@@ -458,7 +459,13 @@ export function openApiDocument(
           }
         : {}),
       responses: {
-        "2XX": { description: "Success" },
+        "2XX":
+          path === "/metrics"
+            ? {
+                description: "Prometheus exposition",
+                content: { "text/plain": { schema: { type: "string" } } },
+              }
+            : { description: "Success" },
         default: {
           description: "Error",
           content: { "application/json": { schema: { $ref: "#/components/schemas/Error" } } },
