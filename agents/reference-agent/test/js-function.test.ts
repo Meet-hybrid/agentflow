@@ -96,4 +96,74 @@ describe("js-function executor", () => {
     const text = describeFailures(spec, [{ test: 2, error: "time limit exceeded" }], 2, 3);
     expect(text).toContain("test 2: median(...[[7]]) failed: time limit exceeded");
   });
+
+  it("retries once when the reply repeats the canary and fails if it repeats again", async () => {
+    let seenCanary = "";
+    const feedback: (string | undefined)[] = [];
+    const logs: Record<string, unknown>[] = [];
+    const writer: CodeWriter = {
+      model: "fake-model",
+      start(_spec, opts) {
+        seenCanary = opts?.canary ?? "";
+        let i = 0;
+        return {
+          async next(fb) {
+            feedback.push(fb);
+            i++;
+            if (i === 1) return `function median(xs) { /* ${seenCanary} */ return 2; }`;
+            return RIGHT;
+          },
+        };
+      },
+    };
+    const r = await jsFunctionExecutor({ writer, log: (e) => logs.push(e) }).execute(spec, {
+      timeoutMs: 60_000,
+    });
+    expect((r.output as { code: string }).code).toBe(RIGHT);
+    expect(feedback).toHaveLength(2);
+    expect(feedback[1]).toContain("output repeated internal canary");
+    expect(JSON.stringify(logs)).not.toContain(seenCanary);
+
+    const alwaysCanary: CodeWriter = {
+      model: "fake-model",
+      start(_spec, opts) {
+        seenCanary = opts?.canary ?? "";
+        return {
+          async next() {
+            return `function median(xs) { /* ${seenCanary} */ return 2; }`;
+          },
+        };
+      },
+    };
+    const err = await jsFunctionExecutor({ writer: alwaysCanary })
+      .execute(spec, { timeoutMs: 60_000 })
+      .catch((e) => e);
+    expect(err).toBeInstanceOf(SandboxError);
+    expect(err.kind).toBe("task_error");
+    expect(err.message).toContain("output repeated internal canary");
+    expect(err.message).not.toContain(seenCanary);
+  });
+
+  it("rejects forbidden code forms without logging full code and retries once", async () => {
+    const logs: Record<string, unknown>[] = [];
+    const { writer, feedback } = scripted([
+      "const fs = require('fs'); function median() { return 0; }",
+      RIGHT,
+    ]);
+    const r = await jsFunctionExecutor({ writer, log: (e) => logs.push(e) }).execute(spec, {
+      timeoutMs: 60_000,
+    });
+    expect((r.output as { code: string }).code).toBe(RIGHT);
+    expect(feedback).toHaveLength(2);
+    expect(feedback[1]).toContain("require() calls are forbidden");
+    expect(JSON.stringify(logs)).not.toContain("const fs = require('fs')");
+
+    const alwaysBad = scripted(["function median() { globalThis.x = 1; return 0; }"]);
+    const err = await jsFunctionExecutor({ writer: alwaysBad.writer })
+      .execute(spec, { timeoutMs: 60_000 })
+      .catch((e) => e);
+    expect(err).toBeInstanceOf(SandboxError);
+    expect(err.kind).toBe("task_error");
+    expect(err.message).toContain("writes to globals are forbidden");
+  });
 });
