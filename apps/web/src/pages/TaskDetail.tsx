@@ -1559,11 +1559,7 @@ function TaskReviewSection({ task, role }: { task: Task; role: string }) {
               maxLength={2000}
             />
           </label>
-          <button
-            type="button"
-            onClick={() => void save(false)}
-            disabled={saving || !validRating}
-          >
+          <button type="button" onClick={() => void save(false)} disabled={saving || !validRating}>
             {saving ? "Saving…" : "Post review"}
           </button>
         </div>
