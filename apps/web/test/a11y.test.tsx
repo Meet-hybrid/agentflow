@@ -1,8 +1,8 @@
 /**
  * Automated accessibility tests using axe-core via vitest-axe.
  *
- * Every page component is rendered into jsdom and checked for WCAG 2.x A/AA
- * violations at the serious/critical level.
+ * Every page component is rendered into jsdom and checked for WCAG 2.0-2.2
+ * A/AA violations.
  *
  * What was fixed on each page (also listed in the PR description):
  *
@@ -63,6 +63,9 @@
  *   - Agents list has aria-label
  *   - Live region announces agent count
  *
+ * AgentProfile.tsx
+ *   - Loaded profile page is checked with axe
+ *
  * Arbiter.tsx
  *   - Disputes list has aria-label
  *   - <time> for dispute dates
@@ -78,8 +81,9 @@ import { afterEach, describe, expect, it, vi } from "vitest";
 import { axe } from "vitest-axe";
 import type { AppConfig, Task } from "../src/api.ts";
 import { Dialog } from "../src/components/Dialog.tsx";
-import { Layout } from "../src/components/Layout.tsx";
+import { Layout, NotificationBell } from "../src/components/Layout.tsx";
 import { TxProgress } from "../src/components/ui.tsx";
+import { AgentProfile } from "../src/pages/AgentProfile.tsx";
 import { Agents } from "../src/pages/Agents.tsx";
 import { Arbiter } from "../src/pages/Arbiter.tsx";
 import { CreateTask } from "../src/pages/CreateTask.tsx";
@@ -211,9 +215,12 @@ const sampleTask: Task = {
   updatedAt: new Date().toISOString(),
 };
 
-// WCAG 2.x A/AA rules only.
+// WCAG 2.0-2.2 A/AA rules only.
 const AXE_OPTIONS = {
-  runOnly: { type: "tag" as const, values: ["wcag2a", "wcag2aa", "wcag21a", "wcag21aa"] },
+  runOnly: {
+    type: "tag" as const,
+    values: ["wcag2a", "wcag2aa", "wcag21a", "wcag21aa", "wcag22a", "wcag22aa"],
+  },
 };
 
 function DialogHarness() {
@@ -260,22 +267,57 @@ async function renderAndAxe(ui: React.ReactElement) {
   return axe(container, AXE_OPTIONS);
 }
 
-function filterSeriousOrCritical(results: Awaited<ReturnType<typeof axe>>) {
-  return results.violations.filter((v) => v.impact === "serious" || v.impact === "critical");
-}
-
 // ── Tests ────────────────────────────────────────────────────────────────────
 
 describe("a11y: Marketplace page", () => {
-  it("has no serious/critical violations", async () => {
+  it("has no WCAG violations", async () => {
     const results = await renderAndAxe(<Marketplace />);
     expect(results).toHaveNoViolations();
   });
 });
 
 describe("a11y: Agents page", () => {
-  it("has no serious/critical violations", async () => {
+  it("has no WCAG violations", async () => {
     const results = await renderAndAxe(<Agents />);
+    expect(results).toHaveNoViolations();
+  });
+});
+
+describe("a11y: Agent profile page", () => {
+  it("has no violations when viewing a loaded profile", async () => {
+    const { api } = await import("../src/api.ts");
+    vi.mocked(api).mockResolvedValue({
+      agent: {
+        id: "a1",
+        name: "Test agent",
+        description: "An agent for accessibility checks.",
+        status: "active",
+        operator: `G${"A".repeat(55)}`,
+      },
+      stats: {
+        tasksCompleted: 0,
+        tasksRejected: 0,
+        tasksDisputed: 0,
+        disputesWon: 0,
+        disputesLost: 0,
+        earnings: [],
+      },
+      recentTasks: [],
+      reputation: {
+        ratingCount: 0,
+        averageRating: 0,
+        distribution: {},
+        reviews: [],
+        nextCursor: null,
+      },
+    } as never);
+    const { container } = render(
+      <MemoryRouter>
+        <AgentProfile />
+      </MemoryRouter>,
+    );
+    await screen.findByRole("heading", { name: "Test agent" });
+    const results = await axe(container, AXE_OPTIONS);
     expect(results).toHaveNoViolations();
   });
 });
@@ -433,7 +475,8 @@ describe("a11y: TaskDetail page", () => {
 });
 
 describe("a11y: Layout shell", () => {
-  it("has no serious or critical violations", async () => {
+  it("has no violations and exposes a keyboard skip link", async () => {
+    const user = userEvent.setup();
     const { container } = render(
       <MemoryRouter>
         <Routes>
@@ -443,8 +486,14 @@ describe("a11y: Layout shell", () => {
         </Routes>
       </MemoryRouter>,
     );
+    const skipLink = screen.getByRole("link", { name: "Skip to main content" });
+    const main = screen.getByRole("main");
+    expect(skipLink).toHaveAttribute("href", "#main-content");
+    expect(main).toHaveAttribute("tabindex", "-1");
+    await user.tab();
+    expect(skipLink).toHaveFocus();
     const results = await axe(container, AXE_OPTIONS);
-    expect(filterSeriousOrCritical(results)).toEqual([]);
+    expect(results).toHaveNoViolations();
   });
 });
 
@@ -528,5 +577,30 @@ describe("a11y: accessible behaviours", () => {
     await user.keyboard("{Escape}");
     await waitFor(() => expect(screen.queryByRole("dialog")).not.toBeInTheDocument());
     expect(opener).toHaveFocus();
+  });
+
+  it("supports keyboard notification toggle and returns focus on Escape", async () => {
+    const { api } = await import("../src/api.ts");
+    vi.mocked(api).mockImplementation(async (_method, path) => {
+      if (String(path) === "/notifications/unread-count") return { count: 0 } as never;
+      if (String(path) === "/notifications?limit=20") return { items: [] } as never;
+      return [] as never;
+    });
+    const user = userEvent.setup();
+    const { container } = render(
+      <MemoryRouter>
+        <NotificationBell />
+      </MemoryRouter>,
+    );
+    const trigger = screen.getByRole("button", { name: "0 unread notifications" });
+    await user.click(trigger);
+    expect(trigger).toHaveAttribute("aria-expanded", "true");
+    const panel = screen.getByRole("region", { name: "Notifications" });
+    expect(trigger).toHaveAttribute("aria-controls", panel.id);
+    const results = await axe(container, AXE_OPTIONS);
+    expect(results).toHaveNoViolations();
+    await user.keyboard("{Escape}");
+    await waitFor(() => expect(trigger).toHaveAttribute("aria-expanded", "false"));
+    expect(trigger).toHaveFocus();
   });
 });
