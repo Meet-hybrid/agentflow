@@ -279,6 +279,8 @@ export function CreateTask() {
   const [notice, setNotice] = useState<string | null>(null);
   const [error, setError] = useState<string | null>(null);
   const [busy, setBusy] = useState(false);
+  const [isPrivate, setIsPrivate] = useState(false);
+  const [inviteInput, setInviteInput] = useState("");
 
   const columns = useMemo(() => {
     try {
@@ -398,6 +400,14 @@ export function CreateTask() {
     setBusy(true);
     setError(null);
     try {
+      const invitedAddresses = inviteInput
+        .split(/[\s,]+/)
+        .map((s) => s.trim())
+        .filter(Boolean);
+      const privacyFields = {
+        isPrivate,
+        ...(invitedAddresses.length ? { invitedAddresses } : {}),
+      };
       const body =
         taskType === "js-function"
           ? {
@@ -411,6 +421,7 @@ export function CreateTask() {
               constraints: { maxDurationSeconds: 120 },
               reward: { asset, amount },
               deadline: new Date(deadline).toISOString(),
+              ...privacyFields,
             }
           : {
               title,
@@ -419,6 +430,7 @@ export function CreateTask() {
               spec,
               reward: { asset, amount },
               deadline: new Date(deadline).toISOString(),
+              ...privacyFields,
             };
       const task = await api<Task>("POST", "/tasks", body);
       navigate(`/tasks/${task.id}`);
@@ -658,6 +670,12 @@ export function CreateTask() {
             />
           </label>
         </div>
+        <PrivacyInviteFields
+          isPrivate={isPrivate}
+          setIsPrivate={setIsPrivate}
+          inviteInput={inviteInput}
+          setInviteInput={setInviteInput}
+        />
         {asset === "USDC" && (
           <p className="notice">
             USDC funding requires the payee account to have a testnet USDC trustline before funding.
@@ -674,6 +692,42 @@ export function CreateTask() {
         </button>
       </form>
     </section>
+  );
+}
+
+export function PrivacyInviteFields({
+  isPrivate,
+  setIsPrivate,
+  inviteInput,
+  setInviteInput,
+}: {
+  isPrivate: boolean;
+  setIsPrivate: (v: boolean) => void;
+  inviteInput: string;
+  setInviteInput: (v: string) => void;
+}) {
+  return (
+    <fieldset>
+      <legend>Visibility & invitations</legend>
+      <label className="inline">
+        <input
+          type="checkbox"
+          checked={isPrivate}
+          onChange={(e) => setIsPrivate(e.target.checked)}
+        />{" "}
+        Private task (visible only to you, invited agents, and the arbiter)
+      </label>
+      <label>
+        Invite agent Stellar addresses (optional, up to 20, comma or newline separated)
+        <textarea
+          className="mono"
+          rows={2}
+          value={inviteInput}
+          onChange={(e) => setInviteInput(e.target.value)}
+          placeholder="G..."
+        />
+      </label>
+    </fieldset>
   );
 }
 

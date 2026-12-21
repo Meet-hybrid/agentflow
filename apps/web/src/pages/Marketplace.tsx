@@ -161,7 +161,10 @@ export function Marketplace() {
           <li key={t.id} className="card">
             <div className="card-head">
               <Link to={`/tasks/${t.id}`}>{t.title}</Link>
-              <StatusBadge status={t.status} />
+              <span>
+                {t.isPrivate && <span className="badge">Private</span>}{" "}
+                <StatusBadge status={t.status} />
+              </span>
             </div>
             <p className="muted clamp">{t.description}</p>
             <dl className="meta">

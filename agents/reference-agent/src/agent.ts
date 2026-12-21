@@ -13,9 +13,11 @@
 import { mkdir, readFile, rename, writeFile } from "node:fs/promises";
 import { join } from "node:path";
 import { setTimeout as delay } from "node:timers/promises";
+import { jsFunctionSpecSchema } from "@agentflow/shared";
 import { assertEscrowTx, inspectEscrowTx, type Signer } from "@agentflow/stellar";
 import { ApiClient, ApiRequestError } from "./api-client.ts";
 import { createExecutors, type TaskExecutor } from "./executors/index.ts";
+import { guardTaskInput, type PromptWarning } from "./prompt-guard.ts";
 import { SandboxError } from "./sandbox.ts";
 import { evaluateTaskRules, parseTaskRules, type TaskRules } from "./task-rules.ts";
 
@@ -77,6 +79,7 @@ interface State {
   declined: Record<string, string[]>;
   attempts: Record<string, number>;
   disputed: Record<string, string>;
+  promptWarnings?: Record<string, PromptWarning[]>;
 }
 
 const TERMINAL = new Set(["paid", "resolved", "refunded", "cancelled"]);
@@ -262,9 +265,31 @@ export class ReferenceAgent {
       return this.abandon(task);
     const attempts = (this.state.attempts[key] ?? 0) + 1;
     this.state.attempts[key] = attempts;
+    let promptWarnings: PromptWarning[] = [];
+    if (task.taskType === "js-function") {
+      const parsedSpec = jsFunctionSpecSchema.safeParse(task.spec);
+      if (parsedSpec.success) {
+        promptWarnings = guardTaskInput(parsedSpec.data).warnings;
+        if (promptWarnings.length) {
+          this.state.promptWarnings ??= {};
+          this.state.promptWarnings[task.id] = promptWarnings;
+          this.log({
+            level: "warn",
+            event: "prompt_guard_warning",
+            taskId: task.id,
+            warnings: promptWarnings,
+          });
+        }
+      }
+    }
     await this.saveState();
 
-    await this.run(task.id, "executing", `executing attempt ${attempts}`);
+    await this.run(
+      task.id,
+      "executing",
+      `executing attempt ${attempts}`,
+      promptWarnings.length ? { promptWarnings } : undefined,
+    );
     let result: Awaited<ReturnType<TaskExecutor["execute"]>>;
     try {
       result = await executor.execute(task.spec, {

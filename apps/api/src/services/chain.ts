@@ -177,7 +177,22 @@ async function plan(
         call: { fn: "submit", taskId, evidence: sub.digest },
       });
     }
-    case "approve":
+    case "approve": {
+      const { rows: latest } = await tx.query<{ id: string }>(
+        "select id from submissions where task_id = $1 order by revision desc limit 1",
+        [task.id],
+      );
+      if (req.submissionId && latest[0]?.id !== req.submissionId) {
+        throw conflict("INVALID_STATE", "only the latest submission revision can be approved");
+      }
+      return {
+        action,
+        role,
+        signer: clientAddress,
+        params: latest[0] ? { submissionId: latest[0].id } : {},
+        call: { fn: req.action, taskId },
+      };
+    }
     case "reject":
     case "refund":
       return {
@@ -193,11 +208,25 @@ async function plan(
     case "dispute": {
       const by = role === "client" ? clientAddress : payee;
       if (!by) throw conflict("INVALID_STATE", "task has no payee");
+      const { rows: latest } = await tx.query<{ id: string }>(
+        "select id from submissions where task_id = $1 order by revision desc limit 1",
+        [task.id],
+      );
+      if (req.submissionId && latest[0]?.id !== req.submissionId) {
+        throw conflict(
+          "INVALID_STATE",
+          "only the latest submission revision can be used for a dispute",
+        );
+      }
       return {
         action,
         role,
         signer: by,
-        params: { reason: req.reason, arbiter: config.ARBITER_ADDRESS },
+        params: {
+          reason: req.reason,
+          arbiter: config.ARBITER_ADDRESS,
+          ...(latest[0] ? { submissionId: latest[0].id } : {}),
+        },
         call: { fn: "dispute", taskId, by },
       };
     }

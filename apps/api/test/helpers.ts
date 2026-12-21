@@ -29,6 +29,7 @@ export interface SetupOptions {
   artifactMaxBytes?: number;
   artifactMaxPerTask?: number;
   artifactContentTypes?: string;
+  adminApiKey?: string;
 }
 
 export async function setup(options: SetupOptions = {}): Promise<Harness> {
@@ -48,6 +49,7 @@ export async function setup(options: SetupOptions = {}): Promise<Harness> {
     SEP10_SERVER_SECRET: Keypair.random().secret(),
     LOG_LEVEL: "silent",
     ARTIFACT_DIR: artifactDir,
+    ...(options.adminApiKey ? { ADMIN_API_KEY: options.adminApiKey } : {}),
     ...(options.artifactMaxBytes ? { ARTIFACT_MAX_BYTES: String(options.artifactMaxBytes) } : {}),
     ...(options.artifactMaxPerTask
       ? { ARTIFACT_MAX_PER_TASK: String(options.artifactMaxPerTask) }

@@ -70,6 +70,8 @@ const envSchema = z.object({
   SPONSOR_ENABLED: z.enum(["true", "false"]).default("false").transform((v) => v === "true"),
   SPONSOR_SECRET: z.string().regex(/^S[A-Z2-7]{55}$/).optional(),
   SPONSOR_MAX_FEE: z.coerce.number().int().min(1).max(100_000_000).default(10_000),
+  /** Optional admin key for querying audit logs (GET /admin/audit-logs). */
+  ADMIN_API_KEY: z.string().min(16).optional(),
 });
 
 export type Config = z.infer<typeof envSchema>;

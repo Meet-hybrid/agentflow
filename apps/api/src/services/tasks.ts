@@ -25,12 +25,15 @@ import type { AgentPrincipal, Principal, UserPrincipal } from "../auth.ts";
 import type { Config } from "../config.ts";
 import { type Db, isUniqueViolation, type Tx, withTx } from "../db/pool.ts";
 import { badRequest, conflict, forbidden, notFound } from "../errors.ts";
+import { canViewTask as canViewPrivateTask, insertInvitesTx } from "./invites.ts";
+import { getActiveTeamRole, requireActiveTeamRole } from "./teams.ts";
 
 export interface TaskRow {
   id: string;
   onchain_id: string;
   client_id: string;
   client_address: string;
+  team_id: string | null;
   title: string;
   description: string;
   acceptance_criteria: string;
@@ -52,13 +55,18 @@ export interface TaskRow {
   rejections: number;
   review_window_seconds: number | null;
   submitted_at: Date | null;
+  is_private: boolean;
+  latest_revision?: number | null;
+  revision_count?: number;
   created_at: Date;
   updated_at: Date;
 }
 
 export const TASK_SELECT = `
   select t.*, u.stellar_address as client_address, a.name as assigned_agent_name,
-         a.operator_id as assigned_agent_operator_id
+         a.operator_id as assigned_agent_operator_id,
+         (select max(s.revision)::int from submissions s where s.task_id = t.id) as latest_revision,
+         (select count(*)::int from submissions s where s.task_id = t.id) as revision_count
   from tasks t
   join users u on u.id = t.client_id
   left join agents a on a.id = t.assigned_agent_id`;
@@ -104,6 +112,7 @@ export function taskView(
     deadline: row.deadline.toISOString(),
     constraints: { maxDurationSeconds: row.max_duration_seconds },
     client: { id: row.client_id, address: row.client_address },
+    teamId: row.team_id,
     assignedAgent: row.assigned_agent_id
       ? {
           id: row.assigned_agent_id,
@@ -114,6 +123,9 @@ export function taskView(
     rejections: row.rejections,
     reviewWindowSeconds: row.review_window_seconds,
     submittedAt: row.submitted_at?.toISOString() ?? null,
+    isPrivate: row.is_private,
+    latestRevision: row.latest_revision ?? null,
+    revisionCount: row.revision_count ?? 0,
     escrow: { contractId: config.ESCROW_CONTRACT_ID, network: config.STELLAR_NETWORK_PASSPHRASE },
     createdAt: row.created_at.toISOString(),
     updatedAt: row.updated_at.toISOString(),
@@ -205,17 +217,22 @@ export async function createTask(
     }
   }
 
+  if (req.teamId) {
+    await requireActiveTeamRole(db, req.teamId, user.id);
+  }
+
   const onchainId = randomBytes(32).toString("hex");
   const specSha256 = await hashJson(req.spec);
   return withTx(db, async (tx) => {
     const { rows } = await tx.query<{ id: string }>(
-      `insert into tasks (onchain_id, client_id, title, description, acceptance_criteria, task_type,
+      `insert into tasks (onchain_id, client_id, team_id, title, description, acceptance_criteria, task_type,
          spec, hidden_tests, spec_sha256, asset_code, asset_contract, amount, deadline,
-         max_duration_seconds, status)
-       values ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,'draft') returning id`,
+         max_duration_seconds, status, is_private)
+       values ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,$15,'draft',$16) returning id`,
       [
         onchainId,
         user.id,
+        req.teamId ?? null,
         req.title,
         req.description,
         req.acceptanceCriteria,
@@ -230,6 +247,7 @@ export async function createTask(
         amount.toString(),
         deadline,
         req.constraints.maxDurationSeconds,
+        req.isPrivate,
       ],
     );
     const id = (rows[0] as { id: string }).id;
@@ -238,8 +256,13 @@ export async function createTask(
       actor: { type: "user", id: user.id },
       action: "create",
       to: "draft",
+      detail: req.isPrivate ? { isPrivate: true } : {},
     });
-    return getTask(tx, id);
+    const created = await getTask(tx, id);
+    if (req.invitedAddresses?.length) {
+      await insertInvitesTx(tx, created, user, req.invitedAddresses);
+    }
+    return created;
   });
 }
 
@@ -266,15 +289,50 @@ export async function listTasks(
   };
   if (q.mine === "client") {
     if (who?.kind !== "user") throw forbidden("sign in as a client to list your tasks");
-    where.push(`t.client_id = ${arg(who.id)}`);
+    const uid = arg(who.id);
+    where.push(
+      `(t.client_id = ${uid} or t.team_id in (select team_id from team_members where user_id = ${uid} and status = 'active'))`,
+    );
   } else if (q.mine === "agent") {
     if (who?.kind !== "agent") throw forbidden("authenticate as an agent to list its tasks");
     where.push(`t.assigned_agent_id = ${arg(who.id)}`);
   } else {
-    // Drafts are private to their client.
-    where.push(
-      `(t.status <> 'draft' ${who?.kind === "user" ? `or t.client_id = ${arg(who.id)}` : ""})`,
-    );
+    // Drafts are private to their client (or active team members).
+    if (who?.kind === "user") {
+      const uid = arg(who.id);
+      where.push(
+        `(t.status <> 'draft' or t.client_id = ${uid} or t.team_id in (select team_id from team_members where user_id = ${uid} and status = 'active'))`,
+      );
+    } else {
+      where.push("t.status <> 'draft'");
+    }
+    // Private tasks are visible only to the client, invited agents, assigned agent/operator, and arbiter.
+    if (!who) {
+      where.push("t.is_private = false");
+    } else if (who.kind === "user") {
+      if (who.address !== config.ARBITER_ADDRESS) {
+        const uid = arg(who.id);
+        const uaddr = arg(who.address);
+        where.push(
+          `(t.is_private = false or t.client_id = ${uid} or a.operator_id = ${uid} or exists (
+            select 1 from task_invitations ti
+            where ti.task_id = t.id and ti.status <> 'revoked'
+              and (ti.agent_address = ${uaddr} or exists (
+                select 1 from agents ag where ag.operator_id = ${uid} and ag.payout_address = ti.agent_address
+              ))
+          ))`,
+        );
+      }
+    } else {
+      const aid = arg(who.id);
+      const paddr = arg(who.payoutAddress);
+      where.push(
+        `(t.is_private = false or t.assigned_agent_id = ${aid} or exists (
+          select 1 from task_invitations ti
+          where ti.task_id = t.id and ti.agent_address = ${paddr} and ti.status <> 'revoked'
+        ))`,
+      );
+    }
   }
   if (q.status?.length) where.push(`t.status = any(${arg(q.status)})`);
   if (q.taskType) where.push(`t.task_type = ${arg(q.taskType)}`);
@@ -295,10 +353,21 @@ export async function listTasks(
   return rows.map((r) => taskView(config, r, { includeSpec: false }));
 }
 
+export async function canViewTask(db: Db | Tx, task: TaskRow, who: Principal | null) {
+  if (task.status !== "draft") return true;
+  if (who?.kind !== "user") return false;
+  if (task.team_id) return (await getActiveTeamRole(db, task.team_id, who.id)) !== null;
+  return who.id === task.client_id;
+}
+
 export async function cancelDraft(db: Db, user: UserPrincipal, taskId: string) {
   return withTx(db, async (tx) => {
     const task = await lockTask(tx, taskId);
-    if (task.client_id !== user.id) throw forbidden("only the client can cancel this task");
+    if (task.team_id) {
+      await requireActiveTeamRole(tx, task.team_id, user.id, ["owner", "admin"]);
+    } else if (task.client_id !== user.id) {
+      throw forbidden("only the client can cancel this task");
+    }
     const inflight = await tx.query(
       "select 1 from chain_ops where task_id = $1 and status = 'submitted'",
       [taskId],
@@ -346,6 +415,15 @@ export async function apply(db: Db, agent: AgentPrincipal, taskId: string, messa
   const existing = await selectExisting();
   if (existing.rows[0]) return existing.rows[0];
   const task = await getTask(db, taskId);
+  if (task.is_private) {
+    const invited = await db.query(
+      `select 1 from task_invitations
+       where task_id = $1 and agent_address = $2 and status in ('pending', 'accepted')
+       limit 1`,
+      [taskId, agent.payoutAddress],
+    );
+    if (!invited.rowCount) throw notFound("task");
+  }
   if (task.status !== "open") throw conflict("INVALID_STATE", `task is ${task.status}, not open`);
   if (!agent.capabilities.some((c) => c.taskType === task.task_type)) {
     throw forbidden(`agent has no ${task.task_type} capability`);
@@ -369,9 +447,14 @@ export async function apply(db: Db, agent: AgentPrincipal, taskId: string, messa
   }
 }
 
-export async function listApplications(db: Db, who: Principal, taskId: string) {
+export async function listApplications(db: Db, config: Config, who: Principal, taskId: string) {
   const task = await getTask(db, taskId);
-  const isClient = who.kind === "user" && who.id === task.client_id;
+  if (!(await canViewPrivateTask(db, config, task, who))) throw notFound("task");
+  let isClient = who.kind === "user" && who.id === task.client_id;
+  if (!isClient && who.kind === "user" && task.team_id) {
+    const teamRole = await getActiveTeamRole(db, task.team_id, who.id);
+    isClient = teamRole === "owner" || teamRole === "admin";
+  }
   const { rows } = await db.query(
     `select ap.id, ap.agent_id, ag.name as agent_name, ag.payout_address, ag.description as agent_description,
             ap.message, ap.status, ap.created_at
@@ -500,6 +583,22 @@ export async function createSubmission(
       [taskId],
     );
     const attempt = (prev[0]?.attempt ?? 0) + 1;
+    const revision = attempt;
+    let runId: string | null = null;
+    if (req.runId !== undefined) {
+      const { rows: runRows } = await tx.query<{ id: string }>(
+        "select id::text from agent_runs where id = $1 and task_id = $2 and agent_id = $3",
+        [String(req.runId), taskId, agent.id],
+      );
+      if (!runRows[0]) throw badRequest("runId must belong to this task and agent");
+      runId = runRows[0].id;
+    } else {
+      const { rows: runRows } = await tx.query<{ id: string }>(
+        "select id::text from agent_runs where task_id = $1 and agent_id = $2 order by id desc limit 1",
+        [taskId, agent.id],
+      );
+      runId = runRows[0]?.id ?? null;
+    }
     const digest = await submissionDigest({
       taskId,
       attempt,
@@ -512,13 +611,15 @@ export async function createSubmission(
       [taskId],
     );
     const { rows } = await tx.query(
-      `insert into submissions (task_id, agent_id, attempt, idempotency_key, output, evidence,
+      `insert into submissions (task_id, agent_id, attempt, revision, run_id, idempotency_key, output, evidence,
          output_sha256, digest, verification)
-       values ($1,$2,$3,$4,$5,$6,$7,$8,$9) returning *`,
+       values ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11) returning *`,
       [
         taskId,
         agent.id,
         attempt,
+        revision,
+        runId,
         req.idempotencyKey,
         output,
         // The stored evidence always names the attached artifacts' hashes,
@@ -540,7 +641,7 @@ export async function createSubmission(
       taskId,
       actor: { type: "agent", id: agent.id },
       action: "submission_received",
-      detail: { attempt, matches: verification.matches, artifactSha256: hashes },
+      detail: { attempt, revision, runId, matches: verification.matches, artifactSha256: hashes },
     });
     return rows[0];
   });
@@ -890,6 +991,7 @@ function reviewView(row: Record<string, unknown>) {
 
 export async function taskHistory(db: Db, config: Config, who: Principal | null, taskId: string) {
   const task = await getTask(db, taskId);
+  if (!(await canViewPrivateTask(db, config, task, who))) throw notFound("task");
   const role = who ? roleOn(config, task, who) : null;
   const [events, ops, submissions, reviews, disputes, runs] = await Promise.all([
     db.query(
@@ -902,8 +1004,8 @@ export async function taskHistory(db: Db, config: Config, who: Principal | null,
       [taskId],
     ),
     db.query(
-      `select id, agent_id, attempt, status, output, evidence, output_sha256, digest, verification, created_at
-       from submissions where task_id=$1 order by attempt`,
+      `select id, agent_id, attempt, revision, run_id::text as run_id, status, output, evidence, output_sha256, digest, verification, created_at
+       from submissions where task_id=$1 order by revision asc`,
       [taskId],
     ),
     db.query(
@@ -923,18 +1025,60 @@ export async function taskHistory(db: Db, config: Config, who: Principal | null,
   const canSeeOutput = role !== null;
   const isClient = role === "client";
   const scrub = <T>(rows: T[]): T[] => (isClient ? rows : rows.map(redactHiddenTests));
+  const latestRevision = submissions.rows.at(-1)?.revision as number | undefined;
+  const visibleSubmissions = canSeeOutput
+    ? submissions.rows
+    : submissions.rows
+        .filter((s) => s.revision === latestRevision && s.status !== "rejected")
+        .map((s) => ({ ...s, output: undefined }));
   return {
     task: taskView(config, task, { includeSpec: true, viewer: who }),
     role,
     events: scrub(events.rows),
     chainOps: ops.rows,
-    submissions: scrub(
-      submissions.rows.map((s) => (canSeeOutput ? s : { ...s, output: undefined })),
-    ),
+    submissions: scrub(visibleSubmissions),
     reviews: scrub(reviews.rows),
     disputes: scrub(disputes.rows),
     agentRuns: scrub(runs.rows),
   };
+}
+
+export async function listSubmissionRevisions(
+  db: Db,
+  config: Config,
+  who: Principal,
+  taskId: string,
+) {
+  const task = await getTask(db, taskId);
+  if (!(await canViewPrivateTask(db, config, task, who))) throw notFound("task");
+  const role = roleOn(config, task, who);
+  if (!role) throw forbidden("only task participants can view submission revisions");
+  const { rows } = await db.query(
+    `select id, task_id, agent_id, attempt, revision, run_id::text as run_id, status, output, evidence, output_sha256, digest, verification, created_at
+     from submissions where task_id = $1 order by revision desc`,
+    [taskId],
+  );
+  return role === "client" ? rows : rows.map(redactHiddenTests);
+}
+
+export async function getSubmissionRevision(
+  db: Db,
+  config: Config,
+  who: Principal,
+  taskId: string,
+  revision: number,
+) {
+  const task = await getTask(db, taskId);
+  if (!(await canViewPrivateTask(db, config, task, who))) throw notFound("task");
+  const role = roleOn(config, task, who);
+  if (!role) throw forbidden("only task participants can view submission revisions");
+  const { rows } = await db.query(
+    `select id, task_id, agent_id, attempt, revision, run_id::text as run_id, status, output, evidence, output_sha256, digest, verification, created_at
+     from submissions where task_id = $1 and revision = $2`,
+    [taskId, revision],
+  );
+  if (!rows[0]) throw notFound("submission revision");
+  return role === "client" ? rows[0] : redactHiddenTests(rows[0]);
 }
 
 export function redactHiddenTests<T>(value: T): T {

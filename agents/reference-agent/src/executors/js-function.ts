@@ -12,6 +12,12 @@ import {
   type IsolatedOptions,
   runJsFunctionTestsIsolated,
 } from "@agentflow/shared/js-function-runner";
+import {
+  containsCanary,
+  generateCanary,
+  guardTaskInput,
+  validateGeneratedCode,
+} from "../prompt-guard.ts";
 import { SandboxError } from "../sandbox.ts";
 import type { ExecutionResult, TaskExecutor } from "./index.ts";
 
@@ -27,7 +33,7 @@ export interface CodeSession {
 export interface CodeWriter {
   /** Identifies the model, e.g. "claude-opus-5-5"; recorded in the evidence. */
   readonly model: string;
-  start(spec: JsFunctionSpec): CodeSession;
+  start(spec: JsFunctionSpec, opts?: { canary?: string }): CodeSession;
 }
 
 export interface JsFunctionExecutorOptions {
@@ -36,6 +42,8 @@ export interface JsFunctionExecutorOptions {
   maxRounds?: number;
   /** Local test runner; replaceable in tests. */
   runTests?: typeof runJsFunctionTestsIsolated;
+  /** Optional structured logger for short rejection reasons (never logs code or canary). */
+  log?: (entry: Record<string, unknown>) => void;
 }
 
 /** Tasks shorter than this leave the model too little time to work. */
@@ -75,16 +83,41 @@ export function jsFunctionExecutor(opts: JsFunctionExecutorOptions): TaskExecuto
 
     async execute(spec, { timeoutMs }): Promise<ExecutionResult> {
       const parsed = jsFunctionSpecSchema.parse(spec);
+      const guarded = guardTaskInput(parsed);
+      const canary = generateCanary();
       const started = new Date();
       const deadline = started.getTime() + timeoutMs;
-      const session = opts.writer.start(parsed);
+      const session = opts.writer.start(guarded.spec, { canary });
       let feedback: string | undefined;
       const tried: string[] = [];
+      let guardRetried = false;
 
-      for (let round = 1; round <= maxRounds; round++) {
+      for (let round = 1; round <= maxRounds; ) {
         const left = deadline - Date.now();
         if (left < 5_000) break;
         const code = await session.next(feedback, { timeoutMs: left });
+
+        const guardFailure = containsCanary(code, canary)
+          ? "output repeated internal canary"
+          : (() => {
+              const v = validateGeneratedCode(code, parsed.functionName);
+              return v.valid ? null : (v.reason ?? "invalid generated code");
+            })();
+
+        if (guardFailure) {
+          opts.log?.({
+            level: "warn",
+            event: "code_rejected",
+            reason: guardFailure,
+          });
+          if (guardRetried) {
+            throw new SandboxError("task_error", `generated code rejected: ${guardFailure}`);
+          }
+          guardRetried = true;
+          feedback = `Your previous reply was rejected: ${guardFailure}. Return only valid, self-contained JavaScript defining ${parsed.functionName} without forbidden constructs or internal tokens.`;
+          continue;
+        }
+
         const testOpts: IsolatedOptions = {
           timeoutMs: Math.min(LOCAL_TEST_TIMEOUT_MS, Math.max(1_000, deadline - Date.now())),
         };
@@ -105,6 +138,7 @@ export function jsFunctionExecutor(opts: JsFunctionExecutorOptions): TaskExecuto
             },
           };
         }
+        round++;
         feedback = describeFailures(parsed, report.failures, report.passed, report.total);
       }
       throw new SandboxError(

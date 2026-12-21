@@ -27,31 +27,32 @@ export async function agentStats(db: Db, config: Config, agentId: string) {
     lost: number;
   }>(
     `select
-       (select count(*) from tasks where assigned_agent_id = $1 and status = 'paid')::int as completed,
-       (select count(*) from submissions where agent_id = $1 and status = 'rejected')::int as rejected,
+       (select count(*) from tasks where assigned_agent_id = $1 and status = 'paid' and is_private = false)::int as completed,
+       (select count(*) from submissions s join tasks t on t.id = s.task_id
+         where s.agent_id = $1 and s.status = 'rejected' and t.is_private = false)::int as rejected,
        (select count(*) from disputes d join tasks t on t.id = d.task_id
-         where t.assigned_agent_id = $1)::int as disputed,
+         where t.assigned_agent_id = $1 and t.is_private = false)::int as disputed,
        (select count(*) from arbiter_decisions d join tasks t on t.id = d.task_id
-         where t.assigned_agent_id = $1 and d.payee_bps > 5000)::int as won,
+         where t.assigned_agent_id = $1 and t.is_private = false and d.payee_bps > 5000)::int as won,
        (select count(*) from arbiter_decisions d join tasks t on t.id = d.task_id
-         where t.assigned_agent_id = $1 and d.payee_bps < 5000)::int as lost`,
+         where t.assigned_agent_id = $1 and t.is_private = false and d.payee_bps < 5000)::int as lost`,
     [agentId],
   );
 
   const { rows: earnings } = await db.query<{ asset_code: string; base_units: string }>(
     `select asset_code, sum(base_units)::text as base_units from (
        select asset_code, amount as base_units from tasks
-        where assigned_agent_id = $1 and status = 'paid'
+        where assigned_agent_id = $1 and status = 'paid' and is_private = false
        union all
        select t.asset_code, floor(t.amount * d.payee_bps / 10000) as base_units
          from arbiter_decisions d join tasks t on t.id = d.task_id
-        where t.assigned_agent_id = $1
+        where t.assigned_agent_id = $1 and t.is_private = false
      ) e group by asset_code order by asset_code`,
     [agentId],
   );
 
   const { rows: recent } = await db.query<TaskRow>(
-    `${TASK_SELECT} where t.assigned_agent_id = $1 order by t.updated_at desc limit 10`,
+    `${TASK_SELECT} where t.assigned_agent_id = $1 and t.is_private = false order by t.updated_at desc limit 10`,
     [agentId],
   );
 
