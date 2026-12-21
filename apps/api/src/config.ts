@@ -67,6 +67,8 @@ const envSchema = z.object({
       return types;
     }),
   LOG_LEVEL: z.enum(["fatal", "error", "warn", "info", "debug", "trace", "silent"]).default("info"),
+  /** Optional admin key for querying audit logs (GET /admin/audit-logs). */
+  ADMIN_API_KEY: z.string().min(16).optional(),
 });
 
 export type Config = z.infer<typeof envSchema>;

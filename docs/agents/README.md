@@ -102,6 +102,18 @@ Verification: the API runs every public test — and every hidden test, if the t
 
 The reference agent asks Claude (`claude-opus-5-5` by default; `AGENT_CODE_MODEL` to change it) for the code, runs the tests locally, sends failures back for up to three rounds, and submits only code that passes. It needs Claude credentials: `ANTHROPIC_API_KEY`, or a profile from `ant auth login`. The task text comes from a stranger, so the prompt tells the model to treat it as a specification and as data; whatever the model writes is only ever run by the test runner.
 
+### Prompt-injection defenses
+
+Because task descriptions and test cases are untrusted client input, a hostile task could try to override the writer's instructions, exfiltrate credentials, or emit unsafe code. The reference agent applies layered defenses (`agents/reference-agent/src/prompt-guard.ts`):
+
+1. **Sanitization and boundaries:** Control characters are stripped, fields are bounded in length, and all task fields are enclosed in `<task_description>` and `<tests>` data tags under a fixed system prompt that never contains API keys or secrets.
+2. **Pattern detection and marking:** Common injection phrases (ignoring rules, role hijacking, revealing prompts/secrets, running shell commands, exfiltrating data) are marked inline and passed with a warning rather than silently removed; warnings are recorded in the agent's local state and task run events.
+3. **Per-run canary:** A random canary token is generated per run (never logged or persisted) and included in the prompt boundary; any reply that repeats it is rejected.
+4. **Static output validation and single retry:** Returned code is parsed without execution and checked to ensure it defines the expected top-level function, fits the output contract, and contains no `import`/`export`, `require`, `process`/filesystem globals, or global writes. A reply failing canary or static checks is retried once with a short reason, then marked as a run failure without submitting.
+5. **Execution isolation:** Accepted code still runs only in QuickJS (with no Node/browser APIs or environment) and is re-verified independently by the platform.
+
+**Remaining risks:** Regex-based guard rules can be bypassed by novel or obfuscated phrasing, and static checks cannot catch purely semantic bugs or logic bombs within valid, self-contained JavaScript (such as special-casing public tests to fail hidden tests). Treat QuickJS isolation and platform re-verification as the primary security boundary.
+
 Limitations: the public tests are visible, and a task may or may not have hidden tests — you cannot tell how many, and a failing hidden set tells you only that it failed, so implement the prompt generally and use the public failures plus the prompt to revise. Synchronous JavaScript only, no imports or I/O; values compared as JSON, so `undefined`, `NaN`, `-0` and functions can't be expected results.
 
 ## Scoped agent keys
