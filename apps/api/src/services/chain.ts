@@ -34,6 +34,7 @@ import type { Principal } from "../auth.ts";
 import type { Config } from "../config.ts";
 import { type Db, isUniqueViolation, type Tx, withTx } from "../db/pool.ts";
 import { ApiError, badRequest, conflict, forbidden, notFound, unavailable } from "../errors.ts";
+import { metrics, withSpan } from "./metrics.ts";
 import { getTask, lockTask, notify, recordEvent, roleOn, type TaskRow } from "./tasks.ts";
 
 /** What the API needs from the network; implemented by EscrowClient. */
@@ -380,6 +381,7 @@ export async function submitSigned(
   who: Principal,
   opId: string,
   signedXdr: string,
+  log?: Parameters<typeof withSpan>[0],
 ) {
   const op = await withTx(db, async (tx) => {
     const { rows } = await tx.query<ChainOpRow>(
@@ -450,9 +452,10 @@ export async function submitSigned(
 
   if (!op) throw conflict("TX_EXPIRED", "the prepared transaction expired; prepare it again");
   if (op.status === "submitted") {
-    const sent = await chain
-      .send(signedXdr)
-      .catch((e: unknown) => ({ status: "UNKNOWN", error: String(e) }));
+    const send = () =>
+      chain.send(signedXdr).catch((e: unknown) => ({ status: "UNKNOWN", error: String(e) }));
+    const sent = await (log ? withSpan(log, "task.broadcast", send, op.task_id) : send());
+    metrics.txSubmissions.inc({ outcome: sent.status.toLowerCase() });
     if (sent.status === "ERROR") {
       // Rejected before inclusion: it can never succeed.
       await finishOp(db, chain, op.id, {
@@ -493,7 +496,10 @@ export async function pollOp(
     outcome = await chain.outcome(op.tx_hash);
   } catch (e) {
     // Network trouble: try again later; never guess a final state.
-    log?.warn({ opId: op.id, txHash: op.tx_hash, err: String(e) }, "outcome check failed");
+    log?.warn(
+      { traceId: op.task_id, opId: op.id, txHash: op.tx_hash, err: String(e) },
+      "outcome check failed",
+    );
     return false;
   }
   if (outcome.status === "success") {
@@ -518,7 +524,10 @@ export async function pollOp(
     await chain
       .send(op.signed_xdr)
       .catch((e: unknown) =>
-        log?.warn({ opId: op.id, txHash: op.tx_hash, err: String(e) }, "resend failed"),
+        log?.warn(
+          { traceId: op.task_id, opId: op.id, txHash: op.tx_hash, err: String(e) },
+          "resend failed",
+        ),
       );
   }
   return false;
@@ -562,7 +571,10 @@ async function finishOp(
     });
     return task.id;
   });
-  if (taskId) await syncTask(db, chain, taskId);
+  if (taskId) {
+    metrics.txSubmissions.inc({ outcome: result.status });
+    await syncTask(db, chain, taskId);
+  }
   return taskId !== null;
 }
 

@@ -16,6 +16,7 @@ const DB_URL =
   "postgres://agentflow:agentflow-dev@127.0.0.1:55432/agentflow_test";
 
 export interface Harness {
+  config: ReturnType<typeof loadConfig>;
   app: FastifyInstance;
   db: Db;
   chain: FakeChain;
@@ -64,6 +65,7 @@ export async function setup(options: SetupOptions = {}): Promise<Harness> {
   const app = buildApp({ config, db, chain });
   await app.ready();
   return {
+    config,
     app,
     db,
     chain,
