@@ -95,6 +95,23 @@ export async function call(
   return { status: res.statusCode, body: res.json() as Record<string, any> };
 }
 
+export async function concurrently<T>(
+  requests: Array<() => Promise<T>>,
+): Promise<PromiseSettledResult<T>[]> {
+  let release!: () => void;
+  const barrier = new Promise<void>((resolve) => {
+    release = resolve;
+  });
+  let waiting = 0;
+  const calls = requests.map(async (request) => {
+    waiting += 1;
+    if (waiting === requests.length) release();
+    await barrier;
+    return request();
+  });
+  return Promise.allSettled(calls);
+}
+
 export async function signIn(h: Harness, kp = Keypair.random()): Promise<Who> {
   const ch = await call(h, "POST", "/auth/challenge", null, { address: kp.publicKey() });
   const tx = TransactionBuilder.fromXDR(ch.body.transaction, PASS);

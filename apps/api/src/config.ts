@@ -1,6 +1,7 @@
 import { DEFAULT_ARTIFACT_CONTENT_TYPES } from "@agentflow/shared";
 import { resolveSecret } from "@agentflow/stellar";
 import { z } from "zod";
+import { AwsSecretsManagerProvider, type SecretProvider } from "./secrets.ts";
 
 const assetSchema = z.object({
   code: z.string().min(1).max(12),
@@ -31,6 +32,7 @@ const envSchema = z.object({
   SEP10_SERVER_SECRET: z.string().regex(/^S[A-Z2-7]{55}$/),
   SEP10_HOME_DOMAIN: z.string().default("localhost"),
   SESSION_TTL_HOURS: z.coerce.number().int().min(1).max(720).default(24),
+  SECRETS_PROVIDER: z.enum(["environment", "aws-secrets-manager"]).default("environment"),
   /** Local directory holding content-addressed artifact files (named by SHA-256). */
   ARTIFACT_DIR: z.string().min(1).default(".agentflow/artifacts"),
   /** Largest single artifact upload, in bytes. */
@@ -73,11 +75,22 @@ const envSchema = z.object({
 
 export type Config = z.infer<typeof envSchema>;
 
-export function loadConfig(env: NodeJS.ProcessEnv = process.env): Config {
-  // The SEP-10 key may come from the environment or a chmod-600 file.
+export function loadConfig(
+  env: NodeJS.ProcessEnv = process.env,
+  secretProvider?: SecretProvider,
+): Config {
+  // The SEP-10 key may come from the selected provider or a chmod-600 file.
+  const providerName = env.SECRETS_PROVIDER ?? "environment";
+  if (providerName !== "environment" && providerName !== "aws-secrets-manager") {
+    throw new Error("invalid configuration:\n  SECRETS_PROVIDER: unsupported provider");
+  }
+  const serverSecret =
+    providerName === "aws-secrets-manager"
+      ? (secretProvider ?? new AwsSecretsManagerProvider(env)).getSecret("SEP10_SERVER_SECRET")
+      : resolveSecret("SEP10_SERVER_SECRET", env);
   const parsed = envSchema.safeParse({
     ...env,
-    SEP10_SERVER_SECRET: resolveSecret("SEP10_SERVER_SECRET", env),
+    SEP10_SERVER_SECRET: serverSecret,
   });
   if (!parsed.success) {
     const problems = parsed.error.issues.map((i) => `  ${i.path.join(".")}: ${i.message}`);

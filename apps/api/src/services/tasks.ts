@@ -568,6 +568,19 @@ export async function createSubmission(
   const verification = await verify(current, output, outputSha256);
 
   return withTx(db, async (tx) => {
+    await tx.query("select pg_advisory_xact_lock(hashtextextended($1, 0))", [
+      `${agent.id}:${req.idempotencyKey}`,
+    ]);
+    const { rows: byKey } = await tx.query(
+      "select * from submissions where agent_id = $1 and idempotency_key = $2",
+      [agent.id, req.idempotencyKey],
+    );
+    if (byKey[0]) {
+      if (byKey[0].task_id !== taskId)
+        throw conflict("IDEMPOTENCY_KEY_REUSED", "key used for another task");
+      return byKey[0];
+    }
+
     const task = await lockTask(tx, taskId);
     if (task.assigned_agent_id !== agent.id) throw forbidden("task is not assigned to this agent");
     const err = checkAction("submit", task.status, "agent");

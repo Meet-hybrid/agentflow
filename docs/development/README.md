@@ -45,6 +45,7 @@ Rust stable (including `rustfmt`, `clippy`, and the `wasm32v1-none` target) is r
 
 Database migrations live in `apps/api/src/db/migrations/` and are applied in filename order inside an advisory lock. Add a new numbered file; never edit an applied one.
 
+Database backup tools use the `DATABASE_URL` from the operator's environment and do not print it. For safe Postgres backups, restore procedures, and verification, see [testnet deployment](../deployment/testnet.md#database-backup-and-restore). The `PSQL_BIN`, `PG_DUMP_BIN`, `PG_RESTORE_BIN`, `SHA256SUM_BIN`, and `PNPM_BIN` overrides let an isolated test harness provide test doubles without contacting a database.
 The operational script harness runs from temporary directories. It covers success and failure cases for `verify-testnet.sh` and `deploy-testnet.sh`, and checks every blocked path/file type, npm install hook and auto-run editor setting in `check-repo-hygiene.sh`, including clean and bad commit refs. It does not contact Stellar or use the real repository as a hygiene fixture.
 
 Adding a task type touches the shared package, the API and the reference agent: run `pnpm new-task-type <name>` for the scaffold, then follow [adding-a-task-type.md](adding-a-task-type.md).
