@@ -263,6 +263,7 @@ export interface TaskTemplate {
   spec: TaskSpec;
   reward: { asset: string; amount: string };
   deadlineLengthSeconds: number;
+  variables: string[];
   createdAt: string;
   updatedAt: string;
 }

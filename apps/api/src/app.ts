@@ -11,6 +11,7 @@ import {
   createTaskRequest,
   createTeamRequest,
   disputeCaseSubmissionSchema,
+  instantiateTaskTemplateRequest,
   notificationId,
   notificationQuery,
   prepareChainOpRequest,
@@ -124,6 +125,7 @@ import {
   createTemplate,
   deleteTemplate,
   getTemplate,
+  instantiateTemplate,
   listTemplates,
   updateTemplate,
 } from "./services/templates.ts";
@@ -686,6 +688,18 @@ export function buildApp({ config, db, chain }: AppDeps) {
   app.get("/templates/:id", async (req) =>
     getTemplate(db, user(req), parse(idParams, req.params).id),
   );
+  app.post("/templates/:id/instantiate", async (req, reply) => {
+    const client = user(req);
+    const task = await instantiateTemplate(
+      db,
+      config,
+      client,
+      parse(idParams, req.params).id,
+      parse(instantiateTaskTemplateRequest, req.body ?? {}).variables,
+    );
+    reply.status(201);
+    return taskView(config, task, { includeSpec: true, viewer: client });
+  });
   app.patch("/templates/:id", async (req) =>
     updateTemplate(
       db,
