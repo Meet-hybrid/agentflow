@@ -1,5 +1,11 @@
 import { describe, expect, it } from "vitest";
+import { parseSseFrames } from "../src/api.ts";
 import { explorer, short } from "../src/components/ui.tsx";
+import {
+  readPendingChainOps,
+  removePendingChainOp,
+  storePendingChainOp,
+} from "../src/useChainOp.ts";
 
 describe("explorer links", () => {
   it("links testnet data to the testnet explorer only", () => {
@@ -36,6 +42,16 @@ describe("marketplace filters (#86)", () => {
       maxReward: "9",
     });
     expect(parseMarketplaceFilters(marketplaceQuery(f))).toEqual(f);
+  });
+  it("keeps a non-default sort in the URL query", () => {
+    const f = parseMarketplaceFilters(new URLSearchParams("sort=reward_desc"));
+    expect(f.sort).toBe("reward_desc");
+    expect(marketplaceQuery(f).get("sort")).toBe("reward_desc");
+    for (const qs of ["", "sort=newest", "sort=nope", "sort=toString"]) {
+      const parsed = parseMarketplaceFilters(new URLSearchParams(qs));
+      expect(parsed.sort, qs).toBeUndefined();
+      expect(marketplaceQuery(parsed).has("sort"), qs).toBe(false);
+    }
   });
   it("ignores unknown statuses and types", () => {
     const f = parseMarketplaceFilters(new URLSearchParams("status=bogus&taskType=nope"));
@@ -99,6 +115,7 @@ describe("loading a template into the form (#92)", () => {
         },
         reward: { asset: "XLM", amount: "12.5" },
         deadlineLengthSeconds: 86_400,
+        variables: [],
         createdAt: "",
         updatedAt: "",
       },
@@ -110,5 +127,107 @@ describe("loading a template into the form (#92)", () => {
     expect(f.metrics).toEqual([{ id: "m1", column: "amount", op: "sum" }]);
     expect(f.amount).toBe("12.5");
     expect(f.deadline.getTime()).toBe(now + 86_400_000);
+  });
+
+  it("substitutes variables before filling the creation form", () => {
+    const f = templateToForm(
+      {
+        id: "t2",
+        title: "Sales for {{region}}",
+        description: "Sum {{amount}}",
+        acceptanceCriteria: "Region {{region}} is processed",
+        taskType: "csv-aggregate",
+        spec: {
+          type: "csv-aggregate",
+          version: 1,
+          csv: "region,amount\n{{region}},{{amount}}\n",
+          groupBy: "region",
+          metrics: [{ column: "amount", op: "sum" }],
+          decimals: 2,
+        },
+        reward: { asset: "XLM", amount: "{{reward}}" },
+        deadlineLengthSeconds: 86_400,
+        variables: ["amount", "region", "reward"],
+        createdAt: "",
+        updatedAt: "",
+      },
+      Date.UTC(2026, 11, 19, 12, 0, 0),
+      { region: "eu", amount: "10", reward: "2.5" },
+    );
+    expect(f.title).toBe("Sales for eu");
+    expect(f.csv).toContain("eu,10");
+    expect(f.amount).toBe("2.5");
+  });
+});
+
+describe("SSE framing and pending-operation local recovery metadata", () => {
+  it("parses SSE frames correctly", () => {
+    expect(parseSseFrames("data: test\n\n").frames).toEqual([{ data: "test" }]);
+    expect(parseSseFrames("data: test1\ndata: test2\n\n").frames).toEqual([
+      { data: "test1\ntest2" },
+    ]);
+  });
+
+  it("stores, reads, and removes pending chain operations", () => {
+    const values = new Map<string, string>();
+    const storage = {
+      getItem: (key: string) => values.get(key) ?? null,
+      setItem: (key: string, value: string) => {
+        values.set(key, value);
+      },
+      removeItem: (key: string) => {
+        values.delete(key);
+      },
+      clear: () => values.clear(),
+      key: (index: number) => [...values.keys()][index] ?? null,
+      get length() {
+        return values.size;
+      },
+    } as Storage;
+    const op = { id: "1", taskId: "task-1", expiresAt: "2030-01-01T00:00:00Z" };
+    storePendingChainOp(op, storage);
+    expect(readPendingChainOps(storage)).toEqual([op]);
+    removePendingChainOp(op.id, storage);
+    expect(readPendingChainOps(storage)).toEqual([]);
+  });
+});
+
+describe("task SSE and chain recovery helpers", () => {
+  it("parses SSE ids, names and JSON data while preserving partial frames", () => {
+    const parsed = parseSseFrames(
+      'id: 42\nevent: task_updated\ndata: {"status":"paid"}\n\npartial',
+    );
+    expect(parsed.frames).toEqual([{ id: "42", event: "task_updated", data: '{"status":"paid"}' }]);
+    expect(parsed.remainder).toBe("partial");
+  });
+
+  it("stores only operation recovery metadata and removes it on discard", () => {
+    const values = new Map<string, string>();
+    const storage = {
+      getItem: (key: string) => values.get(key) ?? null,
+      setItem: (key: string, value: string) => {
+        values.set(key, value);
+      },
+      removeItem: (key: string) => {
+        values.delete(key);
+      },
+      clear: () => values.clear(),
+      key: (index: number) => [...values.keys()][index] ?? null,
+      get length() {
+        return values.size;
+      },
+    } as Storage;
+    storePendingChainOp(
+      { id: "op-1", taskId: "task-1", expiresAt: "2030-01-01T00:00:00Z" },
+      storage,
+    );
+    const serialized = storage.getItem("agentflow.pending-chain-ops") ?? "";
+    expect(serialized).not.toContain("xdr");
+    expect(serialized).not.toContain("signedXdr");
+    expect(readPendingChainOps(storage)).toEqual([
+      { id: "op-1", taskId: "task-1", expiresAt: "2030-01-01T00:00:00Z" },
+    ]);
+    removePendingChainOp("op-1", storage);
+    expect(readPendingChainOps(storage)).toEqual([]);
   });
 });

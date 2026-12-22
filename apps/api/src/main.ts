@@ -1,11 +1,19 @@
 import { buildApp } from "./app.ts";
-import { loadConfig } from "./config.ts";
+import { loadConfigWithSecrets } from "./config.ts";
 import { migrate } from "./db/migrate.ts";
 import { createPool } from "./db/pool.ts";
 import { stellarGateway } from "./gateway.ts";
+import { refreshKeys, vaultReader } from "./services/secretsManager.ts";
 import { startWorker } from "./worker.ts";
 
-const config = loadConfig();
+const vault = vaultReader(process.env);
+const config = await loadConfigWithSecrets(process.env, vault);
+const rotation =
+  vault &&
+  setInterval(() => {
+    // Failed reads are audited by the provider. Retain the last valid snapshot.
+    void refreshKeys(config, vault.auth).catch(() => {});
+  }, 30_000).unref();
 const db = createPool(config.DATABASE_URL);
 await migrate(db);
 const chain = stellarGateway(config);
@@ -24,7 +32,8 @@ const stopWorker =
       });
 
 const shutdown = async () => {
-  stopWorker();
+  clearInterval(rotation);
+  await stopWorker();
   await app.close();
   await db.end();
   process.exit(0);

@@ -84,11 +84,39 @@ describe("task filters (#86)", () => {
       expect(res.body.error.code).toBe("BAD_REQUEST");
     }
   });
+  it("sorts by each key, combined keys and with filters", async () => {
+    const order = async (qs: string) =>
+      (await list(qs)).body.map((t: { id: string }) => t.id) as string[];
+    const { a, b, c, d } = ids as { a: string; b: string; c: string; d: string };
+    expect(await order("sort=newest")).toEqual([d, c, b, a]);
+    expect(await order("")).toEqual([d, c, b, a]);
+    expect(await order("sort=oldest")).toEqual([a, b, c, d]);
+    expect(await order("sort=reward_desc")).toEqual([b, c, a, d]);
+    expect(await order("sort=reward_asc")).toEqual([d, a, c, b]);
+    expect(await order("sort=reward_asc&status=open")).toEqual([a, b]);
+
+    await h.db.query("update tasks set deadline = now() + interval '2 days' where id in ($1, $2)", [
+      a,
+      b,
+    ]);
+    await h.db.query("update tasks set deadline = now() + interval '1 day' where id in ($1, $2)", [
+      c,
+      d,
+    ]);
+    expect(await order("sort=deadline_asc,reward_desc")).toEqual([c, d, b, a]);
+    expect(await order("sort=deadline_desc&sort=reward_asc")).toEqual([a, b, d, c]);
+  });
+  it("rejects an unknown sort key", async () => {
+    const res = await list("sort=reward_desc,nope");
+    expect(res.status).toBe(400);
+    expect(res.body.error.code).toBe("BAD_REQUEST");
+    expect(res.body.error.details[0].path).toContain("sort");
+  });
   it("documents the parameters in OpenAPI", async () => {
     const res = await call(h, "GET", "/openapi.json");
     const names = res.body.paths["/tasks"].get.parameters.map((p: { name: string }) => p.name);
     expect(names).toEqual(
-      expect.arrayContaining(["status", "taskType", "category", "minReward", "maxReward"]),
+      expect.arrayContaining(["sort", "status", "taskType", "minReward", "maxReward"]),
     );
   });
 });

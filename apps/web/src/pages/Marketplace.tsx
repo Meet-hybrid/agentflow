@@ -16,7 +16,18 @@ export const MARKETPLACE_STATUSES = [
 export const MARKETPLACE_TYPES = ["csv-aggregate", "js-function"] as const;
 export const MARKETPLACE_CATEGORIES = TASK_CATEGORIES;
 
+const SORT_LABELS = {
+  newest: "newest",
+  oldest: "oldest",
+  reward_desc: "highest reward",
+  reward_asc: "lowest reward",
+  deadline_asc: "deadline soonest",
+  deadline_desc: "deadline latest",
+} as const;
+
 export interface MarketplaceFilters {
+  /** Omitted for the default order (newest). */
+  sort?: string;
   status: string[];
   taskType: string;
   category: string;
@@ -32,8 +43,9 @@ export function parseMarketplaceFilters(params: URLSearchParams): MarketplaceFil
     .map((v) => v.trim())
     .filter((v) => (MARKETPLACE_STATUSES as readonly string[]).includes(v));
   const taskType = params.get("taskType") ?? "";
-  const category = (params.get("category") ?? "").trim();
+  const sort = params.get("sort") ?? "";
   return {
+    ...(sort !== "newest" && Object.hasOwn(SORT_LABELS, sort) ? { sort } : {}),
     status: status.length ? status : params.has("status") ? [] : ["open"],
     taskType: (MARKETPLACE_TYPES as readonly string[]).includes(taskType) ? taskType : "",
     category,
@@ -50,6 +62,7 @@ export function marketplaceQuery(f: MarketplaceFilters): URLSearchParams {
   if (f.category) q.set("category", f.category);
   if (f.minReward) q.set("minReward", f.minReward);
   if (f.maxReward) q.set("maxReward", f.maxReward);
+  if (f.sort) q.set("sort", f.sort);
   return q;
 }
 
@@ -144,16 +157,45 @@ export function Marketplace() {
             placeholder="any"
           />
         </label>
+        <label>
+          Sort by
+          <select
+            value={filters.sort ?? "newest"}
+            onChange={(e) =>
+              update({
+                ...filters,
+                sort: e.target.value === "newest" ? undefined : e.target.value,
+              })
+            }
+          >
+            {Object.entries(SORT_LABELS).map(([value, label]) => (
+              <option key={value} value={value}>
+                {label}
+              </option>
+            ))}
+          </select>
+        </label>
       </div>
       {loading && <Loading what="Loading tasks" />}
       {error && <ErrorBox message={error} />}
       {data && data.length === 0 && <Empty>No tasks match these filters yet.</Empty>}
-      <ul className="cards">
+      {/* Live region announces result count on filter change. */}
+      <p className="sr-only" role="status" aria-live="polite" aria-atomic="true">
+        {loading
+          ? "Loading tasks…"
+          : data
+            ? `${data.length} task${data.length === 1 ? "" : "s"} match these filters`
+            : ""}
+      </p>
+      <ul className="cards" aria-label="Tasks">
         {data?.map((t) => (
           <li key={t.id} className="card">
             <div className="card-head">
               <Link to={`/tasks/${t.id}`}>{t.title}</Link>
-              <StatusBadge status={t.status} />
+              <span>
+                {t.isPrivate && <span className="badge">Private</span>}{" "}
+                <StatusBadge status={t.status} />
+              </span>
             </div>
             <p className="muted clamp">{t.description}</p>
             <dl className="meta">
