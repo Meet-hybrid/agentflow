@@ -9,6 +9,7 @@ import { CreateTask } from "./pages/CreateTask.tsx";
 import { Dashboard } from "./pages/Dashboard.tsx";
 import { Marketplace } from "./pages/Marketplace.tsx";
 import { TaskDetail } from "./pages/TaskDetail.tsx";
+import { registerServiceWorker } from "./pwa.ts";
 import { SessionProvider } from "./session.tsx";
 import "./styles.css";
 
@@ -26,6 +27,8 @@ const router = createBrowserRouter([
     ],
   },
 ]);
+
+registerServiceWorker();
 
 createRoot(document.getElementById("root") as HTMLElement).render(
   <StrictMode>

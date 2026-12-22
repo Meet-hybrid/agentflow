@@ -1,0 +1,14 @@
+#!/usr/bin/env bash
+set -euo pipefail
+url=""
+for arg in "$@"; do url="$arg"; done
+printf '%s\n' "$url" >> "$OPS_HTTP_LOG"
+hash="${url##*/}"
+
+if [ "${OPS_CASE:-}" = "missing-tx" ] && [ "$hash" = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa" ]; then
+  echo '{"type":"not_found"}'
+elif [ "$hash" = "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb" ]; then
+  printf '{"hash":"%s","successful":false}\n' "$hash"
+else
+  printf '{"hash":"%s","successful":true}\n' "$hash"
+fi
