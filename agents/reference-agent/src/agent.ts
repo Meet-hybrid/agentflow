@@ -358,34 +358,6 @@ export class ReferenceAgent {
           this.log({ level: "info", event: "shutdown_complete" });
         }
       }
-      }
-      // Graceful shutdown: wait for in-flight tasks, up to the timeout.
-      this.acceptingWork = false;
-      const timeoutMs = this.cfg.shutdownTimeoutMs ?? 30_000;
-      if (this.inFlight.size > 0) {
-        this.log({
-          level: "info",
-          event: "shutdown_draining",
-          inFlight: this.inFlight.size,
-          timeoutMs,
-        });
-        const drain = Promise.allSettled(Array.from(this.inFlight));
-        let timerId: ReturnType<typeof setTimeout> | undefined;
-        const timer = new Promise<"timeout">((resolve) => {
-          timerId = setTimeout(() => resolve("timeout"), timeoutMs);
-        });
-        const result = await Promise.race([drain, timer]);
-        if (timerId) clearTimeout(timerId);
-        if (result === "timeout") {
-          this.log({
-            level: "warn",
-            event: "shutdown_timeout",
-            remaining: this.inFlight.size,
-          });
-        } else {
-          this.log({ level: "info", event: "shutdown_complete" });
-        }
-      }
     } finally {
       signal?.removeEventListener("abort", stop);
     }
