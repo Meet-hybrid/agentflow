@@ -275,6 +275,7 @@ export function templateToForm(
       decimals: resolved.spec.decimals,
     };
   }
+  if (resolved.spec.type !== "js-function") throw new Error("Unsupported template type.");
   return {
     ...common,
     functionName: resolved.spec.functionName,
@@ -292,7 +293,14 @@ export function CreateTask() {
   const navigate = useNavigate();
   const uid = useId();
   const errorId = `${uid}-error`;
-  const [taskType, setTaskType] = useState<"csv-aggregate" | "js-function">("csv-aggregate");
+  const [taskType, setTaskType] = useState<
+    "csv-aggregate" | "js-function" | "rubric" | "go-program" | "rust-program"
+  >("csv-aggregate");
+  const [programSource, setProgramSource] = useState("");
+  const [programInput, setProgramInput] = useState("");
+  const [programExpected, setProgramExpected] = useState("");
+  const [rubricCriteria, setRubricCriteria] = useState("");
+  const [rubricReviewers, setRubricReviewers] = useState("");
   const [title, setTitle] = useState(CSV_DEFAULTS.title);
   const [description, setDescription] = useState(CSV_DEFAULTS.description);
   const [criteria, setCriteria] = useState(CSV_DEFAULTS.criteria);
@@ -425,8 +433,11 @@ export function CreateTask() {
 
   if (!me) return <p>Connect your wallet to post a task.</p>;
 
-  const switchTaskType = (next: "csv-aggregate" | "js-function") => {
+  const switchTaskType = (
+    next: "csv-aggregate" | "js-function" | "rubric" | "go-program" | "rust-program",
+  ) => {
     setTaskType(next);
+    if (next !== "csv-aggregate" && next !== "js-function") return;
     // Swap the example wording too, unless the client has edited it.
     const from = next === "js-function" ? CSV_DEFAULTS : JS_DEFAULTS;
     const to = next === "js-function" ? JS_DEFAULTS : CSV_DEFAULTS;
@@ -486,6 +497,8 @@ export function CreateTask() {
   const saveTemplate = async () => {
     setError(null);
     try {
+      if (taskType !== "csv-aggregate" && taskType !== "js-function")
+        return setError("This task type does not support saved templates.");
       const length = Math.max(600, Math.round((new Date(deadline).getTime() - Date.now()) / 1000));
       const templateSpec =
         taskType === "js-function"
@@ -576,29 +589,65 @@ export function CreateTask() {
         ...(invitedAddresses.length ? { invitedAddresses } : {}),
       };
       const body =
-        taskType === "js-function"
+        taskType === "go-program" || taskType === "rust-program"
           ? {
               title,
               description,
               acceptanceCriteria: criteria,
-              ...(jsBuild.ok
-                ? jsBuild.value
-                : buildJsFunctionTask({ functionName, prompt, publicTests, hiddenTests })),
-              // Code tasks need time for a model round-trip (see agent docs).
+              spec: {
+                type: taskType,
+                version: 1,
+                language: taskType === "go-program" ? "go" : "rust",
+                source: programSource,
+                stdin: programInput,
+                expectedStdout: programExpected,
+              },
               constraints: { maxDurationSeconds: 120 },
               reward: { asset, amount },
               deadline: new Date(deadline).toISOString(),
               ...privacyFields,
             }
-          : {
-              title,
-              description,
-              acceptanceCriteria: criteria,
-              spec,
-              reward: { asset, amount },
-              deadline: new Date(deadline).toISOString(),
-              ...privacyFields,
-            };
+          : taskType === "rubric"
+            ? {
+                title,
+                description,
+                acceptanceCriteria: criteria,
+                spec: {
+                  type: "rubric",
+                  version: 1,
+                  criteria: rubricCriteria
+                    .split("\n")
+                    .map((text) => text.trim())
+                    .filter(Boolean),
+                  reviewers: rubricReviewers.split(/\s+/).filter(Boolean),
+                },
+                reward: { asset, amount },
+                deadline: new Date(deadline).toISOString(),
+                ...privacyFields,
+              }
+            : taskType === "js-function"
+              ? {
+                  title,
+                  description,
+                  acceptanceCriteria: criteria,
+                  ...(jsBuild.ok
+                    ? jsBuild.value
+                    : buildJsFunctionTask({ functionName, prompt, publicTests, hiddenTests })),
+                  // Code tasks need time for a model round-trip (see agent docs).
+                  constraints: { maxDurationSeconds: 120 },
+                  reward: { asset, amount },
+                  deadline: new Date(deadline).toISOString(),
+                  ...privacyFields,
+                }
+              : {
+                  title,
+                  description,
+                  acceptanceCriteria: criteria,
+                  spec,
+                  reward: { asset, amount },
+                  deadline: new Date(deadline).toISOString(),
+                  ...privacyFields,
+                };
       const task = await api<Task>("POST", "/tasks", body);
       navigate(`/tasks/${task.id}`);
     } catch (err) {
@@ -757,13 +806,78 @@ export function CreateTask() {
             <select
               id={taskTypeId}
               value={taskType}
-              onChange={(e) => switchTaskType(e.target.value as "csv-aggregate" | "js-function")}
+              onChange={(e) =>
+                switchTaskType(
+                  e.target.value as
+                    | "csv-aggregate"
+                    | "js-function"
+                    | "rubric"
+                    | "go-program"
+                    | "rust-program",
+                )
+              }
             >
               <option value="csv-aggregate">csv-aggregate</option>
               <option value="js-function">js-function</option>
+              <option value="rubric">Rubric review</option>
+              <option value="go-program">Go program</option>
+              <option value="rust-program">Rust program</option>
             </select>
           </div>
-          {taskType === "js-function" ? (
+          {taskType === "go-program" || taskType === "rust-program" ? (
+            <>
+              <label className="field">
+                Source code
+                <textarea
+                  className="mono"
+                  value={programSource}
+                  onChange={(event) => setProgramSource(event.target.value)}
+                  rows={7}
+                  required
+                />
+              </label>
+              <label className="field">
+                Standard input
+                <textarea
+                  className="mono"
+                  value={programInput}
+                  onChange={(event) => setProgramInput(event.target.value)}
+                  rows={3}
+                />
+              </label>
+              <label className="field">
+                Expected standard output
+                <textarea
+                  className="mono"
+                  value={programExpected}
+                  onChange={(event) => setProgramExpected(event.target.value)}
+                  rows={3}
+                />
+              </label>
+            </>
+          ) : taskType === "rubric" ? (
+            <>
+              <label className="field">
+                Rubric criteria, one per line
+                <textarea
+                  value={rubricCriteria}
+                  onChange={(event) => setRubricCriteria(event.target.value)}
+                  rows={4}
+                  required
+                />
+              </label>
+              <label className="field">
+                Reviewer Stellar addresses, one per line
+                <textarea
+                  className="mono"
+                  value={rubricReviewers}
+                  onChange={(event) => setRubricReviewers(event.target.value)}
+                  rows={3}
+                  required
+                />
+              </label>
+            </>
+          ) : taskType === "js-function" ? (
             <>
               <JsFunctionFields
                 functionName={functionName}

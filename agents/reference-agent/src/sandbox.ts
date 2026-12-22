@@ -226,7 +226,7 @@ function runContainerCommand(runtime: string, args: string[], timeoutMs: number)
   });
 }
 
-async function forceRemoveContainer(runtime: string, name: string): Promise<void> {
+export async function forceRemoveContainer(runtime: string, name: string): Promise<void> {
   // Ask the runtime to kill PID 1 first; `rm -f` alone can wait out a stop
   // timeout when PID 1 does not handle SIGTERM (for example a blocked Node
   // event loop). Killing `rm` midway can leave the container behind, so we
@@ -238,6 +238,7 @@ async function forceRemoveContainer(runtime: string, name: string): Promise<void
     await runContainerCommand(runtime, ["rm", "-f", name], 4_000);
     const ps = spawnSync(runtime, ["ps", "-a", "--format", "{{.Names}}"], {
       encoding: "utf8",
+      timeout: 3_000,
     });
     const leftovers = (ps.stdout ?? "")
       .split(/\r?\n/)

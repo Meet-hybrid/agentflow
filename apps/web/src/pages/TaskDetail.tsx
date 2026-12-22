@@ -55,6 +55,7 @@ import { compareRevisionOutputs } from "../lib/revisionDiff.ts";
 import { useSession } from "../session.tsx";
 import { type Step, useChainOp } from "../useChainOp.ts";
 import { ResultTable } from "./CreateTask.tsx";
+import { RubricReview } from "./RubricReview.tsx";
 
 interface History {
   task: Task;
@@ -224,6 +225,9 @@ export function TaskDetail() {
                 <pre className="mono scroll">{task.spec.csv.slice(0, 5000)}</pre>
               </details>
             </>
+          )}
+          {task.taskType === "rubric" && (
+            <RubricReview key={[task.id, task.status, me?.user.id].join(":")} taskId={task.id} />
           )}
           {task.spec?.type === "js-function" && (
             <JsFunctionSpecView spec={task.spec} hiddenTests={task.hiddenTests} />
@@ -397,9 +401,11 @@ function Actions({
   const bpsId = `${uid}-bps`;
   const reasonErrorId = `${uid}-reason-error`;
   const rulingErrorId = `${uid}-ruling-error`;
+  const [feeSponsor, setFeeSponsor] = useState("");
   const op = useChainOp(
     task.id,
     useCallback(() => void reload(), [reload]),
+    feeSponsor.trim() || undefined,
   );
   const [reason, setReason] = useState("");
   const [reasonError, setReasonError] = useState<string | null>(null);
@@ -434,6 +440,20 @@ function Actions({
   return (
     <section className="panel actions">
       <h2>Actions</h2>
+      <details>
+        <summary>Fee sponsorship</summary>
+        <label className="field">
+          Sponsor account (optional)
+          <input
+            value={feeSponsor}
+            onChange={(event) => setFeeSponsor(event.target.value)}
+            placeholder="G…"
+            maxLength={56}
+            autoComplete="off"
+          />
+        </label>
+        <p className="muted">Use an account that has set a fee budget for your signing address.</p>
+      </details>
       <TxProgress step={op.step} error={op.error} txHash={op.op?.txHash} network={network} />
       {op.op &&
         (["prepared", "submitted"].includes(op.op.status) ||
@@ -805,6 +825,11 @@ export function JsFunctionSpecView({
 }
 
 export function verificationText(v: History["submissions"][number]["verification"]): string {
+  if (v.method === "expected-stdout")
+    return v.matches
+      ? "Verified: stdout matches exactly."
+      : "Standard output differs from the expected result.";
+  if (v.method === "human-rubric") return "Judged by assigned human reviewers.";
   if (v.method === "test-suite") {
     const hidden =
       v.hiddenTestsPassed === undefined

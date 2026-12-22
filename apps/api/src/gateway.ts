@@ -1,5 +1,5 @@
 import { EscrowClient } from "@agentflow/stellar";
-import { type Transaction, TransactionBuilder } from "@stellar/stellar-sdk";
+import { TransactionBuilder } from "@stellar/stellar-sdk";
 import type { Config } from "./config.ts";
 import type { ChainGateway } from "./services/chain.ts";
 
@@ -18,10 +18,7 @@ export function stellarGateway(
     readTask: (id) => client.readTask(id),
     outcome: (hash) => client.outcome(hash),
     async send(signedXdr) {
-      const tx = TransactionBuilder.fromXDR(
-        signedXdr,
-        config.STELLAR_NETWORK_PASSPHRASE,
-      ) as Transaction;
+      const tx = TransactionBuilder.fromXDR(signedXdr, config.STELLAR_NETWORK_PASSPHRASE);
       const res = await client.send(tx);
       return {
         status: res.status,

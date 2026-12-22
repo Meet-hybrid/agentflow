@@ -85,7 +85,7 @@ jobs:
           cache: pnpm
       - run: pnpm install --frozen-lockfile --ignore-scripts
       - run: pnpm --filter @agentflow/web exec playwright install --with-deps chromium
-      - run: pnpm --filter @agentflow/web test:e2e
+      - run: pnpm test:e2e
 
   typescript:
     name: TypeScript

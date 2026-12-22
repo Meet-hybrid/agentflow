@@ -55,7 +55,7 @@ export function removePendingChainOp(id: string, storage: Storage = localStorage
   );
 }
 
-export function useChainOp(taskId: string, onDone: () => void) {
+export function useChainOp(taskId: string, onDone: () => void, feeSponsor?: string) {
   const { config, me } = useSession();
   const [step, setStep] = useState<Step>("idle");
   const [error, setError] = useState<string | null>(null);
@@ -100,7 +100,10 @@ export function useChainOp(taskId: string, onDone: () => void) {
       setStep("signing");
       const signed = await signXdr(op.xdr, config.network, me.user.address);
       setStep("submitting");
-      let current = await api<ChainOp>("POST", `/chain-ops/${op.id}/signed`, { signedXdr: signed });
+      let current = await api<ChainOp>("POST", `/chain-ops/${op.id}/signed`, {
+        signedXdr: signed,
+        feeSponsor,
+      });
       setOp(current);
       setStep("confirming");
       const until = Date.now() + 180_000;
@@ -128,7 +131,7 @@ export function useChainOp(taskId: string, onDone: () => void) {
     } finally {
       onDone();
     }
-  }, [config, me, op, onDone]);
+  }, [config, me, op, onDone, feeSponsor]);
 
   const discard = useCallback(() => {
     if (op) removePendingChainOp(op.id);
@@ -150,6 +153,7 @@ export function useChainOp(taskId: string, onDone: () => void) {
         setStep("submitting");
         let current = await api<ChainOp>("POST", `/chain-ops/${prepared.id}/signed`, {
           signedXdr: signed,
+          feeSponsor,
         });
         setOp(current);
         setStep("confirming");
@@ -179,7 +183,7 @@ export function useChainOp(taskId: string, onDone: () => void) {
         onDone();
       }
     },
-    [config, me, taskId, onDone],
+    [config, me, taskId, onDone, feeSponsor],
   );
 
   return {

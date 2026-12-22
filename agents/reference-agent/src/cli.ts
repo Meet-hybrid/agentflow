@@ -116,6 +116,7 @@ const agent = new ReferenceAgent({
   apiUrl: process.env.AGENTFLOW_API_URL ?? "http://127.0.0.1:8787",
   apiKey: key,
   signer: payoutSigner(),
+  feeSponsor: process.env.AGENT_FEE_SPONSOR || undefined,
   minReward: process.env.AGENT_MIN_REWARD ?? "1",
   taskRules,
   stateDir: process.env.AGENT_STATE_DIR ?? ".agent-state",
@@ -126,6 +127,7 @@ const agent = new ReferenceAgent({
   executors: createExecutors({
     writer: new ClaudeCodeWriter({ model: process.env.AGENT_CODE_MODEL || undefined }),
     sandbox,
+    native: process.env.AGENT_ENABLE_NATIVE_PROGRAMS === "1" ? ["go", "rust"] : [],
   }),
 });
 await agent.init();

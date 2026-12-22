@@ -1,9 +1,15 @@
+import { createHash } from "node:crypto";
 import { readFile } from "node:fs/promises";
 import { type CsvAggregateSpec, hashJson, runCsvAggregate } from "@agentflow/shared";
-import { Keypair, Networks, TransactionBuilder } from "@stellar/stellar-sdk";
+import { Keypair, TransactionBuilder } from "@stellar/stellar-sdk";
 import { API_URL, STATE_FILE } from "./test-env.ts";
 
-export const PASS = Networks.TESTNET;
+export const PASS = "AgentFlow Browser E2E ; local fixtures only";
+
+export function fixtureKey(label: string): Keypair {
+  const seed = createHash("sha256").update(`AgentFlow local Browser E2E:${label}`).digest();
+  return Keypair.fromRawEd25519Seed(seed);
+}
 
 export interface ApiActor {
   token: string;

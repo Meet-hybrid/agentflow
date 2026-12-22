@@ -47,6 +47,7 @@ export interface AgentConfig {
   maxExecutionAttempts: number;
   /** Highest network fee the agent will sign, in stroops. */
   maxFeeStroops: bigint;
+  feeSponsor?: string;
   /** Task executors by task type (default: csv-aggregate only). */
   executors?: Record<string, TaskExecutor>;
   log?: (entry: Record<string, unknown>) => void;
@@ -613,7 +614,10 @@ export class ReferenceAgent {
       maxFee: this.cfg.maxFeeStroops,
     });
     const signedXdr = this.cfg.signer.sign(op.xdr, this.network);
-    let current = await this.api.post<ChainOp>(`/chain-ops/${op.id}/signed`, { signedXdr });
+    let current = await this.api.post<ChainOp>(`/chain-ops/${op.id}/signed`, {
+      signedXdr,
+      feeSponsor: this.cfg.feeSponsor,
+    });
     const until = Date.now() + 120_000;
     while (current.status === "submitted" && Date.now() < until) {
       await this.wait(3000);

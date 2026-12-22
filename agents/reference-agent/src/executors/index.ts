@@ -5,9 +5,16 @@
  * the REST API directly; see docs/agents/README.md).
  */
 import { fileURLToPath } from "node:url";
-import { type CsvAggregateSpec, csvAggregateSpecSchema, hashJson } from "@agentflow/shared";
+import {
+  type CsvAggregateSpec,
+  csvAggregateSpecSchema,
+  hashJson,
+  type NativeLanguage,
+  nativeLanguages,
+} from "@agentflow/shared";
 import { type ContainerSandboxOptions, runSandboxed, type SandboxMode } from "../sandbox.ts";
 import { type CodeWriter, jsFunctionExecutor } from "./js-function.ts";
+import { nativeExecutor } from "./native.ts";
 
 export interface Evaluation {
   accept: boolean;
@@ -104,6 +111,7 @@ export function csvAggregateExecutorFor(sandbox: ExecutorSandboxOptions = {}): T
 export const csvAggregateExecutor: TaskExecutor = csvAggregateExecutorFor();
 
 export interface CreateExecutorsOptions {
+  native?: readonly NativeLanguage[];
   writer?: CodeWriter;
   /**
    * Sandbox choice per task type, e.g. `{"csv-aggregate": {mode: "container"}}`.
@@ -130,6 +138,11 @@ export function createExecutors(opts: CreateExecutorsOptions = {}): Record<strin
         ? csvAggregateExecutorFor(csvSandbox)
         : csvAggregateExecutor,
   };
+  for (const language of nativeLanguages) {
+    if (!opts.native?.includes(language)) continue;
+    const executor = nativeExecutor(language);
+    executors[executor.taskType] = executor;
+  }
   if (opts.writer) {
     const js = jsFunctionExecutor({
       writer: opts.writer,

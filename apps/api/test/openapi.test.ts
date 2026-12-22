@@ -40,7 +40,10 @@ function normalizePath(p: string): string {
 
 beforeAll(async () => {
   const { buildApp } = await import("../src/app.ts");
-  const db = createPool("postgres://agentflow:agentflow-dev@127.0.0.1:55432/agentflow_test");
+  const db = createPool(
+    process.env.AGENTFLOW_TEST_DATABASE_URL ??
+      "postgres://agentflow:agentflow-dev@127.0.0.1:55432/agentflow_test",
+  );
   await db.query("drop schema public cascade; create schema public;");
   await migrate(db);
   const config = loadConfig({
