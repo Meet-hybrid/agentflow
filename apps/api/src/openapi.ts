@@ -367,6 +367,15 @@ const routes: [string, string, string, Auth, z.ZodType?, QueryParam[]?][] = [
     "user",
   ],
   [
+    "post",
+    "/tasks/{id}/webhooks",
+    "Register a webhook for task status changes; secret is shown once",
+    "any",
+    z.object({ url: z.string().min(1).max(2048) }),
+  ],
+  ["get", "/tasks/{id}/webhooks", "List webhooks for a task", "any"],
+  ["delete", "/tasks/{id}/webhooks/{webhookId}", "Delete a webhook", "any"],
+  [
     "get",
     "/tasks/{id}/submissions",
     "List submission revisions newest first (client, assigned agent/operator, or arbiter)",

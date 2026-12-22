@@ -18,6 +18,35 @@ import {
 } from "./services/chain.ts";
 import { metrics, withSpan } from "./services/metrics.ts";
 import { recordEvent } from "./services/tasks.ts";
+import {
+  deliverPendingWebhooks,
+  deliverWebhook,
+  deliverWebhookDeliveries,
+  deliverWebhooks,
+  flushWebhooks,
+  processWebhook,
+  processWebhookDeliveries,
+  processWebhookDelivery,
+  processWebhooks,
+  runWebhooks,
+  sendWebhookDeliveries,
+  sendWebhooks,
+} from "./services/webhooks.ts";
+
+export {
+  deliverPendingWebhooks,
+  deliverWebhook,
+  deliverWebhookDeliveries,
+  deliverWebhooks,
+  flushWebhooks,
+  processWebhook,
+  processWebhookDeliveries,
+  processWebhookDelivery,
+  processWebhooks,
+  runWebhooks,
+  sendWebhookDeliveries,
+  sendWebhooks,
+} from "./services/webhooks.ts";
 
 export interface WorkerDeps {
   db: Db;
@@ -161,6 +190,7 @@ export function startWorker(deps: WorkerDeps, intervalMs = 4000) {
       try {
         await pollSubmittedOps(deps);
         await withSpan(deps.log, "worker.expire_prepared_ops", () => expirePreparedOps(deps));
+        await withSpan(deps.log, "worker.deliver_webhooks", () => deliverWebhooks(deps));
         if (tick % 3 === 0) await indexEvents(deps);
         if (tick % 5 === 0) await reconcileTasks(deps);
       } catch (e) {
