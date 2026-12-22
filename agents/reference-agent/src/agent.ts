@@ -707,9 +707,16 @@ export class ReferenceAgent {
     }
   }
 
+  private saveStateQueue: Promise<void> = Promise.resolve();
+
   private async saveState() {
-    const tmp = `${this.statePath}.tmp`;
-    await writeFile(tmp, JSON.stringify(this.state, null, 2), { mode: 0o600 });
-    await rename(tmp, this.statePath);
+    const run = async () => {
+      const tmp = `${this.statePath}.tmp`;
+      await writeFile(tmp, JSON.stringify(this.state, null, 2), { mode: 0o600 });
+      await rename(tmp, this.statePath);
+    };
+    // Serialise writes so concurrent tasks never clobber each other's state.
+    this.saveStateQueue = this.saveStateQueue.then(run, run);
+    await this.saveStateQueue;
   }
 }
