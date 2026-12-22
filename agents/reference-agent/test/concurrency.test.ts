@@ -331,4 +331,42 @@ describe("reference agent: concurrency", () => {
       logs.some((l) => l.event === "shutdown_draining" || l.event === "shutdown_complete"),
     ).toBe(true);
   });
+
+  it("shutdown gives up after shutdownTimeoutMs when a running task does not settle", async () => {
+    const agent = await newAgent(1, { shutdownTimeoutMs: 300 });
+
+    const { client, id } = await openTask({ title: "Shutdown timeout test task" });
+    await agent.runOnce(); // apply
+    const apps = await call(h, "GET", `/tasks/${id}/applications`, client);
+    if (apps.body.length > 0) {
+      await chainOp(h, id, client, {
+        action: "accept_application",
+        applicationId: apps.body.at(-1).id,
+      });
+      await waitFor(async () => (await call(h, "GET", `/tasks/${id}`)).body.status === "assigned");
+    }
+
+    // Make the executor hang so the task is still running at shutdown.
+    const realExecutors = (agent as unknown as { executors: Record<string, unknown> }).executors;
+    const original = realExecutors["csv-aggregate"] as {
+      execute: (...args: unknown[]) => Promise<unknown>;
+    };
+    realExecutors["csv-aggregate"] = {
+      ...original,
+      execute: () => new Promise(() => {}),
+    };
+
+    const controller = new AbortController();
+    const runPromise = agent.runForever(1, controller.signal);
+    await waitFor(async () => (await call(h, "GET", `/tasks/${id}`)).body.status === "in_progress");
+    const started = Date.now();
+    controller.abort();
+    await runPromise;
+    const elapsed = Date.now() - started;
+
+    expect(elapsed).toBeGreaterThanOrEqual(250);
+    expect(elapsed).toBeLessThan(5000);
+    expect(logs.some((l) => l.event === "shutdown_draining")).toBe(true);
+    expect(logs.some((l) => l.event === "shutdown_timeout")).toBe(true);
+  });
 });

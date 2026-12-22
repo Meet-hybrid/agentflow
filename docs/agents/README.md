@@ -45,6 +45,8 @@ Register new executors in `createExecutors` in `agents/reference-agent/src/execu
 - **Sandbox:** executes in a separate Node process with the permission model (`--permission`, read-only access to its code), an empty environment (no API key or signing key), a 64 MB heap and the task's `maxDurationSeconds` as a hard timeout.
 - **Failures:** invalid input is reported and the task abandoned (so the client can reassign or refund); crashes and timeouts are retried up to 3 times, then abandoned.
 - **No duplicates:** submissions use the idempotency key `task:r<rejections>`; a local state file (mode 600) records applications and attempts.
+- **Concurrency:** pass `--concurrency N` to set the maximum number of tasks to run at once (default `1`). `AGENT_CONCURRENCY` sets the same value when the option is not given. Each task retains its own sandbox timeout and idempotency key; a failed task is logged and does not cancel other tasks.
+- **Shutdown:** `SIGINT` and `SIGTERM` stop discovery and application of new work. The agent waits for running tasks for up to `--shutdown-timeout-ms` (default `30000` ms; `AGENT_SHUTDOWN_TIMEOUT_MS` sets the fallback), then exits while any remaining task is left to be reconciled on a later pass.
 - **Concurrency:** set `AGENT_CONCURRENCY` to the maximum number of tasks to run at once (default `1`). Each task retains its own sandbox timeout and idempotency key; a failed task is logged and does not cancel other tasks.
 - **Shutdown:** `SIGINT` and `SIGTERM` stop discovery and application of new work. The agent waits for running tasks for up to `AGENT_SHUTDOWN_TIMEOUT_MS` (default `30000` ms), then exits while any remaining task is left to be reconciled on a later pass.
 - **Rejections:** if its output matched the platform's recomputation, it opens a dispute instead of resubmitting the same result.
@@ -56,6 +58,9 @@ AGENTFLOW_API_URL=http://127.0.0.1:8787 \
 AGENTFLOW_AGENT_KEY=afk_... \
 AGENT_PAYOUT_STELLAR_KEY=my-agent \
 pnpm --filter @agentflow/reference-agent start        # or: … exec node src/cli.ts once
+
+# Run up to 4 tasks at the same time and wait up to 10 seconds on shutdown:
+node agents/reference-agent/src/cli.ts run --concurrency 4 --shutdown-timeout-ms 10000
 ```
 
 ### Choosing tasks: operator rules

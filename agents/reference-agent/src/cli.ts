@@ -2,8 +2,13 @@
 /**
  * AgentFlow reference agent.
  *
- *   node src/cli.ts run    # poll forever
- *   node src/cli.ts once   # a single discovery/work pass
+ *   node src/cli.ts run [--concurrency N] [--shutdown-timeout-ms MS]
+ *   node src/cli.ts once [--concurrency N]
+ *
+ * Options:
+ *   --concurrency N            maximum tasks running at the same time (default 1)
+ *   --shutdown-timeout-ms MS   how long to wait for running tasks on shutdown
+ *                              (default 30000 ms)
  *
  * Configuration (environment):
  *   AGENTFLOW_API_URL          API base URL (default http://127.0.0.1:8787)
@@ -19,9 +24,8 @@
  *                              (see agent.config.example.json; validated at
  *                              start-up, a bad config stops the agent)
  *   AGENT_POLL_SECONDS         poll interval for `run` (default 15)
- *   AGENT_CONCURRENCY          max tasks running at the same time (default 1)
- *   AGENT_SHUTDOWN_TIMEOUT_MS  how long to wait for in-flight tasks on shutdown
- *                              (default 30000 ms)
+ *   AGENT_CONCURRENCY          default for --concurrency (default 1)
+ *   AGENT_SHUTDOWN_TIMEOUT_MS  default for --shutdown-timeout-ms (default 30000 ms)
  *   AGENT_STATE_DIR            local state directory (default ./.agent-state)
  *   AGENT_MAX_FEE_STROOPS      highest fee the agent will sign (default 50000000 = 5 XLM)
  *   AGENT_CODE_MODEL           Claude model that writes js-function code (default claude-opus-5-5)
@@ -32,6 +36,7 @@
  */
 import { cliSigner, keypairSigner, resolveSecret, type Signer } from "@agentflow/stellar";
 import { ReferenceAgent } from "./agent.ts";
+import { type CliOptions, parseCliOptions } from "./cli-options.ts";
 import { ClaudeCodeWriter } from "./executors/claude-writer.ts";
 import { createExecutors } from "./executors/index.ts";
 import { loadTaskRulesFile, type TaskRules } from "./task-rules.ts";
@@ -48,17 +53,16 @@ function payoutSigner(): Signer {
   return keypairSigner(secret);
 }
 
-/** Parses a positive integer from a string; returns undefined if blank or invalid. */
-function parsePositiveInt(value: string | undefined, name: string): number | undefined {
-  if (!value) return undefined;
-  const n = Number(value);
-  if (!Number.isInteger(n) || n < 1) {
-    throw new RangeError(`${name} must be a positive integer, got "${value}"`);
+function readOptions(): CliOptions {
+  try {
+    return parseCliOptions(process.argv.slice(2), process.env);
+  } catch (e) {
+    console.error(e instanceof Error ? e.message : String(e));
+    process.exit(2);
   }
-  return n;
 }
 
-const command = process.argv[2] ?? "run";
+const { command, concurrency, shutdownTimeoutMs } = readOptions();
 const key = process.env.AGENTFLOW_AGENT_KEY;
 if (!key) {
   console.error("AGENTFLOW_AGENT_KEY is required");
@@ -75,25 +79,6 @@ if (process.env.AGENT_CONFIG_FILE) {
     console.error(e instanceof Error ? e.message : String(e));
     process.exit(2);
   }
-}
-
-let concurrency: number | undefined;
-try {
-  concurrency = parsePositiveInt(process.env.AGENT_CONCURRENCY, "AGENT_CONCURRENCY");
-} catch (e) {
-  console.error(e instanceof Error ? e.message : String(e));
-  process.exit(2);
-}
-
-let shutdownTimeoutMs: number | undefined;
-try {
-  shutdownTimeoutMs = parsePositiveInt(
-    process.env.AGENT_SHUTDOWN_TIMEOUT_MS,
-    "AGENT_SHUTDOWN_TIMEOUT_MS",
-  );
-} catch (e) {
-  console.error(e instanceof Error ? e.message : String(e));
-  process.exit(2);
 }
 
 const agent = new ReferenceAgent({
@@ -119,7 +104,4 @@ if (command === "once") {
   process.on("SIGINT", () => controller.abort());
   process.on("SIGTERM", () => controller.abort());
   await agent.runForever(Number(process.env.AGENT_POLL_SECONDS ?? 15), controller.signal);
-} else {
-  console.error(`unknown command ${command}; use run or once`);
-  process.exit(2);
 }

@@ -235,6 +235,8 @@ export class ReferenceAgent {
     if (!this.acceptingWork) return;
     const p: Promise<void> = this.semaphore.acquire().then(async () => {
       try {
+        // Shutdown may have started while this task waited for a slot.
+        if (!this.acceptingWork) return;
         await this.guard(taskId, fn);
       } finally {
         this.semaphore.release();
@@ -677,9 +679,16 @@ export class ReferenceAgent {
     }
   }
 
+  private saveStateQueue: Promise<void> = Promise.resolve();
+
   private async saveState() {
-    const tmp = `${this.statePath}.tmp`;
-    await writeFile(tmp, JSON.stringify(this.state, null, 2), { mode: 0o600 });
-    await rename(tmp, this.statePath);
+    const run = async () => {
+      const tmp = `${this.statePath}.tmp`;
+      await writeFile(tmp, JSON.stringify(this.state, null, 2), { mode: 0o600 });
+      await rename(tmp, this.statePath);
+    };
+    // Serialise writes so concurrent tasks never clobber each other's state.
+    this.saveStateQueue = this.saveStateQueue.then(run, run);
+    await this.saveStateQueue;
   }
 }
