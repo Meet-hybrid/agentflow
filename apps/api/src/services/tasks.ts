@@ -9,8 +9,11 @@ import {
   jsHiddenTestsSchema,
   type NotificationType,
   OUTPUT_SCHEMAS,
+  REGEX_EXTRACT,
+  type RegexExtractSpec,
   type Role,
   runCsvAggregate,
+  runRegexExtract,
   submissionDigest,
   type submissionRequest,
   type TaskSort,
@@ -213,6 +216,13 @@ export async function createTask(
   if (req.spec.type === "csv-aggregate") {
     try {
       runCsvAggregate(req.spec);
+    } catch (e) {
+      throw badRequest(`task input is not executable: ${(e as Error).message}`);
+    }
+  }
+  if (req.spec.type === "regex-extract") {
+    try {
+      runRegexExtract(req.spec as RegexExtractSpec);
     } catch (e) {
       throw badRequest(`task input is not executable: ${(e as Error).message}`);
     }
@@ -728,6 +738,28 @@ async function verify(task: TaskRow, output: unknown, outputSha256: string) {
       durationMs: report.durationMs + hiddenReport.durationMs,
       outputSha256,
     };
+  }
+  if (task.task_type === "regex-extract") {
+    const started = Date.now();
+    try {
+      const expected = runRegexExtract(task.spec as RegexExtractSpec);
+      const expectedOutputSha256 = await hashJson(expected);
+      return {
+        method: "deterministic-recompute",
+        matches: expectedOutputSha256 === outputSha256,
+        expectedOutputSha256,
+        outputSha256,
+        durationMs: Date.now() - started,
+      };
+    } catch (e) {
+      return {
+        method: "deterministic-recompute",
+        matches: false,
+        error: (e as Error).message,
+        outputSha256,
+        durationMs: Date.now() - started,
+      };
+    }
   }
   const started = Date.now();
   try {

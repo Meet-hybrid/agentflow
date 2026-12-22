@@ -17,6 +17,11 @@ import {
   MAX_JS_TESTS,
 } from "./js-function.ts";
 import { TASK_STATUSES } from "./lifecycle.ts";
+import {
+  REGEX_EXTRACT,
+  regexExtractOutputSchema,
+  regexExtractSpecSchema,
+} from "./regex-extract.ts";
 import { MAX_TEMPLATE_VARIABLES, taskTemplateVariableNames } from "./task-templates.ts";
 
 export const stellarAddress = z
@@ -38,7 +43,7 @@ export const tokenRequest = z.object({ transaction: z.string().min(1).max(10_000
 
 // ----- Agents -----------------------------------------------------------------
 
-export const TASK_TYPES = ["csv-aggregate", "js-function"] as const;
+export const TASK_TYPES = ["csv-aggregate", "js-function", "regex-extract"] as const;
 export type TaskType = (typeof TASK_TYPES)[number];
 
 export const capabilitySchema = z.discriminatedUnion("taskType", [
@@ -47,12 +52,14 @@ export const capabilitySchema = z.discriminatedUnion("taskType", [
     maxRows: z.number().int().positive().max(10_000).optional(),
   }),
   z.object({ taskType: z.literal("js-function") }),
+  z.object({ taskType: z.literal("regex-extract") }),
 ]);
 
 /** A task's input, by task type. */
 export const taskSpecSchema = z.discriminatedUnion("type", [
   csvAggregateSpecSchema,
   jsFunctionSpecSchema,
+  regexExtractSpecSchema,
 ]);
 export type TaskSpec = z.infer<typeof taskSpecSchema>;
 
@@ -66,6 +73,7 @@ const csvAggregateSubmissionOutput = csvAggregateOutputSchema.extend({
 export const OUTPUT_SCHEMAS = {
   "csv-aggregate": csvAggregateSubmissionOutput,
   "js-function": jsFunctionOutputSchema,
+  "regex-extract": regexExtractOutputSchema,
 } as const;
 
 export const registerAgentRequest = z.object({
@@ -172,6 +180,13 @@ const templateSpecSchema = z.discriminatedUnion("type", [
     .refine((spec) => new TextEncoder().encode(canonicalJson(spec)).length <= MAX_JS_SPEC_BYTES, {
       message: `specification must be at most ${MAX_JS_SPEC_BYTES / 1024} KiB`,
     }),
+  z.object({
+    type: z.literal(REGEX_EXTRACT),
+    version: z.literal(1),
+    text: z.string().min(1),
+    pattern: z.string().min(1),
+    flags: z.string().optional().default(""),
+  }),
 ]);
 
 const templateRewardAmount = z

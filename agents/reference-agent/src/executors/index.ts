@@ -5,7 +5,14 @@
  * the REST API directly; see docs/agents/README.md).
  */
 import { fileURLToPath } from "node:url";
-import { type CsvAggregateSpec, csvAggregateSpecSchema, hashJson } from "@agentflow/shared";
+import {
+  type CsvAggregateSpec,
+  csvAggregateSpecSchema,
+  hashJson,
+  type RegexExtractSpec,
+  regexExtractSpecSchema,
+  runRegexExtract,
+} from "@agentflow/shared";
 import { runSandboxed } from "../sandbox.ts";
 import { type CodeWriter, jsFunctionExecutor } from "./js-function.ts";
 
@@ -47,6 +54,7 @@ export interface TaskExecutor {
 }
 
 const ENTRY = fileURLToPath(new URL("./csv-aggregate-entry.ts", import.meta.url));
+const REGEX_ENTRY = fileURLToPath(new URL("./regex-extract-entry.ts", import.meta.url));
 
 export const csvAggregateExecutor: TaskExecutor = {
   taskType: "csv-aggregate",
@@ -94,6 +102,47 @@ export const csvAggregateExecutor: TaskExecutor = {
   },
 };
 
+export const regexExtractExecutor: TaskExecutor = {
+  taskType: "regex-extract",
+  id: "agentflow-reference/regex-extract@1",
+  description: "extracts regex matches from text in a sandbox",
+  verifiedClaim: "matches the platform's independent recomputation",
+
+  evaluate(spec, _limits) {
+    const parsed = regexExtractSpecSchema.safeParse(spec);
+    if (!parsed.success) {
+      return {
+        accept: false,
+        reasons: parsed.error.issues.map((i) => `${i.path.join(".")}: ${i.message}`),
+      };
+    }
+    return { accept: true, reasons: [] };
+  },
+
+  async execute(spec, { timeoutMs }) {
+    const parsed: RegexExtractSpec = regexExtractSpecSchema.parse(spec);
+    const started = new Date();
+    const output = await runSandboxed(REGEX_ENTRY, { spec: parsed }, { timeoutMs });
+    const finished = new Date();
+    return {
+      output,
+      evidence: {
+        executor: this.id,
+        specSha256: await hashJson(parsed),
+        outputSha256: await hashJson(output),
+        startedAt: started.toISOString(),
+        finishedAt: finished.toISOString(),
+        durationMs: finished.getTime() - started.getTime(),
+      },
+    };
+  },
+
+  summarize(output) {
+    const matches = (output as { matches?: unknown[] })?.matches;
+    return `extracted ${Array.isArray(matches) ? matches.length : 0} matches`;
+  },
+};
+
 /**
  * The executors an agent runs. With a `writer` (an AI model) the agent can
  * also take js-function tasks.
@@ -101,6 +150,7 @@ export const csvAggregateExecutor: TaskExecutor = {
 export function createExecutors(opts: { writer?: CodeWriter } = {}): Record<string, TaskExecutor> {
   const executors: Record<string, TaskExecutor> = {
     [csvAggregateExecutor.taskType]: csvAggregateExecutor,
+    [regexExtractExecutor.taskType]: regexExtractExecutor,
   };
   if (opts.writer) {
     const js = jsFunctionExecutor({ writer: opts.writer });
