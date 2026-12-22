@@ -1767,3 +1767,22 @@ proptest! {
         prop_assert_eq!(after, snap);
     }
 }
+
+proptest! {
+    // The lifecycle model uses bps_of itself, so independently check its
+    // rounding identity across the full positive i128 domain.
+    #![proptest_config(ProptestConfig::with_cases(4096))]
+    #[test]
+    fn p9_complementary_splits_conserve_full_width_amounts(
+        amount in 0i128..=i128::MAX, rate in 0u32..=10_000
+    ) {
+        let (net, fee) = split_fee(amount, rate);
+        let complement = bps_of(amount, 10_000 - rate);
+        let dust = i128::from((amount % 10_000) * i128::from(rate) % 10_000 != 0);
+        prop_assert_eq!(net, complement + dust);
+        prop_assert_eq!(net.checked_add(fee), Some(amount));
+        prop_assert!(fee >= 0 && net >= 0);
+        prop_assert_eq!(bps_of(amount, 10_000), amount);
+        prop_assert_eq!(bps_of(amount, 0), 0);
+    }
+}
