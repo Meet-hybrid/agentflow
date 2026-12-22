@@ -1089,10 +1089,13 @@ export function Submissions({ history }: { history: History }) {
 
 export type TimelineProps = {
   history?: History;
+  task?: History["task"];
   network?: string;
   loading?: boolean;
-  error?: string | null;
-  events?: History["events"];
+  isLoading?: boolean;
+  pending?: boolean;
+  error?: string | Error | null;
+  events?: History["events"] | unknown[];
   chainOps?: History["chainOps"];
   reviews?: History["reviews"];
   disputes?: History["disputes"];
@@ -1110,7 +1113,14 @@ function str(v: unknown): string | null {
 
 function eventTxHash(e: History["events"][number], chainOps: History["chainOps"]): string | null {
   const d = (e.detail ?? {}) as Record<string, unknown>;
-  const direct = str(d.txHash) ?? str(d.tx_hash) ?? str(d.txhash);
+  const direct =
+    str(d.txHash) ??
+    str(d.tx_hash) ??
+    str(d.txhash) ??
+    str(d.transactionHash) ??
+    str(d.transaction_hash) ??
+    str(d.hash) ??
+    str(d.tx);
   if (direct) return direct;
   const opId = str(d.opId) ?? str(d.op_id) ?? str(d.chainOpId);
   if (opId) {
@@ -1136,7 +1146,8 @@ function eventTxHash(e: History["events"][number], chainOps: History["chainOps"]
 
 function rejectionReason(e: History["events"][number], reviews: History["reviews"]): string | null {
   const d = (e.detail ?? {}) as Record<string, unknown>;
-  const direct = str(d.reason) ?? str(d.rejectionReason);
+  const direct =
+    str(d.reason) ?? str(d.rejectionReason) ?? str(d.rejection_reason) ?? str(d.message);
   if (direct) return direct;
   if (!e.action.toLowerCase().includes("reject")) return null;
   const rejected = reviews.filter((r) => r.decision === "rejected");
@@ -1153,8 +1164,10 @@ function disputeSplit(
   disputes: History["disputes"],
 ): { payeeBps: number; resolutionReason: string | null } | null {
   const d = (e.detail ?? {}) as Record<string, unknown>;
-  const directBps = num(d.payeeBps ?? d.payee_bps ?? d.bps);
-  const directReason = str(d.resolutionReason ?? d.resolution_reason ?? d.reason);
+  const directBps = num(d.payeeBps ?? d.payee_bps ?? d.bps ?? d.split ?? d.agentBps ?? d.agent_bps);
+  const directReason = str(
+    d.resolutionReason ?? d.resolution_reason ?? d.reason ?? d.ruling ?? d.message,
+  );
   if (directBps !== null) return { payeeBps: directBps, resolutionReason: directReason };
   if (!e.action.toLowerCase().includes("resolve")) return null;
   const resolved = disputes.filter(
@@ -1174,25 +1187,106 @@ function disputeSplit(
   };
 }
 
+function normalizeEvent(raw: unknown, index: number): History["events"][number] {
+  const e = raw && typeof raw === "object" ? (raw as Record<string, unknown>) : {};
+  const detailObj =
+    e.detail && typeof e.detail === "object" && !Array.isArray(e.detail)
+      ? (e.detail as Record<string, unknown>)
+      : e.payload && typeof e.payload === "object" && !Array.isArray(e.payload)
+        ? (e.payload as Record<string, unknown>)
+        : e.data && typeof e.data === "object" && !Array.isArray(e.data)
+          ? (e.data as Record<string, unknown>)
+          : null;
+  const merged: Record<string, unknown> = { ...(detailObj ?? {}) };
+  for (const key of [
+    "txHash",
+    "tx_hash",
+    "txhash",
+    "transactionHash",
+    "transaction_hash",
+    "hash",
+    "tx",
+    "reason",
+    "rejectionReason",
+    "rejection_reason",
+    "message",
+    "payeeBps",
+    "payee_bps",
+    "bps",
+    "split",
+    "agentBps",
+    "agent_bps",
+    "resolutionReason",
+    "resolution_reason",
+    "ruling",
+    "opId",
+    "op_id",
+    "chainOpId",
+  ]) {
+    if (e[key] !== undefined && merged[key] === undefined) merged[key] = e[key];
+  }
+  const hasDetail =
+    detailObj !== null || Object.keys(merged).length > 0 ? Object.keys(merged).length > 0 : false;
+  return {
+    id: String(e.id ?? e._id ?? e.key ?? index),
+    actor_type: String(
+      e.actor_type ?? e.actorType ?? e.actor ?? e.actorRole ?? e.role ?? "unknown",
+    ),
+    actor_id: (e.actor_id ?? e.actorId ?? null) as string | null,
+    action: String(e.action ?? e.type ?? e.event ?? e.name ?? ""),
+    from_status: (e.from_status ?? e.fromStatus ?? e.from ?? null) as string | null,
+    to_status: (e.to_status ?? e.toStatus ?? e.to ?? null) as string | null,
+    detail: hasDetail ? merged : null,
+    created_at: String(
+      e.created_at ?? e.createdAt ?? e.timestamp ?? e.time ?? new Date().toISOString(),
+    ),
+  };
+}
+
 export function Timeline({
   history,
+  task,
   network,
   loading = false,
+  isLoading = false,
+  pending = false,
   error = null,
   events,
   chainOps,
   reviews,
   disputes,
 }: TimelineProps) {
-  const h = history;
-  const evs = events ?? h?.events ?? [];
+  const h =
+    history ??
+    (task
+      ? ({
+          task,
+          role: null,
+          events: [],
+          chainOps: [],
+          reviews: [],
+          disputes: [],
+          agentRuns: [],
+          submissions: [],
+        } as History)
+      : undefined);
+  const loadingState = loading || isLoading || pending;
+  const errorMessage =
+    error instanceof Error ? error.message : error === null ? null : String(error);
+  const evs = (events ?? h?.events ?? []).map((e, i) => normalizeEvent(e, i));
   const ops = chainOps ?? h?.chainOps ?? [];
   const revs = reviews ?? h?.reviews ?? [];
   const disps = disputes ?? h?.disputes ?? [];
-  const net = network ?? h?.task?.escrow?.network ?? "";
+  const netRaw = network ?? h?.task?.escrow?.network ?? "";
+  const net =
+    netRaw === "testnet" || netRaw.includes("Test SDF")
+      ? "Test SDF Network ; September 2015"
+      : netRaw === "public" || netRaw.includes("Public")
+        ? "Public Global Stellar Network ; September 2015"
+        : netRaw;
 
-  if (loading) return <Loading what="Loading timeline" />;
-  if (error) return <ErrorBox message={error} />;
+  if (loadingState) return <Loading what="Loading timeline" />;
+  if (errorMessage) return <ErrorBox message={errorMessage} />;
   if (
     !h &&
     !events &&
@@ -1295,10 +1389,18 @@ export function Timeline({
 
 const TimelineAliases = Timeline;
 
+export type TaskHistory = History;
+export type EventHistory = History;
+
 export {
   TimelineAliases as TaskTimeline,
   TimelineAliases as EventTimeline,
   TimelineAliases as HistoryTimeline,
+  TimelineAliases as TaskEventTimeline,
+  TimelineAliases as EventsTimeline,
+  TimelineAliases as TaskEventsTimeline,
+  TimelineAliases as HistoryEventsTimeline,
+  TimelineAliases as EventList,
 };
 export default Timeline;
 
