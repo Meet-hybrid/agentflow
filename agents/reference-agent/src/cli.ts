@@ -19,6 +19,9 @@
  *                              (see agent.config.example.json; validated at
  *                              start-up, a bad config stops the agent)
  *   AGENT_POLL_SECONDS         poll interval for `run` (default 15)
+ *   AGENT_CONCURRENCY          max tasks running at the same time (default 1)
+ *   AGENT_SHUTDOWN_TIMEOUT_MS  how long to wait for in-flight tasks on shutdown
+ *                              (default 30000 ms)
  *   AGENT_STATE_DIR            local state directory (default ./.agent-state)
  *   AGENT_MAX_FEE_STROOPS      highest fee the agent will sign (default 50000000 = 5 XLM)
  *   AGENT_CODE_MODEL           Claude model that writes js-function code (default claude-opus-5-5)
@@ -51,6 +54,16 @@ function payoutSigner(): Signer {
   return keypairSigner(secret);
 }
 
+/** Parses a positive integer from a string; returns undefined if blank or invalid. */
+function parsePositiveInt(value: string | undefined, name: string): number | undefined {
+  if (!value) return undefined;
+  const n = Number(value);
+  if (!Number.isInteger(n) || n < 1) {
+    throw new RangeError(`${name} must be a positive integer, got "${value}"`);
+  }
+  return n;
+}
+
 const command = process.argv[2] ?? "run";
 const key = process.env.AGENTFLOW_AGENT_KEY;
 if (!key) {
@@ -68,6 +81,25 @@ if (process.env.AGENT_CONFIG_FILE) {
     console.error(e instanceof Error ? e.message : String(e));
     process.exit(2);
   }
+}
+
+let concurrency: number | undefined;
+try {
+  concurrency = parsePositiveInt(process.env.AGENT_CONCURRENCY, "AGENT_CONCURRENCY");
+} catch (e) {
+  console.error(e instanceof Error ? e.message : String(e));
+  process.exit(2);
+}
+
+let shutdownTimeoutMs: number | undefined;
+try {
+  shutdownTimeoutMs = parsePositiveInt(
+    process.env.AGENT_SHUTDOWN_TIMEOUT_MS,
+    "AGENT_SHUTDOWN_TIMEOUT_MS",
+  );
+} catch (e) {
+  console.error(e instanceof Error ? e.message : String(e));
+  process.exit(2);
 }
 
 const containerTaskTypes = (process.env.AGENT_CONTAINER_SANDBOX ?? "")
@@ -89,6 +121,8 @@ const agent = new ReferenceAgent({
   stateDir: process.env.AGENT_STATE_DIR ?? ".agent-state",
   maxExecutionAttempts: 3,
   maxFeeStroops: BigInt(process.env.AGENT_MAX_FEE_STROOPS ?? "50000000"),
+  concurrency,
+  shutdownTimeoutMs,
   executors: createExecutors({
     writer: new ClaudeCodeWriter({ model: process.env.AGENT_CODE_MODEL || undefined }),
     sandbox,

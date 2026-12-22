@@ -15,6 +15,8 @@ jobs:
     steps:
       - uses: actions/checkout@v7
       - run: bash scripts/check-repo-hygiene.sh
+      - name: Operational script regression tests
+        run: bash scripts/test-ops.sh
       - name: FlowGuard scanner regression tests
         run: bash scripts/flowguard/test-scan.sh
       - name: FlowReview regression tests

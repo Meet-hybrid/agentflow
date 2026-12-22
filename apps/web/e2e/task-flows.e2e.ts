@@ -12,7 +12,8 @@ import {
 import { signInInBrowser } from "./support/wallet.ts";
 
 const statusBadge = (page: Page) => page.locator(".task-head .badge");
-const progress = (page: Page) => page.locator("section.actions .alert[role='status']");
+const progress = (page: Page) =>
+  page.locator("section.actions .alert[role='status'][aria-live='polite']");
 
 async function expectConfirmed(page: Page, status: string): Promise<void> {
   await expect(progress(page)).toContainText("Waiting for network confirmation…");
@@ -26,7 +27,7 @@ test("client creates and funds a task", async ({ page }) => {
 
   await page.goto("/tasks/new");
   await expect(page.getByRole("heading", { name: "Post a task" })).toBeVisible();
-  await page.getByRole("button", { name: "Create draft" }).click();
+  await page.getByRole("button", { name: "Create draft", exact: true }).click();
   await expect(page).toHaveURL(/\/tasks\/[0-9a-f-]+$/);
   await expect(statusBadge(page)).toHaveText("draft");
 

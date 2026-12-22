@@ -1,18 +1,41 @@
 import {
   DEFAULT_ARTIFACT_CONTENT_TYPES,
+  DISPUTE_MAX_LINKS,
+  DISPUTE_STATEMENT_MAX,
+  type DisputeCaseSubmission,
+  type DisputeCaseView,
+  type DisputeEvidenceLink,
+  isSafeEvidenceUrl,
   type JsFunctionSpec,
   type JsTestCase,
 } from "@agentflow/shared";
-import { useCallback, useEffect, useRef, useState } from "react";
+import { useCallback, useEffect, useId, useRef, useState } from "react";
 import { Link, useParams } from "react-router";
 import {
   type Artifact,
   type ArtifactLimits,
+  acceptTaskInvitation,
   api,
+  type ChainOp,
+  createTaskInvitations,
+  createTaskReview,
+  declineTaskInvitation,
   downloadArtifact,
+  editTaskReview,
   formatBytes,
+  getDisputeCase,
+  getTaskReview,
   listArtifacts,
+  listTaskInvitations,
+  listTaskMessages,
+  openTaskStream,
+  postTaskMessage,
+  replyTaskReview,
+  revokeTaskInvitation,
+  saveDisputeCase,
   type Task,
+  type TaskInvitation,
+  updateTaskPrivacy,
   uploadArtifact,
   validateArtifactFile,
 } from "../api.ts";
@@ -20,6 +43,7 @@ import {
   Empty,
   ErrorBox,
   ExplorerLink,
+  FieldError,
   fmtDate,
   Loading,
   StatusBadge,
@@ -27,8 +51,9 @@ import {
   TxProgress,
   useAsync,
 } from "../components/ui.tsx";
+import { compareRevisionOutputs } from "../lib/revisionDiff.ts";
 import { useSession } from "../session.tsx";
-import { useChainOp } from "../useChainOp.ts";
+import { type Step, useChainOp } from "../useChainOp.ts";
 import { ResultTable } from "./CreateTask.tsx";
 
 interface History {
@@ -55,6 +80,8 @@ interface History {
   submissions: {
     id: string;
     attempt: number;
+    revision?: number;
+    run_id?: string | null;
     status: string;
     output?:
       | { columns: string[]; rows: string[][]; inputRows: number }
@@ -98,30 +125,54 @@ interface Application {
   status: string;
 }
 
-const LIVE = new Set([
-  "draft",
-  "open",
-  "assigned",
-  "in_progress",
-  "submitted",
-  "under_review",
-  "approved",
-  "rejected",
-  "disputed",
-]);
-
 export function TaskDetail() {
   const { id = "" } = useParams();
   const { config, me } = useSession();
   const history = useAsync(() => api<History>("GET", `/tasks/${id}/history`), [id, me?.user.id]);
   const status = history.data?.task.status;
 
+  // Announce task status changes caused by polling or actions.
+  const [statusAnnouncement, setStatusAnnouncement] = useState("");
+  const previousStatus = useRef<string | undefined>(undefined);
+  useEffect(() => {
+    if (!status) return;
+    if (previousStatus.current && previousStatus.current !== status) {
+      setStatusAnnouncement(`Task status changed to ${status.replaceAll("_", " ")}.`);
+    }
+    previousStatus.current = status;
+  }, [status]);
+
   // Keep the page current while the task is active (agents work asynchronously).
   useEffect(() => {
-    if (!status || !LIVE.has(status)) return;
-    const t = setInterval(() => void history.reload(), 8000);
-    return () => clearInterval(t);
-  }, [status, history.reload]);
+    if (!status || ["paid", "resolved", "refunded", "cancelled"].includes(status)) return;
+    let closed = false;
+    let fallback: ReturnType<typeof setInterval> | null = null;
+    let closeStream: (() => void) | null = null;
+    let lastEventId: string | undefined;
+    const start = async () => {
+      closeStream = await openTaskStream(
+        id,
+        {
+          onEvent: (frame) => {
+            if (frame.id) lastEventId = frame.id;
+            void history.reload();
+          },
+          onError: () => {
+            if (closed) return;
+            if (!fallback) fallback = setInterval(() => void history.reload(), 8000);
+            window.setTimeout(() => void start(), 3000);
+          },
+        },
+        lastEventId,
+      );
+    };
+    void start();
+    return () => {
+      closed = true;
+      closeStream?.();
+      if (fallback) clearInterval(fallback);
+    };
+  }, [id, status, history.reload]);
 
   if (history.loading && !history.data) return <Loading what="Loading task" />;
   if (history.error && !history.data) return <ErrorBox message={history.error} />;
@@ -131,9 +182,15 @@ export function TaskDetail() {
 
   return (
     <article className="task">
+      <p className="sr-only" role="status" aria-live="polite" aria-atomic="true">
+        {statusAnnouncement}
+      </p>
+      {history.error && <ErrorBox message={history.error} autoFocus={false} />}
       <header className="task-head">
         <div>
-          <h1>{task.title}</h1>
+          <h1>
+            {task.title} {task.isPrivate && <span className="badge">Private</span>}
+          </h1>
           <p className="muted">
             Posted by <span className="mono">{short(task.client.address)}</span> ·{" "}
             {fmtDate(task.createdAt)}
@@ -172,7 +229,7 @@ export function TaskDetail() {
             <JsFunctionSpecView spec={task.spec} hiddenTests={task.hiddenTests} />
           )}
         </div>
-        <aside className="panel">
+        <aside className="panel" aria-label="Escrow details">
           <h2>Escrow</h2>
           <dl className="meta stacked">
             <div>
@@ -183,7 +240,9 @@ export function TaskDetail() {
             </div>
             <div>
               <dt>Submission deadline</dt>
-              <dd>{fmtDate(task.deadline)}</dd>
+              <dd>
+                <time dateTime={task.deadline}>{fmtDate(task.deadline)}</time>
+              </dd>
             </div>
             <div>
               <dt>Contract</dt>
@@ -195,6 +254,12 @@ export function TaskDetail() {
               <dt>Task id on-chain</dt>
               <dd className="mono">{short(task.onchainId, 8)}</dd>
             </div>
+            {task.teamId && (
+              <div>
+                <dt>Team</dt>
+                <dd className="mono">{short(task.teamId, 8)}</dd>
+              </div>
+            )}
             {task.assignedAgent && (
               <div>
                 <dt>Assigned agent</dt>
@@ -210,6 +275,14 @@ export function TaskDetail() {
                 <dd>{Math.round(task.reviewWindowSeconds / 60)} min after submission</dd>
               </div>
             )}
+            {(task.revisionCount ?? 0) > 0 && (
+              <div>
+                <dt>Revisions</dt>
+                <dd>
+                  Latest #{task.latestRevision ?? task.revisionCount} ({task.revisionCount} total)
+                </dd>
+              </div>
+            )}
           </dl>
           <button
             type="button"
@@ -218,6 +291,7 @@ export function TaskDetail() {
               api("POST", `/tasks/${task.id}/sync`).then(history.reload, () => history.reload())
             }
             disabled={!me}
+            aria-label="Refresh task status from the Stellar chain"
           >
             Refresh from chain
           </button>
@@ -234,13 +308,73 @@ export function TaskDetail() {
         />
       )}
 
+      {me && <InvitationsPanel task={task} viewerRole={role} reloadTask={history.reload} />}
+
       {(role === "client" || (role === "arbiter" && task.status === "disputed")) && (
         <Artifacts task={task} role={role} limits={config.artifacts} />
       )}
 
       <Submissions history={history.data} />
       <Timeline history={history.data} network={network} />
+      {(role === "client" ||
+        role === "agent" ||
+        (role === "arbiter" && task.status === "disputed")) && <TaskDiscussion task={task} />}
+      {(role === "client" || role === "agent" || role === "arbiter") &&
+        (task.status === "disputed" ||
+          task.status === "resolved" ||
+          history.data.disputes.length > 0) && <DisputeCaseSection taskId={task.id} />}
+      {(role === "client" || role === "agent") && task.status === "paid" && (
+        <TaskReviewSection task={task} role={role} />
+      )}
     </article>
+  );
+}
+
+function PendingOperationPanel({
+  op,
+  step,
+  resume,
+  discard,
+}: {
+  op: ChainOp;
+  step: Step;
+  resume: () => Promise<void>;
+  discard: () => void;
+}) {
+  const [now, setNow] = useState(Date.now());
+  useEffect(() => {
+    const timer = setInterval(() => setNow(Date.now()), 1000);
+    return () => clearInterval(timer);
+  }, []);
+  const remaining = Math.max(0, Math.ceil((new Date(op.expiresAt).getTime() - now) / 1000));
+  const expired = remaining === 0;
+  return (
+    <div className="alert info" role="status">
+      <strong>Pending chain operation</strong>
+      {op.status === "prepared" && !expired && (
+        <p>
+          Prepared for signing · expires in {Math.floor(remaining / 60)}m {remaining % 60}s
+        </p>
+      )}
+      {op.status === "submitted" && <p>Submitted transaction is awaiting network confirmation.</p>}
+      {expired && <p>This prepared operation expired and can no longer be signed.</p>}
+      <div className="btns">
+        {op.status === "prepared" && !expired && (
+          <button
+            type="button"
+            onClick={() => void resume()}
+            disabled={step === "signing" || step === "submitting"}
+          >
+            Sign and submit
+          </button>
+        )}
+        {expired && (
+          <button type="button" className="ghost" onClick={discard}>
+            Discard expired operation
+          </button>
+        )}
+      </div>
+    </div>
   );
 }
 
@@ -257,12 +391,21 @@ function Actions({
   reload: () => Promise<void>;
   network: string;
 }) {
+  const uid = useId();
+  const reasonId = `${uid}-reason`;
+  const rulingId = `${uid}-ruling`;
+  const bpsId = `${uid}-bps`;
+  const reasonErrorId = `${uid}-reason-error`;
+  const rulingErrorId = `${uid}-ruling-error`;
   const op = useChainOp(
     task.id,
     useCallback(() => void reload(), [reload]),
   );
   const [reason, setReason] = useState("");
+  const [reasonError, setReasonError] = useState<string | null>(null);
   const [bps, setBps] = useState(5000);
+  const reasonRef = useRef<HTMLTextAreaElement>(null);
+  const rulingRef = useRef<HTMLTextAreaElement>(null);
   const apps = useAsync(
     () =>
       role === "client" && task.status === "open"
@@ -272,13 +415,36 @@ function Actions({
   );
   const pastDeadline = Date.now() > new Date(task.deadline).getTime();
   const s = task.status;
-  const needReason = (fn: () => void) => () =>
-    reason.trim() ? fn() : alert("Please give a reason.");
+  /** Validates the reason/ruling is present before running fn; otherwise focuses the field. */
+  const needReason = (field: "reason" | "ruling", fn: () => void) => () => {
+    if (!reason.trim()) {
+      setReasonError(
+        field === "ruling"
+          ? "Enter a ruling before resolving the dispute."
+          : "Enter a reason before rejecting or disputing.",
+      );
+      if (field === "ruling") rulingRef.current?.focus();
+      else reasonRef.current?.focus();
+      return;
+    }
+    setReasonError(null);
+    fn();
+  };
 
   return (
     <section className="panel actions">
       <h2>Actions</h2>
       <TxProgress step={op.step} error={op.error} txHash={op.op?.txHash} network={network} />
+      {op.op &&
+        (["prepared", "submitted"].includes(op.op.status) ||
+          (op.step === "failed" && op.op.status === "expired")) && (
+          <PendingOperationPanel
+            op={op.op}
+            step={op.step}
+            resume={op.resume}
+            discard={op.discard}
+          />
+        )}
 
       {role === "client" && s === "draft" && (
         <div className="btns">
@@ -303,7 +469,7 @@ function Actions({
           {apps.data?.length === 0 && (
             <Empty>No agent has applied yet. Agents poll for open tasks automatically.</Empty>
           )}
-          <ul className="list">
+          <ul className="list" aria-label="Agent applications">
             {apps.data?.map((a) => (
               <li key={a.id}>
                 <div>
@@ -315,6 +481,7 @@ function Actions({
                   type="button"
                   onClick={() => op.run({ action: "accept_application", applicationId: a.id })}
                   disabled={op.busy || a.status !== "pending"}
+                  aria-label={`Assign agent ${a.agent_name}`}
                 >
                   Assign
                 </button>
@@ -361,21 +528,36 @@ function Actions({
       {(role === "client" || role === "agent") &&
         ["assigned", "in_progress", "rejected", "submitted", "under_review"].includes(s) && (
           <div className="reasoned">
-            <label>
-              Reason (required to reject or dispute)
-              <textarea
-                value={reason}
-                onChange={(e) => setReason(e.target.value)}
-                rows={2}
-                maxLength={2000}
-              />
+            <label htmlFor={reasonId}>
+              Reason
+              <span className="muted"> (required to reject or dispute)</span>
             </label>
+            <textarea
+              id={reasonId}
+              ref={reasonRef}
+              value={reason}
+              onChange={(e) => {
+                setReason(e.target.value);
+                setReasonError(null);
+              }}
+              rows={2}
+              maxLength={2000}
+              aria-required="true"
+              aria-invalid={reasonError ? true : undefined}
+              aria-describedby={
+                reasonError ? `${uid}-reason-hint ${reasonErrorId}` : `${uid}-reason-hint`
+              }
+            />
+            <span id={`${uid}-reason-hint`} className="sr-only">
+              Enter a reason before clicking reject or dispute.
+            </span>
+            <FieldError id={reasonErrorId}>{reasonError}</FieldError>
             <div className="btns">
               {role === "client" && ["submitted", "under_review"].includes(s) && (
                 <button
                   type="button"
                   className="ghost"
-                  onClick={needReason(() => op.run({ action: "reject", reason }))}
+                  onClick={needReason("reason", () => op.run({ action: "reject", reason }))}
                   disabled={op.busy}
                 >
                   Reject submission
@@ -384,7 +566,7 @@ function Actions({
               <button
                 type="button"
                 className="ghost danger"
-                onClick={needReason(() => op.run({ action: "dispute", reason }))}
+                onClick={needReason("reason", () => op.run({ action: "dispute", reason }))}
                 disabled={op.busy}
               >
                 Open dispute
@@ -402,24 +584,46 @@ function Actions({
                 Opened by {d.opened_by_type}: <q>{d.reason}</q>
               </p>
             ))}
-          <label>
-            Agent receives {(bps / 100).toFixed(2)}%, client {((10000 - bps) / 100).toFixed(2)}%
-            <input
-              type="range"
-              min={0}
-              max={10000}
-              step={100}
-              value={bps}
-              onChange={(e) => setBps(Number(e.target.value))}
-            />
+          <label htmlFor={bpsId}>
+            Agent receives{" "}
+            <span aria-live="polite" aria-atomic="true">
+              {(bps / 100).toFixed(2)}%
+            </span>
+            , client receives{" "}
+            <span aria-live="polite" aria-atomic="true">
+              {((10000 - bps) / 100).toFixed(2)}%
+            </span>
           </label>
-          <label>
-            Ruling
-            <textarea value={reason} onChange={(e) => setReason(e.target.value)} rows={2} />
-          </label>
+          <input
+            id={bpsId}
+            type="range"
+            min={0}
+            max={10000}
+            step={100}
+            value={bps}
+            onChange={(e) => setBps(Number(e.target.value))}
+            aria-valuetext={`Agent ${(bps / 100).toFixed(2)}%, client ${((10000 - bps) / 100).toFixed(2)}%`}
+          />
+          <label htmlFor={rulingId}>Ruling</label>
+          <textarea
+            id={rulingId}
+            ref={rulingRef}
+            value={reason}
+            onChange={(e) => {
+              setReason(e.target.value);
+              setReasonError(null);
+            }}
+            rows={2}
+            aria-required="true"
+            aria-invalid={reasonError ? true : undefined}
+            aria-describedby={reasonError ? rulingErrorId : undefined}
+          />
+          <FieldError id={rulingErrorId}>{reasonError}</FieldError>
           <button
             type="button"
-            onClick={needReason(() => op.run({ action: "resolve", payeeBps: bps, reason }))}
+            onClick={needReason("ruling", () =>
+              op.run({ action: "resolve", payeeBps: bps, reason }),
+            )}
             disabled={op.busy}
           >
             Resolve dispute
@@ -430,7 +634,11 @@ function Actions({
       {["paid", "resolved", "refunded", "cancelled"].includes(s) && (
         <p className="muted">This task is closed.</p>
       )}
-      {s === "approved" && <p className="muted">Payment release is being confirmed on Stellar.</p>}
+      {s === "approved" && (
+        <p className="muted" role="status" aria-live="polite">
+          Payment release is being confirmed on Stellar.
+        </p>
+      )}
     </section>
   );
 }
@@ -502,7 +710,7 @@ function Artifacts({
       {artifacts.error && <ErrorBox message={artifacts.error} />}
       {error && <ErrorBox message={error} />}
       {artifacts.data?.length === 0 && <Empty>No artifacts yet.</Empty>}
-      <ul className="list">
+      <ul className="list" aria-label="Task artifacts">
         {artifacts.data?.map((a) => (
           <li key={a.id}>
             <div>
@@ -615,44 +823,262 @@ export function verificationText(v: History["submissions"][number]["verification
     : `Does not match recomputation${v.error ? ` (${v.error})` : ""}.`;
 }
 
-function Submissions({ history }: { history: History }) {
-  if (!history.submissions.length) return null;
+export function InvitationsPanel({
+  task,
+  viewerRole,
+  reloadTask,
+}: {
+  task: Task;
+  viewerRole: string | null;
+  reloadTask: () => Promise<void>;
+}) {
+  const invites = useAsync(
+    () => listTaskInvitations(task.id),
+    [task.id, task.isPrivate, viewerRole],
+  );
+  const [addressInput, setAddressInput] = useState("");
+  const [busy, setBusy] = useState(false);
+  const [actionError, setActionError] = useState<string | null>(null);
+
+  const isClient = viewerRole === "client";
+  const items = invites.data ?? [];
+  if (!isClient && !task.isPrivate && !invites.loading && items.length === 0 && !invites.error) {
+    return null;
+  }
+
+  const runAction = async (fn: () => Promise<unknown>) => {
+    setBusy(true);
+    setActionError(null);
+    try {
+      await fn();
+      await Promise.all([invites.reload(), reloadTask()]);
+    } catch (err) {
+      setActionError((err as Error).message);
+    } finally {
+      setBusy(false);
+    }
+  };
+
+  const addInvites = async () => {
+    const addresses = addressInput
+      .split(/[\s,]+/)
+      .map((s) => s.trim())
+      .filter(Boolean);
+    if (!addresses.length) return;
+    await runAction(async () => {
+      await createTaskInvitations(task.id, addresses);
+      setAddressInput("");
+    });
+  };
+
+  return (
+    <section className="panel">
+      <div className="card-head">
+        <h2>Invitations</h2>
+        {isClient && (
+          <button
+            type="button"
+            className="ghost"
+            disabled={busy}
+            onClick={() => void runAction(() => updateTaskPrivacy(task.id, !task.isPrivate))}
+          >
+            {task.isPrivate ? "Make public" : "Make private"}
+          </button>
+        )}
+      </div>
+      {invites.loading && <Loading what="Loading invitations" />}
+      {invites.error && <ErrorBox message={invites.error} />}
+      {actionError && <ErrorBox message={actionError} />}
+      {!invites.loading && !invites.error && items.length === 0 && (
+        <Empty>No invitations yet.</Empty>
+      )}
+      {items.length > 0 && (
+        <ul className="list">
+          {items.map((inv: TaskInvitation) => (
+            <li key={inv.id} className="card-head">
+              <div>
+                <span className="mono">{inv.agentAddress}</span> <StatusBadge status={inv.status} />
+              </div>
+              <div className="btns">
+                {isClient && inv.status !== "revoked" && (
+                  <button
+                    type="button"
+                    className="ghost"
+                    disabled={busy}
+                    onClick={() => void runAction(() => revokeTaskInvitation(task.id, inv.id))}
+                  >
+                    Revoke
+                  </button>
+                )}
+                {!isClient && inv.status === "pending" && (
+                  <>
+                    <button
+                      type="button"
+                      disabled={busy}
+                      onClick={() => void runAction(() => acceptTaskInvitation(task.id, inv.id))}
+                    >
+                      Accept invitation
+                    </button>
+                    <button
+                      type="button"
+                      className="ghost"
+                      disabled={busy}
+                      onClick={() => void runAction(() => declineTaskInvitation(task.id, inv.id))}
+                    >
+                      Decline
+                    </button>
+                  </>
+                )}
+              </div>
+            </li>
+          ))}
+        </ul>
+      )}
+      {isClient && (
+        <div className="row">
+          <label>
+            Invite agent Stellar address
+            <input
+              className="mono"
+              value={addressInput}
+              onChange={(e) => setAddressInput(e.target.value)}
+              placeholder="G..."
+              disabled={busy}
+            />
+          </label>
+          <button
+            type="button"
+            disabled={busy || !addressInput.trim()}
+            onClick={() => void addInvites()}
+          >
+            {busy ? "Sending…" : "Send invite"}
+          </button>
+        </div>
+      )}
+    </section>
+  );
+}
+
+export function Submissions({ history }: { history: History }) {
+  const ordered = [...history.submissions].sort(
+    (a, b) => (b.revision ?? b.attempt) - (a.revision ?? a.attempt),
+  );
+  const [baseRev, setBaseRev] = useState<number>(() =>
+    ordered.length >= 2 ? (ordered[1]?.revision ?? ordered[1]?.attempt ?? 1) : 1,
+  );
+  const [targetRev, setTargetRev] = useState<number>(() =>
+    ordered.length >= 1 ? (ordered[0]?.revision ?? ordered[0]?.attempt ?? 1) : 1,
+  );
+
+  if (!ordered.length) return null;
+
+  const baseSub = ordered.find((s) => (s.revision ?? s.attempt) === baseRev) ?? ordered[1];
+  const targetSub = ordered.find((s) => (s.revision ?? s.attempt) === targetRev) ?? ordered[0];
+  const diff =
+    ordered.length >= 2 && baseSub && targetSub
+      ? compareRevisionOutputs(baseSub.output, targetSub.output)
+      : null;
+
   return (
     <section>
-      <h2>Submissions</h2>
-      {[...history.submissions].reverse().map((s) => (
-        <div key={s.id} className="panel">
-          <div className="card-head">
-            <strong>Attempt {s.attempt}</strong>
-            <StatusBadge status={s.status} />
+      <h2>Submissions ({ordered.length})</h2>
+      {ordered.length >= 2 && diff && (
+        <div className="panel">
+          <h3>Compare revisions</h3>
+          <div className="row">
+            <label>
+              From revision
+              <select
+                aria-label="From revision"
+                value={baseSub ? (baseSub.revision ?? baseSub.attempt) : ""}
+                onChange={(e) => setBaseRev(Number(e.target.value))}
+              >
+                {ordered.map((s) => {
+                  const r = s.revision ?? s.attempt;
+                  return (
+                    <option key={s.id} value={r}>
+                      Revision #{r} ({s.status})
+                    </option>
+                  );
+                })}
+              </select>
+            </label>
+            <label>
+              To revision
+              <select
+                aria-label="To revision"
+                value={targetSub ? (targetSub.revision ?? targetSub.attempt) : ""}
+                onChange={(e) => setTargetRev(Number(e.target.value))}
+              >
+                {ordered.map((s) => {
+                  const r = s.revision ?? s.attempt;
+                  return (
+                    <option key={s.id} value={r}>
+                      Revision #{r} ({s.status})
+                    </option>
+                  );
+                })}
+              </select>
+            </label>
           </div>
-          <p className={s.verification.matches ? "ok-text" : "error-text"}>
-            {verificationText(s.verification)}
-          </p>
-          <p className="muted small">
-            Output sha256 <span className="mono">{short(s.output_sha256, 10)}</span> · on-chain
-            evidence <span className="mono">{short(s.digest, 10)}</span>
-            {s.evidence?.artifactSha256?.length ? (
-              <>
-                {" "}
-                · artifacts{" "}
-                {s.evidence.artifactSha256.map((h) => (
-                  <span key={h} className="mono">
-                    {short(h, 10)}{" "}
-                  </span>
-                ))}
-              </>
-            ) : null}
-          </p>
-          {s.output && "code" in s.output ? (
-            <pre className="mono scroll">{s.output.code}</pre>
-          ) : s.output ? (
-            <ResultTable columns={s.output.columns} rows={s.output.rows.slice(0, 50)} />
+          {diff.hidden ? (
+            <p className="muted">Output is hidden for one or both selected revisions.</p>
+          ) : diff.identical ? (
+            <p className="muted">Selected revisions have identical output.</p>
           ) : (
-            <p className="muted">Output is visible to the task's parties.</p>
+            <ul className="list">
+              {diff.entries.map((entry) => (
+                <li key={`${entry.kind}-${entry.path}`} className="mono small">
+                  <span>[{entry.kind.toUpperCase()}]</span> <strong>{entry.path}</strong>
+                  {entry.before !== undefined && <span> · before: {entry.before}</span>}
+                  {entry.after !== undefined && <span> · after: {entry.after}</span>}
+                </li>
+              ))}
+            </ul>
+          )}
+          {diff.truncated && (
+            <p className="muted small">Long output was truncated at a safe display limit.</p>
           )}
         </div>
-      ))}
+      )}
+      {ordered.map((s) => {
+        const rev = s.revision ?? s.attempt;
+        return (
+          <div key={s.id} className="panel">
+            <div className="card-head">
+              <strong>Revision #{rev}</strong>
+              <StatusBadge status={s.status} />
+            </div>
+            <p className={s.verification.matches ? "ok-text" : "error-text"}>
+              {verificationText(s.verification)}
+            </p>
+            <p className="muted small">
+              {fmtDate(s.created_at)}
+              {s.run_id ? <> · run #{s.run_id}</> : null} · Output sha256{" "}
+              <span className="mono">{short(s.output_sha256, 10)}</span> · on-chain evidence{" "}
+              <span className="mono">{short(s.digest, 10)}</span>
+              {s.evidence?.artifactSha256?.length ? (
+                <>
+                  {" "}
+                  · artifacts{" "}
+                  {s.evidence.artifactSha256.map((h) => (
+                    <span key={h} className="mono">
+                      {short(h, 10)}{" "}
+                    </span>
+                  ))}
+                </>
+              ) : null}
+            </p>
+            {s.output && "code" in s.output ? (
+              <pre className="mono scroll">{s.output.code}</pre>
+            ) : s.output ? (
+              <ResultTable columns={s.output.columns} rows={s.output.rows.slice(0, 50)} />
+            ) : (
+              <p className="muted">Output is visible to the task's parties.</p>
+            )}
+          </div>
+        );
+      })}
     </section>
   );
 }
@@ -663,7 +1089,7 @@ function Timeline({ history, network }: { history: History; network: string }) {
       <div>
         <h2>Transactions</h2>
         {history.chainOps.length === 0 && <Empty>No escrow transactions yet.</Empty>}
-        <ul className="list">
+        <ul className="list" aria-label="Escrow transactions">
           {history.chainOps.map((o) => (
             <li key={o.id}>
               <div>
@@ -680,7 +1106,7 @@ function Timeline({ history, network }: { history: History; network: string }) {
         </ul>
         <h2>Reviews and disputes</h2>
         {history.reviews.length + history.disputes.length === 0 && <Empty>None.</Empty>}
-        <ul className="list">
+        <ul className="list" aria-label="Reviews and disputes">
           {history.reviews.map((r) => (
             <li key={r.id}>
               <span>
@@ -701,23 +1127,530 @@ function Timeline({ history, network }: { history: History; network: string }) {
       <div>
         <h2>Agent execution log</h2>
         {history.agentRuns.length === 0 && <Empty>No agent activity yet.</Empty>}
-        <ol className="log">
+        <ol className="log" aria-label="Agent execution log">
           {history.agentRuns.map((r) => (
             <li key={r.id}>
-              <time>{fmtDate(r.created_at)}</time> <strong>{r.status}</strong> {r.message}
+              <time dateTime={r.created_at}>{fmtDate(r.created_at)}</time>{" "}
+              <strong>{r.status}</strong> {r.message}
             </li>
           ))}
         </ol>
         <h2>History</h2>
-        <ol className="log">
+        <ol className="log" aria-label="Task history">
           {history.events.map((e) => (
             <li key={e.id}>
-              <time>{fmtDate(e.created_at)}</time> {e.actor_type} · {e.action.replaceAll("_", " ")}
+              <time dateTime={e.created_at}>{fmtDate(e.created_at)}</time> {e.actor_type} ·{" "}
+              {e.action.replaceAll("_", " ")}
               {e.to_status && e.to_status !== e.from_status && ` → ${e.to_status}`}
             </li>
           ))}
         </ol>
       </div>
+    </section>
+  );
+}
+
+function safeHttpsHref(url: string): string | null {
+  return isSafeEvidenceUrl(url) ? url : null;
+}
+
+export function EvidenceLinksList({ links }: { links: DisputeEvidenceLink[] }) {
+  if (!links.length) return <p className="muted">No evidence links attached.</p>;
+  return (
+    <ul className="list" aria-label="Evidence links">
+      {links.map((link) => {
+        const href = safeHttpsHref(link.url);
+        return (
+          <li key={`${link.url}:${link.label}:${link.sha256 ?? ""}`}>
+            <span>
+              {href ? (
+                <a href={href} target="_blank" rel="noopener noreferrer">
+                  {link.label}
+                </a>
+              ) : (
+                <span>{link.label}</span>
+              )}
+              {link.sha256 && (
+                <>
+                  {" "}
+                  · <code className="mono">{short(link.sha256, 8)}</code>
+                </>
+              )}
+            </span>
+          </li>
+        );
+      })}
+    </ul>
+  );
+}
+
+interface LinkDraft {
+  id: string;
+  url: string;
+  label: string;
+  sha256: string;
+}
+
+const newLinkDraft = (l?: { url: string; label: string; sha256?: string }): LinkDraft => ({
+  id: crypto.randomUUID(),
+  url: l?.url ?? "",
+  label: l?.label ?? "",
+  sha256: l?.sha256 ?? "",
+});
+
+export function DisputeCasePanel({
+  data,
+  onSave,
+  saving = false,
+  error = null,
+  saved = false,
+}: {
+  data: DisputeCaseView;
+  onSave?: (submission: DisputeCaseSubmission) => void | Promise<void>;
+  saving?: boolean;
+  error?: string | null;
+  saved?: boolean;
+}) {
+  const existing =
+    data.myParty === "client" ? data.client : data.myParty === "payee" ? data.payee : null;
+  const [statement, setStatement] = useState(existing?.statement ?? "");
+  const [links, setLinks] = useState<LinkDraft[]>(
+    existing?.links.map((l) => newLinkDraft(l)) ?? [],
+  );
+  const [localError, setLocalError] = useState<string | null>(null);
+
+  useEffect(() => {
+    const next =
+      data.myParty === "client" ? data.client : data.myParty === "payee" ? data.payee : null;
+    setStatement(next?.statement ?? "");
+    setLinks(next?.links.map((l) => newLinkDraft(l)) ?? []);
+  }, [data.myParty, data.client.updatedAt, data.payee.updatedAt, data.client, data.payee]);
+
+  const submit = async (e: React.FormEvent) => {
+    e.preventDefault();
+    setLocalError(null);
+    const trimmed = statement.trim();
+    if (!trimmed || trimmed.length > DISPUTE_STATEMENT_MAX) {
+      setLocalError(`Statement must be between 1 and ${DISPUTE_STATEMENT_MAX} characters.`);
+      return;
+    }
+    const cleanLinks: DisputeEvidenceLink[] = [];
+    for (const l of links) {
+      const url = l.url.trim();
+      const label = l.label.trim();
+      const sha256 = l.sha256.trim();
+      if (!url && !label && !sha256) continue;
+      if (!url || !label) {
+        setLocalError("Each evidence link needs both a URL and a label.");
+        return;
+      }
+      if (!isSafeEvidenceUrl(url)) {
+        setLocalError("Evidence links must use https and cannot point to local or private hosts.");
+        return;
+      }
+      if (sha256 && !/^[0-9a-f]{64}$/.test(sha256)) {
+        setLocalError("Optional SHA-256 hash must be 64 lowercase hex characters.");
+        return;
+      }
+      cleanLinks.push({ url, label, ...(sha256 ? { sha256 } : {}) });
+    }
+    if (cleanLinks.length > DISPUTE_MAX_LINKS) {
+      setLocalError(`At most ${DISPUTE_MAX_LINKS} evidence links are allowed.`);
+      return;
+    }
+    await onSave?.({ statement: trimmed, links: cleanLinks });
+  };
+
+  const displayError = localError ?? error;
+
+  return (
+    <section className="panel">
+      <h2>Dispute case</h2>
+      <p className="muted">
+        {data.disputedAt ? <>Opened {fmtDate(data.disputedAt)}</> : "Dispute case"}
+        {data.onchainEvidenceDigest && (
+          <>
+            {" "}
+            · On-chain evidence hash{" "}
+            <code className="mono">{short(data.onchainEvidenceDigest, 8)}</code>
+          </>
+        )}
+      </p>
+      {data.locked && (
+        <div className="alert info" role="status">
+          Dispute resolved — evidence is read-only and locked.
+        </div>
+      )}
+
+      <div className="grid2">
+        <div>
+          <h3>Client statement</h3>
+          {data.client.statement ? (
+            <p className="prewrap">{data.client.statement}</p>
+          ) : (
+            <Empty>No statement submitted yet.</Empty>
+          )}
+          <EvidenceLinksList links={data.client.links} />
+        </div>
+        <div>
+          <h3>Payee statement</h3>
+          {data.payee.statement ? (
+            <p className="prewrap">{data.payee.statement}</p>
+          ) : (
+            <Empty>No statement submitted yet.</Empty>
+          )}
+          <EvidenceLinksList links={data.payee.links} />
+        </div>
+      </div>
+
+      {data.canEdit && data.myParty && (
+        <form className="form" onSubmit={(e) => void submit(e)}>
+          <h3>{existing?.statement ? "Edit your evidence" : "Submit your evidence"}</h3>
+          <label>
+            Statement ({statement.length}/{DISPUTE_STATEMENT_MAX})
+            <textarea
+              value={statement}
+              onChange={(e) => setStatement(e.target.value)}
+              rows={4}
+              maxLength={DISPUTE_STATEMENT_MAX}
+              placeholder="Explain your position clearly for the arbiter."
+              required
+            />
+          </label>
+          <div>
+            <strong>Evidence links</strong>{" "}
+            <span className="muted">
+              (up to {DISPUTE_MAX_LINKS}, https only, no local/private hosts)
+            </span>
+            {links.map((link, idx) => (
+              <div key={link.id} className="row">
+                <label>
+                  URL
+                  <input
+                    type="url"
+                    value={link.url}
+                    onChange={(e) =>
+                      setLinks((prev) =>
+                        prev.map((item, i) =>
+                          i === idx ? { ...item, url: e.target.value } : item,
+                        ),
+                      )
+                    }
+                    placeholder="https://example.com/evidence"
+                  />
+                </label>
+                <label>
+                  Label
+                  <input
+                    value={link.label}
+                    maxLength={120}
+                    onChange={(e) =>
+                      setLinks((prev) =>
+                        prev.map((item, i) =>
+                          i === idx ? { ...item, label: e.target.value } : item,
+                        ),
+                      )
+                    }
+                    placeholder="Build log"
+                  />
+                </label>
+                <label>
+                  SHA-256 (optional)
+                  <input
+                    className="mono"
+                    value={link.sha256}
+                    maxLength={64}
+                    onChange={(e) =>
+                      setLinks((prev) =>
+                        prev.map((item, i) =>
+                          i === idx ? { ...item, sha256: e.target.value } : item,
+                        ),
+                      )
+                    }
+                    placeholder="64 lowercase hex chars"
+                  />
+                </label>
+                <button
+                  type="button"
+                  className="ghost"
+                  onClick={() => setLinks((prev) => prev.filter((_, i) => i !== idx))}
+                >
+                  Remove link
+                </button>
+              </div>
+            ))}
+            {links.length < DISPUTE_MAX_LINKS && (
+              <button
+                type="button"
+                className="ghost"
+                onClick={() => setLinks((prev) => [...prev, newLinkDraft()])}
+              >
+                Add link
+              </button>
+            )}
+          </div>
+          {displayError && <ErrorBox message={displayError} />}
+          {saved && (
+            <div className="alert success" role="status">
+              Evidence saved.
+            </div>
+          )}
+          <button type="submit" disabled={saving}>
+            {saving ? "Saving…" : existing?.statement ? "Update evidence" : "Submit evidence"}
+          </button>
+        </form>
+      )}
+    </section>
+  );
+}
+
+function DisputeCaseSection({ taskId }: { taskId: string }) {
+  const [saving, setSaving] = useState(false);
+  const [error, setError] = useState<string | null>(null);
+  const [saved, setSaved] = useState(false);
+  const state = useAsync(() => getDisputeCase(taskId), [taskId]);
+
+  const handleSave = async (submission: DisputeCaseSubmission) => {
+    setSaving(true);
+    setError(null);
+    setSaved(false);
+    try {
+      await saveDisputeCase(taskId, submission);
+      setSaved(true);
+      await state.reload();
+    } catch (err) {
+      setError((err as Error).message);
+    } finally {
+      setSaving(false);
+    }
+  };
+
+  if (state.loading && !state.data) return <Loading what="Loading dispute case" />;
+  if (state.error && !state.data) return <ErrorBox message={state.error} />;
+  if (!state.data) return null;
+  return (
+    <DisputeCasePanel
+      data={state.data}
+      onSave={handleSave}
+      saving={saving}
+      error={error}
+      saved={saved}
+    />
+  );
+}
+
+function TaskDiscussion({ task }: { task: Task }) {
+  const messages = useAsync(() => listTaskMessages(task.id), [task.id]);
+  const [draft, setDraft] = useState("");
+  const [postError, setPostError] = useState<string | null>(null);
+  const [posting, setPosting] = useState(false);
+  const post = async () => {
+    if (!draft.trim()) return setPostError("Message cannot be empty.");
+    setPostError(null);
+    setPosting(true);
+    try {
+      await postTaskMessage(task.id, draft);
+      setDraft("");
+      await messages.reload();
+    } catch (e) {
+      setPostError((e as Error).message);
+    } finally {
+      setPosting(false);
+    }
+  };
+  return (
+    <section className="panel">
+      <h2>Discussion</h2>
+      {messages.loading && !messages.data && <Loading what="Loading discussion" />}
+      {messages.error && <ErrorBox message={messages.error} />}
+      {postError && <ErrorBox message={postError} />}
+      {messages.data?.items.length === 0 && <Empty>No messages yet.</Empty>}
+      {messages.data?.items.map((message) => (
+        <div className="message" key={message.id}>
+          <strong>{message.authorName}</strong>
+          <span className="muted small">
+            {" "}
+            · {message.authorRole} · {fmtDate(message.createdAt)}
+          </span>
+          <p className="prewrap">{message.body}</p>
+        </div>
+      ))}
+      <label>
+        Message
+        <textarea
+          value={draft}
+          onChange={(e) => setDraft(e.target.value)}
+          rows={3}
+          maxLength={4000}
+        />
+      </label>
+      <button type="button" onClick={() => void post()} disabled={posting || !draft.trim()}>
+        {posting ? "Posting…" : "Post message"}
+      </button>
+    </section>
+  );
+}
+
+function TaskReviewSection({ task, role }: { task: Task; role: string }) {
+  const review = useAsync(() => getTaskReview(task.id), [task.id]);
+  const [rating, setRating] = useState(5);
+  const [feedback, setFeedback] = useState("");
+  const [reply, setReply] = useState("");
+  const [error, setError] = useState<string | null>(null);
+  const [saving, setSaving] = useState(false);
+  const validRating = Number.isInteger(rating) && rating >= 1 && rating <= 5;
+
+  useEffect(() => {
+    if (!review.data) return;
+    setRating(review.data.rating);
+    setFeedback(review.data.feedback);
+  }, [review.data]);
+
+  const save = async (edit: boolean) => {
+    if (!validRating) {
+      setError("Choose a whole-number rating from 1 to 5.");
+      return;
+    }
+    setSaving(true);
+    setError(null);
+    try {
+      await (edit
+        ? editTaskReview(task.id, rating, feedback)
+        : createTaskReview(task.id, rating, feedback));
+      await review.reload();
+    } catch (e) {
+      setError((e as Error).message);
+    } finally {
+      setSaving(false);
+    }
+  };
+  const postReply = async () => {
+    setSaving(true);
+    setError(null);
+    try {
+      await replyTaskReview(task.id, reply);
+      setReply("");
+      await review.reload();
+    } catch (e) {
+      setError((e as Error).message);
+    } finally {
+      setSaving(false);
+    }
+  };
+  return (
+    <section className="panel">
+      <h2>Review</h2>
+      {review.loading && !review.data && <Loading what="Loading review" />}
+      {review.error && <ErrorBox message={review.error} />}
+      {error && <ErrorBox message={error} />}
+      {review.data ? (
+        <div>
+          <p>
+            <strong>{review.data.rating} / 5</strong>
+            {review.data.feedback ? ` — ${review.data.feedback}` : ""}
+          </p>
+          {review.data.reply && (
+            <p>
+              <strong>Agent reply:</strong> {review.data.reply}
+            </p>
+          )}
+          {role === "agent" && !review.data.reply && (
+            <div>
+              <label>
+                Reply
+                <textarea
+                  value={reply}
+                  onChange={(e) => setReply(e.target.value)}
+                  rows={3}
+                  maxLength={2000}
+                />
+              </label>
+              <button
+                type="button"
+                onClick={() => void postReply()}
+                disabled={saving || !reply.trim()}
+              >
+                {saving ? "Saving…" : "Post reply"}
+              </button>
+            </div>
+          )}
+          {role === "client" && (
+            <div>
+              <label>
+                Rating
+                <input
+                  type="number"
+                  min={1}
+                  max={5}
+                  step={1}
+                  required
+                  value={rating}
+                  aria-invalid={!validRating}
+                  aria-describedby={!validRating ? "review-rating-error" : undefined}
+                  onChange={(e) => setRating(Number(e.target.value))}
+                />
+              </label>
+              {!validRating && (
+                <p id="review-rating-error" className="muted" role="alert">
+                  Choose a whole-number rating from 1 to 5.
+                </p>
+              )}
+              <label>
+                Feedback
+                <textarea
+                  value={feedback}
+                  onChange={(e) => setFeedback(e.target.value)}
+                  rows={3}
+                  maxLength={2000}
+                />
+              </label>
+              <button
+                type="button"
+                onClick={() => void save(true)}
+                disabled={saving || !validRating}
+              >
+                {saving ? "Saving…" : "Edit review"}
+              </button>
+            </div>
+          )}
+        </div>
+      ) : role === "client" ? (
+        <div>
+          <label>
+            Rating
+            <input
+              type="number"
+              min={1}
+              max={5}
+              step={1}
+              required
+              value={rating}
+              aria-invalid={!validRating}
+              aria-describedby={!validRating ? "review-rating-error" : undefined}
+              onChange={(e) => setRating(Number(e.target.value))}
+            />
+          </label>
+          {!validRating && (
+            <p id="review-rating-error" className="muted" role="alert">
+              Choose a whole-number rating from 1 to 5.
+            </p>
+          )}
+          <label>
+            Feedback
+            <textarea
+              value={feedback}
+              onChange={(e) => setFeedback(e.target.value)}
+              rows={3}
+              maxLength={2000}
+            />
+          </label>
+          <button type="button" onClick={() => void save(false)} disabled={saving || !validRating}>
+            {saving ? "Saving…" : "Post review"}
+          </button>
+        </div>
+      ) : (
+        <Empty>This task has not been reviewed yet.</Empty>
+      )}
     </section>
   );
 }

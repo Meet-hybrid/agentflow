@@ -4,7 +4,20 @@
  * single call to the expected escrow function for the expected task.
  */
 import { Address, scValToNative, type Transaction, TransactionBuilder } from "@stellar/stellar-sdk";
-import { toJsonSafe } from "./escrow.ts";
+import { type EscrowCall, toJsonSafe } from "./escrow.ts";
+
+const argumentTypes = new Map<EscrowCall["fn"], string[]>([
+  ["fund", ["scvBytes", "scvAddress", "scvAddress", "scvI128", "scvU64"]],
+  ["assign", ["scvBytes", "scvAddress"]],
+  ["submit", ["scvBytes", "scvBytes"]],
+  ["dispute", ["scvBytes", "scvAddress"]],
+  ["resolve", ["scvBytes", "scvU32"]],
+  ["approve", ["scvBytes"]],
+  ["reject", ["scvBytes"]],
+  ["claim", ["scvBytes"]],
+  ["abandon", ["scvBytes"]],
+  ["refund", ["scvBytes"]],
+]);
 
 export interface EscrowInvocation {
   source: string;
@@ -27,11 +40,23 @@ export function inspectEscrowTx(xdr: string, networkPassphrase: string): EscrowI
   if (op.func.type !== "hostFunctionTypeInvokeContract")
     throw new Error(`unexpected host function ${op.func.type}`);
   const call = op.func.invokeContract;
+  const contractId = Address.fromScAddress(call.contractAddress).toString();
+  if (!contractId.startsWith("C")) throw new Error("expected contract address");
+  const fn = call.functionName.toString();
+  // Conversion to JSON loses the distinction between bytes and hex strings.
+  const types = argumentTypes.get(fn as EscrowCall["fn"]);
+  if (types) {
+    if (call.args.length !== types.length) throw new Error("unexpected argument count");
+    for (const [index, arg] of call.args.entries()) {
+      if (arg.type !== types[index] || (arg.type === "scvBytes" && arg.bytes.value.length !== 32))
+        throw new Error(`unexpected argument type at index ${index}`);
+    }
+  }
   return {
     source: tx.source,
     fee: BigInt(tx.fee),
-    contractId: Address.fromScAddress(call.contractAddress).toString(),
-    fn: call.functionName.toString(),
+    contractId,
+    fn,
     args: call.args.map((a) => toJsonSafe(scValToNative(a))),
   };
 }
