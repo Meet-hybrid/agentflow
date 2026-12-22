@@ -567,6 +567,7 @@ async function finishOp(
       actor: { type: "chain" },
       action: `${op.action}_${result.status}`,
       from: task.status,
+      to: result.status === "confirmed" ? task.status : op.from_status,
       detail: { opId: op.id, txHash: op.tx_hash, ledger: result.ledger, error: result.error },
     });
     return task.id;
