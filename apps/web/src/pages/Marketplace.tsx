@@ -156,7 +156,15 @@ export function Marketplace() {
       {loading && <Loading what="Loading tasks" />}
       {error && <ErrorBox message={error} />}
       {data && data.length === 0 && <Empty>No tasks match these filters yet.</Empty>}
-      <ul className="cards">
+      {/* Live region announces result count on filter change. */}
+      <p className="sr-only" role="status" aria-live="polite" aria-atomic="true">
+        {loading
+          ? "Loading tasks…"
+          : data
+            ? `${data.length} task${data.length === 1 ? "" : "s"} match these filters`
+            : ""}
+      </p>
+      <ul className="cards" aria-label="Tasks">
         {data?.map((t) => (
           <li key={t.id} className="card">
             <div className="card-head">

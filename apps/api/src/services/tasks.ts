@@ -1,4 +1,4 @@
-import { randomBytes } from "node:crypto";
+import { randomBytes, randomUUID } from "node:crypto";
 import {
   applyOffchain,
   type CreateTaskRequest,
@@ -27,6 +27,7 @@ import { type Db, isUniqueViolation, type Tx, withTx } from "../db/pool.ts";
 import { badRequest, conflict, forbidden, notFound } from "../errors.ts";
 import { canViewTask as canViewPrivateTask, insertInvitesTx } from "./invites.ts";
 import { getActiveTeamRole, requireActiveTeamRole } from "./teams.ts";
+import { enqueueWebhookDeliveries } from "./webhooks.ts";
 
 export interface TaskRow {
   id: string;
@@ -162,6 +163,9 @@ export async function recordEvent(
       "task_changes",
       JSON.stringify({ taskId: e.taskId, eventId, action: e.action }),
     ]);
+    if (e.to && e.to !== e.from) {
+      await enqueueWebhookDeliveries(q, e.taskId, eventId, e.from ?? null, e.to, e.action);
+    }
   }
 }
 
@@ -196,6 +200,7 @@ export async function createTask(
   config: Config,
   user: UserPrincipal,
   req: CreateTaskRequest,
+  taskId: string = randomUUID(),
 ) {
   const asset = assetFor(config, req.reward.asset);
   const amount = toBaseUnits(req.reward.amount, asset.decimals);
@@ -225,10 +230,10 @@ export async function createTask(
   const specSha256 = await hashJson(req.spec);
   return withTx(db, async (tx) => {
     const { rows } = await tx.query<{ id: string }>(
-      `insert into tasks (onchain_id, client_id, team_id, title, description, acceptance_criteria, task_type,
+      `insert into tasks (id,onchain_id, client_id, team_id, title, description, acceptance_criteria, task_type,
          spec, hidden_tests, spec_sha256, asset_code, asset_contract, amount, deadline,
          max_duration_seconds, status, is_private)
-       values ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,$15,'draft',$16) returning id`,
+       values ($17,$1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,$15,'draft',$16) returning id`,
       [
         onchainId,
         user.id,
@@ -248,6 +253,7 @@ export async function createTask(
         deadline,
         req.constraints.maxDurationSeconds,
         req.isPrivate,
+        taskId,
       ],
     );
     const id = (rows[0] as { id: string }).id;

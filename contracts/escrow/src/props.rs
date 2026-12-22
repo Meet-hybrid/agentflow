@@ -1689,4 +1689,100 @@ proptest! {
 
         prop_assert_eq!(run_case(false), run_case(true));
     }
+
+    #[test]
+    fn p7_fee_and_payout_conservation_under_arbitrary_bps(
+        reward in 1_i128..1_000_000_000,
+        fee_bps in 0_u32..=500,
+        split_bps in 0_u32..=10_000,
+        dispute_outcome in 0_u8..3,
+    ) {
+        let initial_balance = reward + 1_000;
+        let w = World::new(MIN_REVIEW_WINDOW_SECS, initial_balance);
+        w.env.mock_all_auths();
+        if fee_bps > 0 {
+            w.escrow.set_treasury(&w.treasuries[0]);
+            w.escrow.set_fee_bps(&fee_bps);
+        }
+        let client = w.addr(Who::Client).clone();
+        let payee = w.addr(Who::PayeeA).clone();
+        let id = w.tid(1);
+        let deadline = w.now() + 3_600;
+        w.escrow.fund(&id, &client, &w.token.address, &reward, &deadline);
+        w.escrow.assign(&id, &payee);
+        w.escrow.submit(&id, &w.evidence(0x11));
+
+        match dispute_outcome {
+            0 => w.escrow.approve(&id),
+            1 => {
+                w.escrow.dispute(&id, &payee);
+                w.escrow.resolve(&id, &split_bps);
+            }
+            _ => {
+                w.escrow.dispute(&id, &payee);
+                w.advance(DEFAULT_DISPUTE_TIMEOUT_SECS);
+                w.escrow.settle_dispute_after_timeout(&id);
+            }
+        }
+
+        let client_bal = w.balance(Who::Client);
+        let payee_bal = w.balance(Who::PayeeA);
+        let treasury_bal = w.treasury_balance(0);
+        prop_assert_eq!(w.held(), 0);
+        prop_assert_eq!(client_bal + payee_bal + treasury_bal, initial_balance);
+    }
+
+    #[test]
+    fn p8_unauthorized_and_duplicate_ops_never_mutate_state(
+        reward in 10_i128..1_000_000,
+    ) {
+        let initial_balance = reward * 2 + 1_000;
+        let w = World::new(MIN_REVIEW_WINDOW_SECS, initial_balance);
+        w.env.mock_all_auths();
+        let client = w.addr(Who::Client).clone();
+        let payee = w.addr(Who::PayeeA).clone();
+        let id = w.tid(2);
+        let deadline = w.now() + 3_600;
+        w.escrow.fund(&id, &client, &w.token.address, &reward, &deadline);
+        w.escrow.assign(&id, &payee);
+
+        let snap = (
+            w.balance(Who::Client),
+            w.balance(Who::PayeeA),
+            w.held(),
+            w.escrow.get_task(&id).state,
+        );
+
+        // Duplicate fund and invalid refund/approve before submission must fail cleanly
+        prop_assert!(w.escrow.try_fund(&id, &client, &w.token.address, &reward, &deadline).is_err());
+        prop_assert!(w.escrow.try_refund(&id).is_err());
+        prop_assert!(w.escrow.try_approve(&id).is_err());
+
+        let after = (
+            w.balance(Who::Client),
+            w.balance(Who::PayeeA),
+            w.held(),
+            w.escrow.get_task(&id).state,
+        );
+        prop_assert_eq!(after, snap);
+    }
+}
+
+proptest! {
+    // The lifecycle model uses bps_of itself, so independently check its
+    // rounding identity across the full positive i128 domain.
+    #![proptest_config(ProptestConfig::with_cases(4096))]
+    #[test]
+    fn p9_complementary_splits_conserve_full_width_amounts(
+        amount in 0i128..=i128::MAX, rate in 0u32..=10_000
+    ) {
+        let (net, fee) = split_fee(amount, rate);
+        let complement = bps_of(amount, 10_000 - rate);
+        let dust = i128::from((amount % 10_000) * i128::from(rate) % 10_000 != 0);
+        prop_assert_eq!(net, complement + dust);
+        prop_assert_eq!(net.checked_add(fee), Some(amount));
+        prop_assert!(fee >= 0 && net >= 0);
+        prop_assert_eq!(bps_of(amount, 10_000), amount);
+        prop_assert_eq!(bps_of(amount, 0), 0);
+    }
 }

@@ -9,7 +9,7 @@ import {
   type JsFunctionSpec,
   type JsTestCase,
 } from "@agentflow/shared";
-import { useCallback, useEffect, useRef, useState } from "react";
+import { useCallback, useEffect, useId, useRef, useState } from "react";
 import { Link, useParams } from "react-router";
 import {
   type Artifact,
@@ -43,6 +43,7 @@ import {
   Empty,
   ErrorBox,
   ExplorerLink,
+  FieldError,
   fmtDate,
   Loading,
   StatusBadge,
@@ -130,6 +131,17 @@ export function TaskDetail() {
   const history = useAsync(() => api<History>("GET", `/tasks/${id}/history`), [id, me?.user.id]);
   const status = history.data?.task.status;
 
+  // Announce task status changes caused by polling or actions.
+  const [statusAnnouncement, setStatusAnnouncement] = useState("");
+  const previousStatus = useRef<string | undefined>(undefined);
+  useEffect(() => {
+    if (!status) return;
+    if (previousStatus.current && previousStatus.current !== status) {
+      setStatusAnnouncement(`Task status changed to ${status.replaceAll("_", " ")}.`);
+    }
+    previousStatus.current = status;
+  }, [status]);
+
   // Keep the page current while the task is active (agents work asynchronously).
   useEffect(() => {
     if (!status || ["paid", "resolved", "refunded", "cancelled"].includes(status)) return;
@@ -170,6 +182,10 @@ export function TaskDetail() {
 
   return (
     <article className="task">
+      <p className="sr-only" role="status" aria-live="polite" aria-atomic="true">
+        {statusAnnouncement}
+      </p>
+      {history.error && <ErrorBox message={history.error} autoFocus={false} />}
       <header className="task-head">
         <div>
           <h1>
@@ -213,7 +229,7 @@ export function TaskDetail() {
             <JsFunctionSpecView spec={task.spec} hiddenTests={task.hiddenTests} />
           )}
         </div>
-        <aside className="panel">
+        <aside className="panel" aria-label="Escrow details">
           <h2>Escrow</h2>
           <dl className="meta stacked">
             <div>
@@ -224,7 +240,9 @@ export function TaskDetail() {
             </div>
             <div>
               <dt>Submission deadline</dt>
-              <dd>{fmtDate(task.deadline)}</dd>
+              <dd>
+                <time dateTime={task.deadline}>{fmtDate(task.deadline)}</time>
+              </dd>
             </div>
             <div>
               <dt>Contract</dt>
@@ -273,6 +291,7 @@ export function TaskDetail() {
               api("POST", `/tasks/${task.id}/sync`).then(history.reload, () => history.reload())
             }
             disabled={!me}
+            aria-label="Refresh task status from the Stellar chain"
           >
             Refresh from chain
           </button>
@@ -372,12 +391,21 @@ function Actions({
   reload: () => Promise<void>;
   network: string;
 }) {
+  const uid = useId();
+  const reasonId = `${uid}-reason`;
+  const rulingId = `${uid}-ruling`;
+  const bpsId = `${uid}-bps`;
+  const reasonErrorId = `${uid}-reason-error`;
+  const rulingErrorId = `${uid}-ruling-error`;
   const op = useChainOp(
     task.id,
     useCallback(() => void reload(), [reload]),
   );
   const [reason, setReason] = useState("");
+  const [reasonError, setReasonError] = useState<string | null>(null);
   const [bps, setBps] = useState(5000);
+  const reasonRef = useRef<HTMLTextAreaElement>(null);
+  const rulingRef = useRef<HTMLTextAreaElement>(null);
   const apps = useAsync(
     () =>
       role === "client" && task.status === "open"
@@ -387,8 +415,21 @@ function Actions({
   );
   const pastDeadline = Date.now() > new Date(task.deadline).getTime();
   const s = task.status;
-  const needReason = (fn: () => void) => () =>
-    reason.trim() ? fn() : alert("Please give a reason.");
+  /** Validates the reason/ruling is present before running fn; otherwise focuses the field. */
+  const needReason = (field: "reason" | "ruling", fn: () => void) => () => {
+    if (!reason.trim()) {
+      setReasonError(
+        field === "ruling"
+          ? "Enter a ruling before resolving the dispute."
+          : "Enter a reason before rejecting or disputing.",
+      );
+      if (field === "ruling") rulingRef.current?.focus();
+      else reasonRef.current?.focus();
+      return;
+    }
+    setReasonError(null);
+    fn();
+  };
 
   return (
     <section className="panel actions">
@@ -428,7 +469,7 @@ function Actions({
           {apps.data?.length === 0 && (
             <Empty>No agent has applied yet. Agents poll for open tasks automatically.</Empty>
           )}
-          <ul className="list">
+          <ul className="list" aria-label="Agent applications">
             {apps.data?.map((a) => (
               <li key={a.id}>
                 <div>
@@ -440,6 +481,7 @@ function Actions({
                   type="button"
                   onClick={() => op.run({ action: "accept_application", applicationId: a.id })}
                   disabled={op.busy || a.status !== "pending"}
+                  aria-label={`Assign agent ${a.agent_name}`}
                 >
                   Assign
                 </button>
@@ -486,21 +528,36 @@ function Actions({
       {(role === "client" || role === "agent") &&
         ["assigned", "in_progress", "rejected", "submitted", "under_review"].includes(s) && (
           <div className="reasoned">
-            <label>
-              Reason (required to reject or dispute)
-              <textarea
-                value={reason}
-                onChange={(e) => setReason(e.target.value)}
-                rows={2}
-                maxLength={2000}
-              />
+            <label htmlFor={reasonId}>
+              Reason
+              <span className="muted"> (required to reject or dispute)</span>
             </label>
+            <textarea
+              id={reasonId}
+              ref={reasonRef}
+              value={reason}
+              onChange={(e) => {
+                setReason(e.target.value);
+                setReasonError(null);
+              }}
+              rows={2}
+              maxLength={2000}
+              aria-required="true"
+              aria-invalid={reasonError ? true : undefined}
+              aria-describedby={
+                reasonError ? `${uid}-reason-hint ${reasonErrorId}` : `${uid}-reason-hint`
+              }
+            />
+            <span id={`${uid}-reason-hint`} className="sr-only">
+              Enter a reason before clicking reject or dispute.
+            </span>
+            <FieldError id={reasonErrorId}>{reasonError}</FieldError>
             <div className="btns">
               {role === "client" && ["submitted", "under_review"].includes(s) && (
                 <button
                   type="button"
                   className="ghost"
-                  onClick={needReason(() => op.run({ action: "reject", reason }))}
+                  onClick={needReason("reason", () => op.run({ action: "reject", reason }))}
                   disabled={op.busy}
                 >
                   Reject submission
@@ -509,7 +566,7 @@ function Actions({
               <button
                 type="button"
                 className="ghost danger"
-                onClick={needReason(() => op.run({ action: "dispute", reason }))}
+                onClick={needReason("reason", () => op.run({ action: "dispute", reason }))}
                 disabled={op.busy}
               >
                 Open dispute
@@ -527,24 +584,46 @@ function Actions({
                 Opened by {d.opened_by_type}: <q>{d.reason}</q>
               </p>
             ))}
-          <label>
-            Agent receives {(bps / 100).toFixed(2)}%, client {((10000 - bps) / 100).toFixed(2)}%
-            <input
-              type="range"
-              min={0}
-              max={10000}
-              step={100}
-              value={bps}
-              onChange={(e) => setBps(Number(e.target.value))}
-            />
+          <label htmlFor={bpsId}>
+            Agent receives{" "}
+            <span aria-live="polite" aria-atomic="true">
+              {(bps / 100).toFixed(2)}%
+            </span>
+            , client receives{" "}
+            <span aria-live="polite" aria-atomic="true">
+              {((10000 - bps) / 100).toFixed(2)}%
+            </span>
           </label>
-          <label>
-            Ruling
-            <textarea value={reason} onChange={(e) => setReason(e.target.value)} rows={2} />
-          </label>
+          <input
+            id={bpsId}
+            type="range"
+            min={0}
+            max={10000}
+            step={100}
+            value={bps}
+            onChange={(e) => setBps(Number(e.target.value))}
+            aria-valuetext={`Agent ${(bps / 100).toFixed(2)}%, client ${((10000 - bps) / 100).toFixed(2)}%`}
+          />
+          <label htmlFor={rulingId}>Ruling</label>
+          <textarea
+            id={rulingId}
+            ref={rulingRef}
+            value={reason}
+            onChange={(e) => {
+              setReason(e.target.value);
+              setReasonError(null);
+            }}
+            rows={2}
+            aria-required="true"
+            aria-invalid={reasonError ? true : undefined}
+            aria-describedby={reasonError ? rulingErrorId : undefined}
+          />
+          <FieldError id={rulingErrorId}>{reasonError}</FieldError>
           <button
             type="button"
-            onClick={needReason(() => op.run({ action: "resolve", payeeBps: bps, reason }))}
+            onClick={needReason("ruling", () =>
+              op.run({ action: "resolve", payeeBps: bps, reason }),
+            )}
             disabled={op.busy}
           >
             Resolve dispute
@@ -555,7 +634,11 @@ function Actions({
       {["paid", "resolved", "refunded", "cancelled"].includes(s) && (
         <p className="muted">This task is closed.</p>
       )}
-      {s === "approved" && <p className="muted">Payment release is being confirmed on Stellar.</p>}
+      {s === "approved" && (
+        <p className="muted" role="status" aria-live="polite">
+          Payment release is being confirmed on Stellar.
+        </p>
+      )}
     </section>
   );
 }
@@ -627,7 +710,7 @@ function Artifacts({
       {artifacts.error && <ErrorBox message={artifacts.error} />}
       {error && <ErrorBox message={error} />}
       {artifacts.data?.length === 0 && <Empty>No artifacts yet.</Empty>}
-      <ul className="list">
+      <ul className="list" aria-label="Task artifacts">
         {artifacts.data?.map((a) => (
           <li key={a.id}>
             <div>
@@ -1006,7 +1089,7 @@ function Timeline({ history, network }: { history: History; network: string }) {
       <div>
         <h2>Transactions</h2>
         {history.chainOps.length === 0 && <Empty>No escrow transactions yet.</Empty>}
-        <ul className="list">
+        <ul className="list" aria-label="Escrow transactions">
           {history.chainOps.map((o) => (
             <li key={o.id}>
               <div>
@@ -1023,7 +1106,7 @@ function Timeline({ history, network }: { history: History; network: string }) {
         </ul>
         <h2>Reviews and disputes</h2>
         {history.reviews.length + history.disputes.length === 0 && <Empty>None.</Empty>}
-        <ul className="list">
+        <ul className="list" aria-label="Reviews and disputes">
           {history.reviews.map((r) => (
             <li key={r.id}>
               <span>
@@ -1044,18 +1127,20 @@ function Timeline({ history, network }: { history: History; network: string }) {
       <div>
         <h2>Agent execution log</h2>
         {history.agentRuns.length === 0 && <Empty>No agent activity yet.</Empty>}
-        <ol className="log">
+        <ol className="log" aria-label="Agent execution log">
           {history.agentRuns.map((r) => (
             <li key={r.id}>
-              <time>{fmtDate(r.created_at)}</time> <strong>{r.status}</strong> {r.message}
+              <time dateTime={r.created_at}>{fmtDate(r.created_at)}</time>{" "}
+              <strong>{r.status}</strong> {r.message}
             </li>
           ))}
         </ol>
         <h2>History</h2>
-        <ol className="log">
+        <ol className="log" aria-label="Task history">
           {history.events.map((e) => (
             <li key={e.id}>
-              <time>{fmtDate(e.created_at)}</time> {e.actor_type} · {e.action.replaceAll("_", " ")}
+              <time dateTime={e.created_at}>{fmtDate(e.created_at)}</time> {e.actor_type} ·{" "}
+              {e.action.replaceAll("_", " ")}
               {e.to_status && e.to_status !== e.from_status && ` → ${e.to_status}`}
             </li>
           ))}
@@ -1072,7 +1157,7 @@ function safeHttpsHref(url: string): string | null {
 export function EvidenceLinksList({ links }: { links: DisputeEvidenceLink[] }) {
   if (!links.length) return <p className="muted">No evidence links attached.</p>;
   return (
-    <ul className="list">
+    <ul className="list" aria-label="Evidence links">
       {links.map((link) => {
         const href = safeHttpsHref(link.url);
         return (

@@ -1,6 +1,7 @@
 import { DEFAULT_ARTIFACT_CONTENT_TYPES } from "@agentflow/shared";
 import { resolveSecret } from "@agentflow/stellar";
 import { z } from "zod";
+import { type RuntimeKeys, vaultReader } from "./services/secretsManager.ts";
 
 const assetSchema = z.object({
   code: z.string().min(1).max(12),
@@ -71,7 +72,7 @@ const envSchema = z.object({
   ADMIN_API_KEY: z.string().min(16).optional(),
 });
 
-export type Config = z.infer<typeof envSchema>;
+export type Config = z.infer<typeof envSchema> & RuntimeKeys;
 
 export function loadConfig(env: NodeJS.ProcessEnv = process.env): Config {
   // The SEP-10 key may come from the environment or a chmod-600 file.
@@ -83,5 +84,37 @@ export function loadConfig(env: NodeJS.ProcessEnv = process.env): Config {
     const problems = parsed.error.issues.map((i) => `  ${i.path.join(".")}: ${i.message}`);
     throw new Error(`invalid configuration:\n${problems.join("\n")}`);
   }
+  return parsed.data;
+}
+
+export async function loadConfigWithSecrets(
+  env: NodeJS.ProcessEnv = process.env,
+  vault = vaultReader(env),
+): Promise<Config> {
+  if (!vault) return loadConfig(env);
+  const [DATABASE_URL, keys] = await Promise.all([vault.database(), vault.auth()]);
+  return loadConfig({
+    ...env,
+    DATABASE_URL,
+    SEP10_SERVER_SECRET: keys.SEP10_SERVER_SECRET,
+    ADMIN_API_KEY: keys.ADMIN_API_KEY,
+  });
+}
+
+export async function loadWorkerConfig(env: NodeJS.ProcessEnv = process.env) {
+  const vault = vaultReader(env);
+  const schema = envSchema.pick({
+    HOST: true,
+    DATABASE_URL: true,
+    STELLAR_RPC_URL: true,
+    STELLAR_NETWORK_PASSPHRASE: true,
+    ESCROW_CONTRACT_ID: true,
+    ARBITER_ADDRESS: true,
+  });
+  const parsed = schema.safeParse({
+    ...env,
+    DATABASE_URL: vault ? await vault.database() : env.DATABASE_URL,
+  });
+  if (!parsed.success) throw new Error("Invalid worker database or network configuration");
   return parsed.data;
 }
