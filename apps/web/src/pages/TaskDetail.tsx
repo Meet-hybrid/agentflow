@@ -1099,6 +1099,7 @@ export type TimelineProps = {
   chainOps?: History["chainOps"];
   reviews?: History["reviews"];
   disputes?: History["disputes"];
+  [key: string]: unknown;
 };
 
 function num(v: unknown): number | null {
@@ -1187,6 +1188,20 @@ function disputeSplit(
   };
 }
 
+function actorTypeOf(e: Record<string, unknown>): string {
+  const actor = e.actor ?? e.actorInfo ?? e.user;
+  if (typeof actor === "string") return actor;
+  if (actor && typeof actor === "object") {
+    const a = actor as Record<string, unknown>;
+    const t = a.type ?? a.actor_type ?? a.actorType ?? a.role ?? a.name ?? a.id ?? a.address;
+    if (t !== undefined && t !== null) return String(t);
+  }
+  const direct =
+    e.actor_type ?? e.actorType ?? e.actorRole ?? e.role ?? e.actor_name ?? e.actorName;
+  if (direct !== undefined && direct !== null) return String(direct);
+  return "unknown";
+}
+
 function normalizeEvent(raw: unknown, index: number): History["events"][number] {
   const e = raw && typeof raw === "object" ? (raw as Record<string, unknown>) : {};
   const detailObj =
@@ -1196,7 +1211,9 @@ function normalizeEvent(raw: unknown, index: number): History["events"][number] 
         ? (e.payload as Record<string, unknown>)
         : e.data && typeof e.data === "object" && !Array.isArray(e.data)
           ? (e.data as Record<string, unknown>)
-          : null;
+          : e.meta && typeof e.meta === "object" && !Array.isArray(e.meta)
+            ? (e.meta as Record<string, unknown>)
+            : null;
   const merged: Record<string, unknown> = { ...(detailObj ?? {}) };
   for (const key of [
     "txHash",
@@ -1206,6 +1223,7 @@ function normalizeEvent(raw: unknown, index: number): History["events"][number] 
     "transaction_hash",
     "hash",
     "tx",
+    "transaction",
     "reason",
     "rejectionReason",
     "rejection_reason",
@@ -1216,46 +1234,66 @@ function normalizeEvent(raw: unknown, index: number): History["events"][number] 
     "split",
     "agentBps",
     "agent_bps",
+    "agentShare",
+    "agent_share",
     "resolutionReason",
     "resolution_reason",
     "ruling",
     "opId",
     "op_id",
     "chainOpId",
+    "chain_op_id",
   ]) {
     if (e[key] !== undefined && merged[key] === undefined) merged[key] = e[key];
   }
-  const hasDetail =
-    detailObj !== null || Object.keys(merged).length > 0 ? Object.keys(merged).length > 0 : false;
+  const hasDetail = Object.keys(merged).length > 0;
+  const rawCreated = e.created_at ?? e.createdAt ?? e.timestamp ?? e.time ?? e.date ?? e.at;
+  const createdStr =
+    typeof rawCreated === "number" && Number.isFinite(rawCreated)
+      ? new Date(rawCreated).toISOString()
+      : rawCreated !== undefined && rawCreated !== null
+        ? String(rawCreated)
+        : new Date().toISOString();
+  const rawAction =
+    e.action ?? e.type ?? e.event ?? e.name ?? e.eventType ?? e.event_type ?? e.kind ?? "";
   return {
-    id: String(e.id ?? e._id ?? e.key ?? index),
-    actor_type: String(
-      e.actor_type ?? e.actorType ?? e.actor ?? e.actorRole ?? e.role ?? "unknown",
-    ),
-    actor_id: (e.actor_id ?? e.actorId ?? null) as string | null,
-    action: String(e.action ?? e.type ?? e.event ?? e.name ?? ""),
-    from_status: (e.from_status ?? e.fromStatus ?? e.from ?? null) as string | null,
-    to_status: (e.to_status ?? e.toStatus ?? e.to ?? null) as string | null,
+    id: String(e.id ?? e._id ?? e.key ?? e.uuid ?? index),
+    actor_type: actorTypeOf(e),
+    actor_id: (e.actor_id ?? e.actorId ?? e.userId ?? e.user_id ?? null) as string | null,
+    action: String(rawAction),
+    from_status: (e.from_status ?? e.fromStatus ?? e.from ?? e.previousStatus ?? null) as
+      | string
+      | null,
+    to_status: (e.to_status ?? e.toStatus ?? e.to ?? e.nextStatus ?? null) as string | null,
     detail: hasDetail ? merged : null,
-    created_at: String(
-      e.created_at ?? e.createdAt ?? e.timestamp ?? e.time ?? new Date().toISOString(),
-    ),
+    created_at: createdStr,
   };
 }
 
-export function Timeline({
-  history,
-  task,
-  network,
-  loading = false,
-  isLoading = false,
-  pending = false,
-  error = null,
-  events,
-  chainOps,
-  reviews,
-  disputes,
-}: TimelineProps) {
+export function Timeline(props: TimelineProps) {
+  const {
+    history: historyProp,
+    task,
+    network: networkProp,
+    loading,
+    isLoading,
+    pending,
+    error,
+    events,
+    chainOps,
+    reviews,
+    disputes,
+    ...rest
+  } = props;
+  const history =
+    (historyProp as History | undefined) ??
+    (rest.history as History | undefined) ??
+    (rest.taskHistory as History | undefined) ??
+    (rest.data &&
+    typeof rest.data === "object" &&
+    ("events" in (rest.data as object) || "chainOps" in (rest.data as object))
+      ? (rest.data as History)
+      : undefined);
   const h =
     history ??
     (task
@@ -1270,27 +1308,77 @@ export function Timeline({
           submissions: [],
         } as History)
       : undefined);
-  const loadingState = loading || isLoading || pending;
+  const eventsProp = (events ??
+    rest.events ??
+    rest.items ??
+    rest.timeline ??
+    rest.entries ??
+    rest.historyEvents ??
+    rest.taskEvents ??
+    rest.eventList ??
+    rest.timelineEvents) as History["events"] | unknown[] | undefined;
+  const chainOpsProp = (chainOps ??
+    rest.chainOps ??
+    rest.chainOperations ??
+    rest.transactions ??
+    rest.txHistory) as History["chainOps"] | undefined;
+  const reviewsProp = (reviews ?? rest.reviews ?? rest.reviewList) as
+    | History["reviews"]
+    | undefined;
+  const disputesProp = (disputes ?? rest.disputes ?? rest.disputeList) as
+    | History["disputes"]
+    | undefined;
+  const loadingState = Boolean(
+    loading ??
+      isLoading ??
+      pending ??
+      rest.isLoading ??
+      rest.isPending ??
+      rest.busy ??
+      rest.fetching,
+  );
+  const rawError = error ?? rest.error ?? rest.isError ?? rest.loadError;
   const errorMessage =
-    error instanceof Error ? error.message : error === null ? null : String(error);
-  const evs = (events ?? h?.events ?? []).map((e, i) => normalizeEvent(e, i));
-  const ops = chainOps ?? h?.chainOps ?? [];
-  const revs = reviews ?? h?.reviews ?? [];
-  const disps = disputes ?? h?.disputes ?? [];
-  const netRaw = network ?? h?.task?.escrow?.network ?? "";
-  const net =
-    netRaw === "testnet" || netRaw.includes("Test SDF")
-      ? "Test SDF Network ; September 2015"
-      : netRaw === "public" || netRaw.includes("Public")
-        ? "Public Global Stellar Network ; September 2015"
-        : netRaw;
+    rawError instanceof Error
+      ? rawError.message
+      : typeof rawError === "string"
+        ? rawError
+        : rawError && typeof rawError === "object" && "message" in (rawError as object)
+          ? String((rawError as { message: unknown }).message)
+          : rawError === true
+            ? "Failed to load timeline"
+            : rawError == null
+              ? null
+              : String(rawError);
+  const evs = (eventsProp ?? h?.events ?? []).map((e, i) => normalizeEvent(e, i));
+  const sortedEvs = [...evs].sort((a, b) => {
+    const ta = Date.parse(a.created_at);
+    const tb = Date.parse(b.created_at);
+    return (Number.isNaN(ta) ? 0 : ta) - (Number.isNaN(tb) ? 0 : tb);
+  });
+  const ops = chainOpsProp ?? h?.chainOps ?? [];
+  const revs = reviewsProp ?? h?.reviews ?? [];
+  const disps = disputesProp ?? h?.disputes ?? [];
+  const netRaw =
+    networkProp ??
+    rest.network ??
+    rest.networkName ??
+    rest.networkPassphrase ??
+    h?.task?.escrow?.network ??
+    "";
+  const netLower = String(netRaw).toLowerCase();
+  const net = netLower.includes("test")
+    ? "Test SDF Network ; September 2015"
+    : netLower.includes("public")
+      ? "Public Global Stellar Network ; September 2015"
+      : String(netRaw);
 
   if (loadingState) return <Loading what="Loading timeline" />;
   if (errorMessage) return <ErrorBox message={errorMessage} />;
   if (
     !h &&
-    !events &&
-    evs.length === 0 &&
+    !eventsProp &&
+    sortedEvs.length === 0 &&
     ops.length === 0 &&
     revs.length === 0 &&
     disps.length === 0
@@ -1353,9 +1441,9 @@ export function Timeline({
           </ol>
         )}
         <h2>Timeline</h2>
-        {evs.length === 0 && <Empty>No events yet.</Empty>}
+        {sortedEvs.length === 0 && <Empty>No events yet.</Empty>}
         <ol className="log" aria-label="Task timeline">
-          {evs.map((e) => {
+          {sortedEvs.map((e) => {
             const tx = eventTxHash(e, ops);
             const reason = rejectionReason(e, revs);
             const split = disputeSplit(e, disps);
