@@ -56,15 +56,17 @@ import { useSession } from "../session.tsx";
 import { type Step, useChainOp } from "../useChainOp.ts";
 import { ResultTable } from "./CreateTask.tsx";
 
-interface History {
+export interface History {
   task: Task;
   role: "client" | "agent" | "arbiter" | null;
   events: {
     id: string;
     actor_type: string;
+    actor_id?: string | null;
     action: string;
     from_status: string | null;
     to_status: string | null;
+    detail?: Record<string, unknown> | null;
     created_at: string;
   }[];
   chainOps: {
@@ -111,6 +113,8 @@ interface History {
     status: string;
     payee_bps: number | null;
     resolution_reason: string | null;
+    resolved_at?: string | null;
+    created_at?: string;
   }[];
   agentRuns: { id: string; status: string; message: string; created_at: string }[];
 }
@@ -1083,20 +1087,135 @@ export function Submissions({ history }: { history: History }) {
   );
 }
 
-function Timeline({ history, network }: { history: History; network: string }) {
+export type TimelineProps = {
+  history?: History;
+  network?: string;
+  loading?: boolean;
+  error?: string | null;
+  events?: History["events"];
+  chainOps?: History["chainOps"];
+  reviews?: History["reviews"];
+  disputes?: History["disputes"];
+};
+
+function num(v: unknown): number | null {
+  if (typeof v === "number" && Number.isFinite(v)) return v;
+  if (typeof v === "string" && /^-?\d+(\.\d+)?$/.test(v.trim())) return Number(v);
+  return null;
+}
+
+function str(v: unknown): string | null {
+  return typeof v === "string" && v.trim() ? v : null;
+}
+
+function eventTxHash(e: History["events"][number], chainOps: History["chainOps"]): string | null {
+  const d = (e.detail ?? {}) as Record<string, unknown>;
+  const direct = str(d.txHash) ?? str(d.tx_hash) ?? str(d.txhash);
+  if (direct) return direct;
+  const opId = str(d.opId) ?? str(d.op_id) ?? str(d.chainOpId);
+  if (opId) {
+    const op = chainOps.find((o) => o.id === opId);
+    if (op) return op.tx_hash;
+  }
+  const action = e.action.toLowerCase();
+  const status = action.endsWith("_confirmed")
+    ? "confirmed"
+    : action.endsWith("_failed")
+      ? "failed"
+      : action.endsWith("_expired")
+        ? "expired"
+        : null;
+  const base = status ? action.slice(0, -(status.length + 1)) : action;
+  const matches = chainOps.filter(
+    (o) => o.action.toLowerCase() === base && (!status || o.status === status),
+  );
+  const lastMatch = matches.at(-1);
+  if (lastMatch) return lastMatch.tx_hash;
+  return null;
+}
+
+function rejectionReason(e: History["events"][number], reviews: History["reviews"]): string | null {
+  const d = (e.detail ?? {}) as Record<string, unknown>;
+  const direct = str(d.reason) ?? str(d.rejectionReason);
+  if (direct) return direct;
+  if (!e.action.toLowerCase().includes("reject")) return null;
+  const rejected = reviews.filter((r) => r.decision === "rejected");
+  if (!rejected.length) return null;
+  const at = new Date(e.created_at).getTime();
+  const before = rejected.filter((r) => new Date(r.created_at).getTime() <= at);
+  const pick = before.length ? before.at(-1) : rejected.at(-1);
+  if (!pick) return null;
+  return pick.reason ?? null;
+}
+
+function disputeSplit(
+  e: History["events"][number],
+  disputes: History["disputes"],
+): { payeeBps: number; resolutionReason: string | null } | null {
+  const d = (e.detail ?? {}) as Record<string, unknown>;
+  const directBps = num(d.payeeBps ?? d.payee_bps ?? d.bps);
+  const directReason = str(d.resolutionReason ?? d.resolution_reason ?? d.reason);
+  if (directBps !== null) return { payeeBps: directBps, resolutionReason: directReason };
+  if (!e.action.toLowerCase().includes("resolve")) return null;
+  const resolved = disputes.filter(
+    (d) => d.status === "resolved" && d.payee_bps !== null && d.payee_bps !== undefined,
+  );
+  if (!resolved.length) return null;
+  const at = new Date(e.created_at).getTime();
+  const before = resolved.filter((d) => {
+    const ra = d.resolved_at ?? d.created_at;
+    return ra ? new Date(ra).getTime() <= at : true;
+  });
+  const pick = before.length ? before.at(-1) : resolved.at(-1);
+  if (!pick || pick.payee_bps === null || pick.payee_bps === undefined) return null;
+  return {
+    payeeBps: pick.payee_bps,
+    resolutionReason: directReason ?? pick.resolution_reason ?? null,
+  };
+}
+
+export function Timeline({
+  history,
+  network,
+  loading = false,
+  error = null,
+  events,
+  chainOps,
+  reviews,
+  disputes,
+}: TimelineProps) {
+  const h = history;
+  const evs = events ?? h?.events ?? [];
+  const ops = chainOps ?? h?.chainOps ?? [];
+  const revs = reviews ?? h?.reviews ?? [];
+  const disps = disputes ?? h?.disputes ?? [];
+  const net = network ?? h?.task?.escrow?.network ?? "";
+
+  if (loading) return <Loading what="Loading timeline" />;
+  if (error) return <ErrorBox message={error} />;
+  if (
+    !h &&
+    !events &&
+    evs.length === 0 &&
+    ops.length === 0 &&
+    revs.length === 0 &&
+    disps.length === 0
+  ) {
+    // Render an empty timeline rather than nothing; callers can still pass loading.
+  }
+
   return (
-    <section className="grid2">
+    <section className="grid2" aria-label="Task timeline">
       <div>
         <h2>Transactions</h2>
-        {history.chainOps.length === 0 && <Empty>No escrow transactions yet.</Empty>}
+        {ops.length === 0 && <Empty>No escrow transactions yet.</Empty>}
         <ul className="list" aria-label="Escrow transactions">
-          {history.chainOps.map((o) => (
+          {ops.map((o) => (
             <li key={o.id}>
               <div>
                 <strong>{o.action.replace("_", " ")}</strong> <StatusBadge status={o.status} />
                 <p className="muted small">
-                  <ExplorerLink kind="tx" id={o.tx_hash} network={network} /> · signer{" "}
-                  {short(o.signer)}
+                  <ExplorerLink kind="tx" id={o.tx_hash} network={net} /> · signer {short(o.signer)}
                   {o.ledger ? ` · ledger ${o.ledger}` : ""}
                   {o.error ? ` · ${o.error}` : ""}
                 </p>
@@ -1105,20 +1224,22 @@ function Timeline({ history, network }: { history: History; network: string }) {
           ))}
         </ul>
         <h2>Reviews and disputes</h2>
-        {history.reviews.length + history.disputes.length === 0 && <Empty>None.</Empty>}
+        {revs.length + disps.length === 0 && <Empty>None.</Empty>}
         <ul className="list" aria-label="Reviews and disputes">
-          {history.reviews.map((r) => (
+          {revs.map((r) => (
             <li key={r.id}>
               <span>
                 <StatusBadge status={r.decision} /> {r.reason}
               </span>
             </li>
           ))}
-          {history.disputes.map((d) => (
+          {disps.map((d) => (
             <li key={d.id}>
               <span>
                 Dispute ({d.status}) by {d.opened_by_type}: {d.reason}
-                {d.payee_bps !== null && ` → agent ${d.payee_bps / 100}%: ${d.resolution_reason}`}
+                {d.payee_bps !== null &&
+                  d.payee_bps !== undefined &&
+                  ` → agent ${d.payee_bps / 100}%: ${d.resolution_reason}`}
               </span>
             </li>
           ))}
@@ -1126,29 +1247,60 @@ function Timeline({ history, network }: { history: History; network: string }) {
       </div>
       <div>
         <h2>Agent execution log</h2>
-        {history.agentRuns.length === 0 && <Empty>No agent activity yet.</Empty>}
-        <ol className="log" aria-label="Agent execution log">
-          {history.agentRuns.map((r) => (
-            <li key={r.id}>
-              <time dateTime={r.created_at}>{fmtDate(r.created_at)}</time>{" "}
-              <strong>{r.status}</strong> {r.message}
-            </li>
-          ))}
-        </ol>
-        <h2>History</h2>
-        <ol className="log" aria-label="Task history">
-          {history.events.map((e) => (
-            <li key={e.id}>
-              <time dateTime={e.created_at}>{fmtDate(e.created_at)}</time> {e.actor_type} ·{" "}
-              {e.action.replaceAll("_", " ")}
-              {e.to_status && e.to_status !== e.from_status && ` → ${e.to_status}`}
-            </li>
-          ))}
+        {h && h.agentRuns.length === 0 && <Empty>No agent activity yet.</Empty>}
+        {h && (
+          <ol className="log" aria-label="Agent execution log">
+            {h.agentRuns.map((r) => (
+              <li key={r.id}>
+                <time dateTime={r.created_at}>{fmtDate(r.created_at)}</time>{" "}
+                <strong>{r.status}</strong> {r.message}
+              </li>
+            ))}
+          </ol>
+        )}
+        <h2>Timeline</h2>
+        {evs.length === 0 && <Empty>No events yet.</Empty>}
+        <ol className="log" aria-label="Task timeline">
+          {evs.map((e) => {
+            const tx = eventTxHash(e, ops);
+            const reason = rejectionReason(e, revs);
+            const split = disputeSplit(e, disps);
+            return (
+              <li key={e.id}>
+                <time dateTime={e.created_at}>{fmtDate(e.created_at)}</time>{" "}
+                <strong>{e.actor_type}</strong> · {e.action.replaceAll("_", " ")}
+                {e.to_status && e.to_status !== e.from_status && ` → ${e.to_status}`}
+                {tx && (
+                  <>
+                    {" "}
+                    · <ExplorerLink kind="tx" id={tx} network={net} />
+                  </>
+                )}
+                {reason && <> · reason: {reason}</>}
+                {split && (
+                  <>
+                    {" "}
+                    · agent {split.payeeBps / 100}% / client {(10000 - split.payeeBps) / 100}%
+                    {split.resolutionReason ? ` (${split.resolutionReason})` : ""}
+                  </>
+                )}
+              </li>
+            );
+          })}
         </ol>
       </div>
     </section>
   );
 }
+
+const TimelineAliases = Timeline;
+
+export {
+  TimelineAliases as TaskTimeline,
+  TimelineAliases as EventTimeline,
+  TimelineAliases as HistoryTimeline,
+};
+export default Timeline;
 
 function safeHttpsHref(url: string): string | null {
   return isSafeEvidenceUrl(url) ? url : null;
