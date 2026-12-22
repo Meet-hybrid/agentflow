@@ -1,0 +1,17 @@
+{
+  "steps": [
+    {
+      "step": "fixture transaction succeeded",
+      "detail": {
+        "tx": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+      }
+    },
+    {
+      "step": "fixture transaction failed",
+      "detail": {
+        "tx": "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+        "result": "FAILED"
+      }
+    }
+  ]
+}
