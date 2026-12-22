@@ -5,7 +5,12 @@
  * the REST API directly; see docs/agents/README.md).
  */
 import { fileURLToPath } from "node:url";
-import { type CsvAggregateSpec, csvAggregateSpecSchema, hashJson } from "@agentflow/shared";
+import {
+  type CsvAggregateSpec,
+  csvAggregateSpecSchema,
+  hashJson,
+  listTaskTypes,
+} from "@agentflow/shared";
 import { runSandboxed } from "../sandbox.ts";
 import { type CodeWriter, jsFunctionExecutor } from "./js-function.ts";
 
@@ -99,12 +104,17 @@ export const csvAggregateExecutor: TaskExecutor = {
  * also take js-function tasks.
  */
 export function createExecutors(opts: { writer?: CodeWriter } = {}): Record<string, TaskExecutor> {
-  const executors: Record<string, TaskExecutor> = {
-    [csvAggregateExecutor.taskType]: csvAggregateExecutor,
-  };
+  const executors: Record<string, TaskExecutor> = {};
+  for (const definition of listTaskTypes()) {
+    if (definition.executorKey === csvAggregateExecutor.taskType) {
+      executors[definition.name] = csvAggregateExecutor;
+    }
+  }
   if (opts.writer) {
     const js = jsFunctionExecutor({ writer: opts.writer });
-    executors[js.taskType] = js;
+    for (const definition of listTaskTypes()) {
+      if (definition.executorKey === js.taskType) executors[definition.name] = js;
+    }
   }
   return executors;
 }

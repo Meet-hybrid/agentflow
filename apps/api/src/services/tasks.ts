@@ -4,18 +4,17 @@ import {
   type CreateTaskRequest,
   type CsvAggregateSpec,
   checkAction,
+  getTaskType,
   hashJson,
   type JsFunctionSpec,
   jsHiddenTestsSchema,
   type NotificationType,
-  OUTPUT_SCHEMAS,
   type Role,
   runCsvAggregate,
   submissionDigest,
   type submissionRequest,
   type TaskSort,
   type TaskStatus,
-  type TaskType,
   type taskListQuery,
 } from "@agentflow/shared";
 import { runJsFunctionTestsIsolated } from "@agentflow/shared/js-function-runner";
@@ -546,8 +545,15 @@ export async function createSubmission(
     throw badRequest("evidence.specSha256 does not match the task specification");
   }
 
-  const schema = OUTPUT_SCHEMAS[current.task_type as TaskType];
-  if (!schema) throw badRequest(`unsupported task type ${current.task_type}`);
+  const specVersion =
+    typeof (current.spec as { version?: unknown } | null)?.version === "number"
+      ? (current.spec as { version: number }).version
+      : 1;
+  const definition = getTaskType(current.task_type, specVersion);
+  if (!definition) {
+    throw badRequest(`unsupported task type or version ${current.task_type}@${specVersion}`);
+  }
+  const schema = definition.output;
   const parsedOutput = schema.safeParse(req.output);
   if (!parsedOutput.success) {
     throw badRequest(
