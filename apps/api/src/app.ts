@@ -155,6 +155,7 @@ import {
   listTemplates,
   updateTemplate,
 } from "./services/templates.ts";
+import { createWebhook, deleteWebhook, listWebhooks } from "./services/webhooks.ts";
 
 declare module "fastify" {
   interface FastifyRequest {
@@ -730,6 +731,25 @@ export function buildApp({ config, db, chain }: AppDeps) {
   app.post("/tasks/:id/invitations/:inviteId/revoke", async (req) => {
     const { id, inviteId } = parse(inviteParams, req.params);
     return revokeInvite(db, user(req), id, inviteId);
+  });
+
+  const webhookParams = z.object({ id: uuid, webhookId: uuid });
+
+  app.post("/tasks/:id/webhooks", async (req, reply) => {
+    const who = anyone(req);
+    const { url } = parse(z.object({ url: z.string().min(1).max(2048) }), req.body);
+    const created = await createWebhook(db, who, parse(idParams, req.params).id, url);
+    reply.status(201);
+    return created;
+  });
+
+  app.get("/tasks/:id/webhooks", async (req) =>
+    listWebhooks(db, anyone(req), parse(idParams, req.params).id),
+  );
+
+  app.delete("/tasks/:id/webhooks/:webhookId", async (req) => {
+    const { id, webhookId } = parse(webhookParams, req.params);
+    return deleteWebhook(db, anyone(req), id, webhookId);
   });
 
   app.post("/tasks/:id/cancel", async (req) => {

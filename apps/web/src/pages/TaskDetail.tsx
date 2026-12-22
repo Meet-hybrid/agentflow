@@ -1650,7 +1650,19 @@ function TaskReviewSection({ task, role }: { task: Task; role: string }) {
   const [reply, setReply] = useState("");
   const [error, setError] = useState<string | null>(null);
   const [saving, setSaving] = useState(false);
+  const validRating = Number.isInteger(rating) && rating >= 1 && rating <= 5;
+
+  useEffect(() => {
+    if (!review.data) return;
+    setRating(review.data.rating);
+    setFeedback(review.data.feedback);
+  }, [review.data]);
+
   const save = async (edit: boolean) => {
+    if (!validRating) {
+      setError("Choose a whole-number rating from 1 to 5.");
+      return;
+    }
     setSaving(true);
     setError(null);
     try {
@@ -1722,10 +1734,19 @@ function TaskReviewSection({ task, role }: { task: Task; role: string }) {
                   type="number"
                   min={1}
                   max={5}
+                  step={1}
+                  required
                   value={rating}
+                  aria-invalid={!validRating}
+                  aria-describedby={!validRating ? "review-rating-error" : undefined}
                   onChange={(e) => setRating(Number(e.target.value))}
                 />
               </label>
+              {!validRating && (
+                <p id="review-rating-error" className="muted" role="alert">
+                  Choose a whole-number rating from 1 to 5.
+                </p>
+              )}
               <label>
                 Feedback
                 <textarea
@@ -1735,7 +1756,11 @@ function TaskReviewSection({ task, role }: { task: Task; role: string }) {
                   maxLength={2000}
                 />
               </label>
-              <button type="button" onClick={() => void save(true)} disabled={saving}>
+              <button
+                type="button"
+                onClick={() => void save(true)}
+                disabled={saving || !validRating}
+              >
                 {saving ? "Saving…" : "Edit review"}
               </button>
             </div>
@@ -1749,10 +1774,19 @@ function TaskReviewSection({ task, role }: { task: Task; role: string }) {
               type="number"
               min={1}
               max={5}
+              step={1}
+              required
               value={rating}
+              aria-invalid={!validRating}
+              aria-describedby={!validRating ? "review-rating-error" : undefined}
               onChange={(e) => setRating(Number(e.target.value))}
             />
           </label>
+          {!validRating && (
+            <p id="review-rating-error" className="muted" role="alert">
+              Choose a whole-number rating from 1 to 5.
+            </p>
+          )}
           <label>
             Feedback
             <textarea
@@ -1762,7 +1796,7 @@ function TaskReviewSection({ task, role }: { task: Task; role: string }) {
               maxLength={2000}
             />
           </label>
-          <button type="button" onClick={() => void save(false)} disabled={saving}>
+          <button type="button" onClick={() => void save(false)} disabled={saving || !validRating}>
             {saving ? "Saving…" : "Post review"}
           </button>
         </div>
