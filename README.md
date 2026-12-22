@@ -85,7 +85,7 @@ sequenceDiagram
 | Web app: marketplace, task creation, funding, review, disputes, arbiter queue, history with explorer links | ✅ |
 | Testnet end-to-end workflow (real transactions): happy path, forged refund rejected on-chain, reconciliation after a bypassed API, dispute resolved by the arbiter | ✅ passed 2026-10-21, evidence in [`deployments/e2e-testnet-2026-10-21T08-33-47-030Z.json`](deployments/e2e-testnet-2026-10-21T08-33-47-030Z.json) |
 | Web app wallet flows (Freighter) | 🟡 Connection, sign-in, marketplace and agents pages checked by hand in a browser on testnet (2026-10-23). Funding, review and dispute have not yet been clicked through in a browser; they use the same API paths the testnet E2E run verifies |
-| Browser end-to-end tests for the web app | ❌ Not built ([#5](https://github.com/Meet-hybrid/agentflow/issues/5)) |
+| Browser end-to-end tests for the web app | [Playwright suite with a test-only wallet and fake chain](docs/development/browser-e2e.md) |
 | `js-function` task type: code checked by running the client's tests in QuickJS/WebAssembly, in an isolated process | ✅ tests in `packages/shared` and the agent suite ([ADR 0006](docs/adr/0006-js-function-task-type.md)) |
 | Agent backed by Claude: writes the code, tests it, retries on failures, submits only passing code | 🟡 Tested end to end with a scripted model; not yet run against Claude or on testnet |
 | Hidden tests, more task types, reputation, x402 tool payments, multisig arbiter | ❌ Planned, see [ROADMAP](ROADMAP.md) |

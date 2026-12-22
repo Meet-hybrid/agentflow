@@ -122,7 +122,7 @@ export function useChainOp(taskId: string, onDone: () => void, feeSponsor?: stri
         setError(
           current.status === "submitted"
             ? "Still waiting for the network. The task will update when it confirms."
-            : `Transaction ${current.status}${current.error ? `: ${current.error}` : ""}. No funds moved.`,
+            : `Transaction ${current.status}${current.error ? `: ${current.error}` : ""}.${current.status === "failed" ? " An included transaction may still charge a network fee." : ""}`,
         );
       }
     } catch (e) {
@@ -173,7 +173,7 @@ export function useChainOp(taskId: string, onDone: () => void, feeSponsor?: stri
           setError(
             current.status === "submitted"
               ? "Still waiting for the network. The task will update when it confirms."
-              : `Transaction ${current.status}${current.error ? `: ${current.error}` : ""}. No funds moved.`,
+              : `Transaction ${current.status}${current.error ? `: ${current.error}` : ""}.${current.status === "failed" ? " An included transaction may still charge a network fee." : ""}`,
           );
         }
       } catch (e) {
