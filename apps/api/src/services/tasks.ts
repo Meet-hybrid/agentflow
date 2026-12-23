@@ -27,6 +27,7 @@ import { type Db, isUniqueViolation, type Tx, withTx } from "../db/pool.ts";
 import { badRequest, conflict, forbidden, notFound } from "../errors.ts";
 import { canViewTask as canViewPrivateTask, insertInvitesTx } from "./invites.ts";
 import { getActiveTeamRole, requireActiveTeamRole } from "./teams.ts";
+import { enqueueWebhookDeliveries } from "./webhooks.ts";
 
 export interface TaskRow {
   id: string;
@@ -162,6 +163,9 @@ export async function recordEvent(
       "task_changes",
       JSON.stringify({ taskId: e.taskId, eventId, action: e.action }),
     ]);
+    if (e.to && e.to !== e.from) {
+      await enqueueWebhookDeliveries(q, e.taskId, eventId, e.from ?? null, e.to, e.action);
+    }
   }
 }
 
