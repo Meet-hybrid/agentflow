@@ -4,7 +4,7 @@ use super::*;
 use soroban_sdk::{
     testutils::{Address as _, AuthorizedFunction, Events, Ledger, MockAuth, MockAuthInvoke},
     token::{StellarAssetClient, TokenClient},
-    vec, IntoVal, Map, Symbol, Val, Vec,
+    vec, Event, IntoVal, Map, Symbol, Val, Vec,
 };
 
 const START: u64 = 1_000_000;
@@ -633,6 +633,151 @@ fn review_window_change_does_not_affect_funded_tasks() {
     assert_eq!(s.balance(&s.agent), AMOUNT);
 }
 
+// ----- Deadline extension ----------------------------------------------------
+
+#[test]
+fn extend_deadline_is_allowed_while_task_is_active() {
+    let s = setup();
+    let new_deadline = DEADLINE + 3_600;
+
+    let funded = s.fund(1);
+    s.escrow.extend_deadline(&funded, &new_deadline);
+    s.assert_signed_by(&s.client, "extend_deadline");
+    assert_eq!(s.escrow.get_task(&funded).deadline, new_deadline);
+
+    let assigned = s.assigned(2);
+    s.escrow.extend_deadline(&assigned, &new_deadline);
+    assert_eq!(s.escrow.get_task(&assigned).deadline, new_deadline);
+
+    let submitted = s.submitted(3);
+    s.escrow.extend_deadline(&submitted, &new_deadline);
+    assert_eq!(s.escrow.get_task(&submitted).deadline, new_deadline);
+}
+
+#[test]
+fn extend_deadline_emits_an_event() {
+    let s = setup();
+    let id = s.fund(1);
+    let new_deadline = DEADLINE + 3_600;
+    s.escrow.extend_deadline(&id, &new_deadline);
+
+    let events = s.env.events().all();
+    assert_eq!(
+        events.events(),
+        &[DeadlineExtended {
+            task_id: id,
+            new_deadline,
+        }
+        .to_xdr(&s.env, &s.escrow.address)]
+    );
+}
+
+#[test]
+fn extend_deadline_fails_for_non_client() {
+    let s = setup();
+    let id = s.assigned(1);
+    let new_deadline = DEADLINE + 3_600;
+    for signer in [&s.agent, &s.stranger, &s.admin] {
+        s.only_signer(
+            signer,
+            "extend_deadline",
+            (id.clone(), new_deadline).into_val(&s.env),
+        );
+        assert!(s.escrow.try_extend_deadline(&id, &new_deadline).is_err());
+    }
+    s.env.mock_all_auths();
+    assert_eq!(s.escrow.get_task(&id).deadline, DEADLINE);
+}
+
+#[test]
+fn extend_deadline_rejects_shorter_or_equal_deadline() {
+    let s = setup();
+    let id = s.fund(1);
+    for new_deadline in [DEADLINE - 1, DEADLINE] {
+        assert_eq!(
+            s.escrow.try_extend_deadline(&id, &new_deadline),
+            Err(Ok(Error::InvalidDeadline)),
+            "deadline {new_deadline}"
+        );
+    }
+    assert_eq!(s.escrow.get_task(&id).deadline, DEADLINE);
+}
+
+#[test]
+fn extend_deadline_must_be_within_the_max_horizon() {
+    let s = setup();
+    let id = s.fund(1);
+    assert_eq!(
+        s.escrow
+            .try_extend_deadline(&id, &(START + MAX_DEADLINE_SECS + 1)),
+        Err(Ok(Error::InvalidDeadline))
+    );
+    // The maximum horizon itself is allowed.
+    let farthest = START + MAX_DEADLINE_SECS;
+    s.escrow.extend_deadline(&id, &farthest);
+    assert_eq!(s.escrow.get_task(&id).deadline, farthest);
+}
+
+#[test]
+fn extend_deadline_requires_a_future_deadline() {
+    let s = setup();
+    let id = s.assigned(1);
+    s.set_time(DEADLINE + 10);
+    // Later than the old deadline, but already in the past.
+    assert_eq!(
+        s.escrow.try_extend_deadline(&id, &(DEADLINE + 5)),
+        Err(Ok(Error::InvalidDeadline))
+    );
+    let future = DEADLINE + 3_600;
+    s.escrow.extend_deadline(&id, &future);
+    assert_eq!(s.escrow.get_task(&id).deadline, future);
+}
+
+#[test]
+fn extend_deadline_is_rejected_in_terminal_and_disputed_states() {
+    let s = setup();
+    let new_deadline = DEADLINE + 3_600;
+
+    let released = s.submitted(1);
+    s.escrow.approve(&released);
+    assert_eq!(
+        s.escrow.try_extend_deadline(&released, &new_deadline),
+        Err(Ok(Error::InvalidState))
+    );
+
+    let refunded = s.fund(2);
+    s.escrow.refund(&refunded);
+    assert_eq!(
+        s.escrow.try_extend_deadline(&refunded, &new_deadline),
+        Err(Ok(Error::InvalidState))
+    );
+
+    let disputed = s.assigned(3);
+    s.escrow.dispute(&disputed, &s.client);
+    assert_eq!(
+        s.escrow.try_extend_deadline(&disputed, &new_deadline),
+        Err(Ok(Error::InvalidState))
+    );
+
+    let resolved = s.assigned(4);
+    s.escrow.dispute(&resolved, &s.client);
+    s.escrow.resolve(&resolved, &5_000);
+    assert_eq!(
+        s.escrow.try_extend_deadline(&resolved, &new_deadline),
+        Err(Ok(Error::InvalidState))
+    );
+}
+
+#[test]
+fn extend_deadline_reports_an_unknown_task() {
+    let s = setup();
+    assert_eq!(
+        s.escrow
+            .try_extend_deadline(&tid(&s.env, 9), &(START + 10_000)),
+        Err(Ok(Error::TaskNotFound))
+    );
+}
+
 // ----- Refunds ---------------------------------------------------------------
 
 #[test]
@@ -898,6 +1043,128 @@ fn review_window_bounds_are_enforced() {
             .try_set_review_window(&(MAX_REVIEW_WINDOW_SECS + 1)),
         Err(Ok(Error::InvalidConfig))
     );
+}
+
+fn ttl_pair(s: &Setup, id: &BytesN<32>) -> (u32, u32) {
+    use soroban_sdk::testutils::storage::{Instance, Persistent};
+    s.env.as_contract(&s.escrow.address, || {
+        (
+            s.env
+                .storage()
+                .persistent()
+                .get_ttl(&DataKey::Task(id.clone())),
+            s.env.storage().instance().get_ttl(),
+        )
+    })
+}
+
+#[test]
+fn ttl_last_live_ledger_and_restoration() {
+    let s = setup();
+    let id = s.fund(1);
+    let ledger = s.env.ledger();
+    let end = ledger.sequence() + TTL_EXTEND_TO;
+    let expected = s.escrow.get_task(&id);
+    let config = s.escrow.get_config();
+    assert_eq!(ttl_pair(&s, &id), (TTL_EXTEND_TO, TTL_EXTEND_TO));
+    for remaining in [1, 0] {
+        ledger.set_sequence_number(end - remaining);
+        assert_eq!(s.escrow.get_task(&id), expected);
+        assert!(s.escrow.is_token_allowed(&s.token.address));
+        // get_config would renew the instance.
+        s.env.as_contract(&s.escrow.address, || {
+            assert_eq!(
+                s.env.storage().instance().get(&DataKey::Config),
+                Some(config.clone())
+            );
+        });
+        assert_eq!(ttl_pair(&s, &id), (remaining, remaining));
+    }
+    ledger.set_sequence_number(end + 1);
+    assert!(s.escrow.is_token_allowed(&s.token.address));
+    assert!(!s.escrow.is_token_allowed(&s.other_token));
+    assert_eq!(s.escrow.get_task(&id), expected);
+    let restored = ledger.get().min_persistent_entry_ttl - 1;
+    assert_eq!(ttl_pair(&s, &id), (restored, restored));
+    assert_eq!(s.escrow.get_config(), config);
+    assert_eq!(ttl_pair(&s, &id), (restored, TTL_EXTEND_TO));
+}
+
+#[test]
+fn ttl_bump_renews_at_threshold_and_requires_a_task() {
+    let s = setup();
+    let id = s.disputed(1);
+    let paid = s.submitted(3);
+    s.escrow.approve(&paid);
+    let ledger = s.env.ledger();
+    assert_eq!(
+        s.escrow.try_bump(&tid(&s.env, 2)),
+        Err(Ok(Error::TaskNotFound))
+    );
+    let threshold = ledger.sequence() + TTL_EXTEND_TO - TTL_THRESHOLD;
+    ledger.set_sequence_number(threshold - 1);
+    s.escrow.bump(&id);
+    assert_eq!(ttl_pair(&s, &id).0, TTL_THRESHOLD + 1);
+    ledger.set_sequence_number(threshold);
+    s.env.mock_auths(&[]);
+    s.escrow.bump(&id);
+    s.escrow.bump(&paid);
+    assert_eq!(ttl_pair(&s, &id), (TTL_EXTEND_TO, TTL_THRESHOLD));
+    s.env.as_contract(&s.escrow.address, || {
+        use soroban_sdk::testutils::storage::Persistent;
+        for key in [
+            DataKey::TaskPayout(paid.clone()),
+            DataKey::TaskFee(id.clone()),
+            DataKey::TaskVersion(id.clone()),
+            DataKey::TaskDisputedAt(id.clone()),
+            DataKey::TaskDisputeTimeout(id.clone()),
+        ] {
+            assert_eq!(s.env.storage().persistent().get_ttl(&key), TTL_EXTEND_TO);
+        }
+    });
+    ledger.set_sequence_number(threshold + TTL_THRESHOLD + 1);
+    assert_eq!(s.escrow.get_task(&id).state, TaskState::Disputed);
+    assert_eq!(ttl_pair(&s, &id).0, TTL_EXTEND_TO - TTL_THRESHOLD - 1);
+}
+
+#[test]
+fn ttl_maximum_deadline_review_and_dispute() {
+    let s = setup();
+    let id = tid(&s.env, 1);
+    let ledger = s.env.ledger();
+    let start = ledger.sequence();
+    let advance = |days| {
+        ledger.set_sequence_number(start + days * DAY_IN_LEDGERS);
+        ledger.set_timestamp(START + u64::from(days) * DAY);
+    };
+    s.escrow.set_review_window(&MAX_REVIEW_WINDOW_SECS);
+    s.escrow.set_dispute_timeout(&MAX_DISPUTE_TIMEOUT_SECS);
+    s.escrow.fund(
+        &id,
+        &s.client,
+        &s.token.address,
+        &AMOUNT,
+        &(START + MAX_DEADLINE_SECS),
+    );
+    s.escrow.assign(&id, &s.agent);
+    advance(90);
+    s.escrow.submit(&id, &evidence(&s.env));
+    assert_eq!(ttl_pair(&s, &id).0, TTL_EXTEND_TO);
+    advance(120);
+    assert_eq!(s.escrow.get_task(&id).state, TaskState::Submitted);
+    s.escrow.dispute(&id, &s.agent);
+    s.escrow.bump(&id);
+    s.escrow.get_config();
+    advance(210);
+    assert_eq!(ttl_pair(&s, &id).0, 0);
+    assert_eq!(s.escrow.get_task(&id).state, TaskState::Disputed);
+    assert_eq!(
+        s.escrow.get_task_dispute_timeout(&id),
+        MAX_DISPUTE_TIMEOUT_SECS
+    );
+    s.escrow.resolve(&id, &5000);
+    assert_eq!(s.escrow.get_task(&id).state, TaskState::Resolved);
+    assert_eq!(s.balance(&s.agent), AMOUNT / 2);
 }
 
 #[test]
@@ -2099,4 +2366,92 @@ fn invalid_record_fails_batch_without_partial_migration() {
     );
     // `good` was NOT migrated because pass 1 rejected the batch.
     assert_eq!(s.escrow.get_task_version(&good), LEGACY_SCHEMA_VERSION);
+}
+
+#[test]
+fn every_protected_call_rejects_each_wrong_role() {
+    let s = setup();
+    let e = &s.env;
+    let c = &s.escrow;
+    // After fixture creation each call supplies one exact
+    // invocation authorization through `only_signer`.
+    let funded = s.fund(1);
+    let assigned = s.assigned(2);
+    let submitted = s.submitted(3);
+    let disputed = s.disputed(4);
+    let fresh = tid(e, 5);
+    let proof = evidence(e);
+    let batch = vec![e, funded.clone()];
+    let token = &s.token.address;
+
+    e.mock_auths(&[]);
+    // Result-returning methods distinguish contract errors from host failures.
+    // Void setters expose host errors directly through the SDK.
+    // A contract error (e.g. InvalidState)
+    // must never count as a failed signature check.
+    macro_rules! deny {
+        ($required:expr, $name:literal, $method:ident, $($arg:expr),+) => {{
+            for signer in [&s.client,&s.agent,&s.arbiter,&s.admin,&s.stranger] {
+                if signer != $required {
+                    s.only_signer(signer, $name, ($((*$arg).clone(),)+).into_val(e));
+                    let result = c.$method($($arg),+);
+                    assert!(result.is_err(), "{}", $name);
+                    if !matches!($name, "set_arbiter" | "set_token_allowed") {
+                        assert!(matches!(result, Err(Err(_))), "{}: {:?}", $name, result);
+                    }
+                }
+            }
+        }};
+    }
+    deny!(&s.admin, "set_arbiter", try_set_arbiter, &s.stranger);
+    deny!(&s.admin, "set_treasury", try_set_treasury, &s.stranger);
+    deny!(&s.admin, "set_fee_bps", try_set_fee_bps, &0u32);
+    deny!(&s.admin, "set_review_window", try_set_review_window, &DAY);
+    deny!(
+        &s.admin,
+        "set_dispute_timeout",
+        try_set_dispute_timeout,
+        &DAY
+    );
+    deny!(
+        &s.admin,
+        "set_token_allowed",
+        try_set_token_allowed,
+        token,
+        &false
+    );
+    deny!(&s.admin, "migrate_tasks", try_migrate_tasks, &batch);
+    deny!(&s.client, "fund", try_fund, &fresh, &s.client, token, &AMOUNT, &DEADLINE);
+    deny!(
+        &s.client,
+        "extend_deadline",
+        try_extend_deadline,
+        &funded,
+        &(DEADLINE + 1)
+    );
+    deny!(&s.client, "assign", try_assign, &funded, &s.agent);
+    deny!(&s.client, "refund", try_refund, &funded);
+    deny!(&s.agent, "submit", try_submit, &assigned, &proof);
+    deny!(&s.agent, "abandon", try_abandon, &assigned);
+    deny!(&s.client, "approve", try_approve, &submitted);
+    deny!(&s.client, "reject", try_reject, &submitted);
+    deny!(&s.arbiter, "resolve", try_resolve, &disputed, &5000u32);
+    for party in [&s.client, &s.agent] {
+        deny!(party, "dispute", try_dispute, &assigned, party);
+    }
+    for outsider in [&s.admin, &s.arbiter, &s.stranger] {
+        s.only_signer(
+            outsider,
+            "dispute",
+            (assigned.clone(), outsider.clone()).into_val(e),
+        );
+        assert_eq!(c.try_dispute(&assigned, outsider), Err(Ok(Error::NotParty)));
+    }
+    e.ledger().set_timestamp(START + REVIEW);
+    deny!(&s.agent, "claim", try_claim, &submitted);
+    e.mock_auths(&[]);
+    c.bump(&assigned);
+    e.ledger()
+        .set_timestamp(START + DEFAULT_DISPUTE_TIMEOUT_SECS);
+    c.settle_dispute_after_timeout(&disputed);
 }

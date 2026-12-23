@@ -12,11 +12,19 @@
 #        WITH_USDC=1 bash scripts/deploy-testnet.sh  (also allow Circle's testnet USDC)
 set -euo pipefail
 
+for tool in stellar node sha256sum; do
+  command -v "$tool" >/dev/null || { echo "missing required tool: $tool" >&2; exit 2; }
+done
+
 ROOT="$(cd "$(dirname "$0")/.." && pwd)"
 cd "$ROOT"
 NETWORK=testnet
 REVIEW_WINDOW="${REVIEW_WINDOW:-600}"
 WITH_USDC="${WITH_USDC:-0}"
+if ! [[ "$REVIEW_WINDOW" =~ ^[1-9][0-9]*$ ]]; then
+  echo "REVIEW_WINDOW must be a positive integer" >&2
+  exit 2
+fi
 # Circle's USDC issuer on Stellar testnet.
 USDC_ISSUER="${USDC_ISSUER:-GBBD47IF6LWK7P7MDEVSCWR7DPUWV3NY3DTQEVFL4NAT4AQH3ZLLFLA5}"
 # Build with a fixed Rust version so the deployed hash can be reproduced (CI

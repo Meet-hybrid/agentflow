@@ -72,6 +72,7 @@ describe("marketplace filters (#86)", () => {
 });
 
 import { profileState } from "../src/pages/AgentProfile.tsx";
+
 describe("agent profile states (#89)", () => {
   const data = { agent: {}, stats: {}, recentTasks: [] } as never;
   it("covers loading, error, empty and ready", () => {
@@ -118,6 +119,7 @@ describe("loading a template into the form (#92)", () => {
         },
         reward: { asset: "XLM", amount: "12.5" },
         deadlineLengthSeconds: 86_400,
+        variables: [],
         createdAt: "",
         updatedAt: "",
       },
@@ -128,6 +130,36 @@ describe("loading a template into the form (#92)", () => {
     expect(f.metrics).toEqual([{ id: "m1", column: "amount", op: "sum" }]);
     expect(f.amount).toBe("12.5");
     expect(f.deadline.getTime()).toBe(now + 86_400_000);
+  });
+
+  it("substitutes variables before filling the creation form", () => {
+    const f = templateToForm(
+      {
+        id: "t2",
+        title: "Sales for {{region}}",
+        description: "Sum {{amount}}",
+        acceptanceCriteria: "Region {{region}} is processed",
+        taskType: "csv-aggregate",
+        spec: {
+          type: "csv-aggregate",
+          version: 1,
+          csv: "region,amount\n{{region}},{{amount}}\n",
+          groupBy: "region",
+          metrics: [{ column: "amount", op: "sum" }],
+          decimals: 2,
+        },
+        reward: { asset: "XLM", amount: "{{reward}}" },
+        deadlineLengthSeconds: 86_400,
+        variables: ["amount", "region", "reward"],
+        createdAt: "",
+        updatedAt: "",
+      },
+      Date.UTC(2026, 11, 19, 12, 0, 0),
+      { region: "eu", amount: "10", reward: "2.5" },
+    );
+    expect(f.title).toBe("Sales for eu");
+    expect(f.csv).toContain("eu,10");
+    expect(f.amount).toBe("2.5");
   });
 
   describe("draft creation wizard (#130)", () => {
@@ -153,7 +185,13 @@ describe("loading a template into the form (#92)", () => {
       expect(validateCreationStep(0, values, now)).toEqual([]);
       expect(validateCreationStep(1, values, now)).toEqual([]);
       expect(validateCreationStep(2, values, now)).toEqual([]);
-      expect(validateCreationStep(2, { ...values, reward: { ...values.reward, amount: "1.12345678" } }, now)).toHaveLength(1);
+      expect(
+        validateCreationStep(
+          2,
+          { ...values, reward: { ...values.reward, amount: "1.12345678" } },
+          now,
+        ),
+      ).toHaveLength(1);
     });
 
     it("builds save, resume, conflict-reload, and funding handoff routes", () => {

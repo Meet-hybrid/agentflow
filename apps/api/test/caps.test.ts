@@ -1,5 +1,5 @@
-import { afterEach, beforeEach, describe, expect, it } from "vitest";
 import { StrKey } from "@stellar/stellar-sdk";
+import { afterEach, beforeEach, describe, expect, it } from "vitest";
 import { call, type Harness, setup, signIn, taskBody } from "./helpers.ts";
 
 let h: Harness;
@@ -46,9 +46,12 @@ describe("client reward spending caps (#146)", () => {
     expect((await setCap("XLM", "daily", "0")).status).toBe(200);
     expect((await setCap("XLM", "daily", "0.5")).status).toBe(200);
     const listed = await call(h, "GET", "/spending-caps", client);
-    expect(listed.body.find((item: { asset: string; period: string }) =>
-      item.asset === "XLM" && item.period === "daily",
-    )).toMatchObject({ cap: "0.5", usage: "0", remaining: "0.5" });
+    expect(
+      listed.body.find(
+        (item: { asset: string; period: string }) =>
+          item.asset === "XLM" && item.period === "daily",
+      ),
+    ).toMatchObject({ cap: "0.5", usage: "0", remaining: "0.5" });
     expect((await call(h, "DELETE", "/spending-caps/XLM/daily", client)).status).toBe(200);
     expect((await setCap("XLM", "daily", "1.00000001")).status).toBe(400);
   });

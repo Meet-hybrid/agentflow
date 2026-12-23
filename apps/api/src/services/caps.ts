@@ -1,9 +1,9 @@
 import { capAmount, spendingCapPeriod } from "@agentflow/shared";
 import { fromBaseUnits, toBaseUnits } from "@agentflow/stellar";
+import type { UserPrincipal } from "../auth.ts";
 import type { Config } from "../config.ts";
 import { type Db, type Tx, withTx } from "../db/pool.ts";
 import { badRequest, conflict } from "../errors.ts";
-import type { UserPrincipal } from "../auth.ts";
 
 type Period = "daily" | "weekly" | "total";
 const periods: Period[] = ["daily", "weekly", "total"];
@@ -23,10 +23,7 @@ function amountUnits(amount: string, decimals: number) {
 }
 
 async function lockBudget(tx: Tx, clientId: string, assetCode: string) {
-  await tx.query("select pg_advisory_xact_lock(hashtext($1), hashtext($2))", [
-    clientId,
-    assetCode,
-  ]);
+  await tx.query("select pg_advisory_xact_lock(hashtext($1), hashtext($2))", [clientId, assetCode]);
 }
 
 async function usage(tx: Db | Tx, clientId: string, assetCode: string) {
@@ -79,7 +76,10 @@ export async function listSpendingCaps(db: Db | Tx, config: Config, user: UserPr
         period,
         cap: limit === null ? null : fromBaseUnits(limit, item.decimals),
         usage: fromBaseUnits(current, item.decimals),
-        remaining: limit === null ? null : fromBaseUnits(limit > current ? limit - current : 0n, item.decimals),
+        remaining:
+          limit === null
+            ? null
+            : fromBaseUnits(limit > current ? limit - current : 0n, item.decimals),
       });
     }
   }
@@ -114,9 +114,10 @@ export async function projectSpending(
       cap: limit === undefined ? null : fromBaseUnits(limit, item.decimals),
       usage: fromBaseUnits(current, item.decimals),
       projected: fromBaseUnits(projected, item.decimals),
-      remaining: limit === undefined
-        ? null
-        : fromBaseUnits(limit > current ? limit - current : 0n, item.decimals),
+      remaining:
+        limit === undefined
+          ? null
+          : fromBaseUnits(limit > current ? limit - current : 0n, item.decimals),
       allowed: limit === undefined || projected <= limit,
     };
   });
@@ -172,11 +173,16 @@ export async function removeSpendingCap(
   });
 }
 
-export async function assertCanFund(tx: Tx, config: Config, clientId: string, task: {
-  id: string;
-  asset_code: string;
-  amount: string;
-}) {
+export async function assertCanFund(
+  tx: Tx,
+  config: Config,
+  clientId: string,
+  task: {
+    id: string;
+    asset_code: string;
+    amount: string;
+  },
+) {
   await lockBudget(tx, clientId, task.asset_code);
   const active = await tx.query(
     `select 1 from chain_ops where task_id = $1 and action = 'fund'

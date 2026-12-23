@@ -67,6 +67,37 @@ export function marketplaceQuery(f: MarketplaceFilters): URLSearchParams {
   return q;
 }
 
+const ENTITIES: Record<string, string> = {
+  "&amp;": "&",
+  "&lt;": "<",
+  "&gt;": ">",
+  "&quot;": '"',
+  "&#39;": "'",
+};
+
+/** The API's escaped text and match marks, shown as text so no task can inject markup. */
+export function searchSnippetParts(html: string): { text: string; match: boolean }[] {
+  let match = false;
+  const parts: { text: string; match: boolean }[] = [];
+  for (const piece of html.split(/(<mark>|<\/mark>)/)) {
+    if (piece === "<mark>") match = true;
+    else if (piece === "</mark>") match = false;
+    else if (piece)
+      parts.push({
+        text: piece.replace(/&(?:amp|lt|gt|quot|#39);/g, (entity) => ENTITIES[entity] ?? entity),
+        match,
+      });
+  }
+  return parts;
+}
+
+function SearchSnippet({ html }: { html: string }) {
+  return searchSnippetParts(html).map((part, i) => {
+    const key = `${i}-${part.text}`;
+    return part.match ? <mark key={key}>{part.text}</mark> : <span key={key}>{part.text}</span>;
+  });
+}
+
 export function Marketplace() {
   const [params, setParams] = useSearchParams();
   const filters = parseMarketplaceFilters(params);
@@ -184,20 +215,29 @@ export function Marketplace() {
       {loading && <Loading what="Loading tasks" />}
       {error && <ErrorBox message={error} />}
       {data && data.length === 0 && <Empty>No tasks match these filters yet.</Empty>}
-      <ul className="cards">
+      {/* Live region announces result count on filter change. */}
+      <p className="sr-only" role="status" aria-live="polite" aria-atomic="true">
+        {loading
+          ? "Loading tasks…"
+          : data
+            ? `${data.length} task${data.length === 1 ? "" : "s"} match these filters`
+            : ""}
+      </p>
+      <ul className="cards" aria-label="Tasks">
         {data?.map((t) => (
           <li key={t.id} className="card">
             <div className="card-head">
               <Link to={`/tasks/${t.id}`}>{t.title}</Link>
-              <StatusBadge status={t.status} />
+              <span>
+                {t.isPrivate && <span className="badge">Private</span>}{" "}
+                <StatusBadge status={t.status} />
+              </span>
             </div>
             <p className="muted clamp">{t.description}</p>
             {t.searchSnippet && (
-              <p
-                className="muted"
-                aria-label="Search result snippet"
-                dangerouslySetInnerHTML={{ __html: t.searchSnippet }}
-              />
+              <p className="muted">
+                Match: <SearchSnippet html={t.searchSnippet} />
+              </p>
             )}
             <dl className="meta">
               <div>

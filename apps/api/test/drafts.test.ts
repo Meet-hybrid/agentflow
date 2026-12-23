@@ -44,6 +44,53 @@ describe("editable task drafts (#130)", () => {
     ).toBe(0);
   });
 
+  it("keeps the run-time limit and visibility when other fields are edited", async () => {
+    const created = await call(
+      h,
+      "POST",
+      "/tasks",
+      owner,
+      taskBody({ constraints: { maxDurationSeconds: 120 }, isPrivate: true }),
+    );
+    const saved = await call(h, "PATCH", `/tasks/${created.body.id}`, owner, {
+      updatedAt: created.body.updatedAt,
+      title: "Only the title changed",
+      isPrivate: false,
+    });
+    expect(saved.status).toBe(200);
+    expect(saved.body.constraints.maxDurationSeconds).toBe(120);
+    const { rows } = await h.db.query("select is_private from tasks where id=$1", [
+      created.body.id,
+    ]);
+    expect(rows[0].is_private).toBe(true);
+  });
+
+  it("removes hidden tests with an empty list, also when the task type changes", async () => {
+    const spec = {
+      type: "js-function",
+      version: 1,
+      functionName: "solve",
+      prompt: "Return the input.",
+      tests: [{ args: [1], expected: 1 }],
+    };
+    const created = await call(
+      h,
+      "POST",
+      "/tasks",
+      owner,
+      taskBody({ spec, hiddenTests: [{ args: [2], expected: 2 }] }),
+    );
+    expect(created.status).toBe(201);
+    const saved = await call(h, "PATCH", `/tasks/${created.body.id}`, owner, {
+      updatedAt: created.body.updatedAt,
+      spec: taskBody().spec,
+      hiddenTests: [],
+    });
+    expect(saved.status).toBe(200);
+    expect(saved.body.taskType).toBe("csv-aggregate");
+    expect(saved.body.hiddenTests).toBeUndefined();
+  });
+
   it("validates the full merged draft and never partially writes invalid fields", async () => {
     const original = await call(h, "GET", `/tasks/${taskId}`, owner);
     const invalid = await call(h, "PATCH", `/tasks/${taskId}`, owner, {
@@ -52,9 +99,7 @@ describe("editable task drafts (#130)", () => {
       reward: { asset: "XLM", amount: "1.00000001" },
     });
     expect(invalid.status).toBe(400);
-    expect((await call(h, "GET", `/tasks/${taskId}`, owner)).body.title).toBe(
-      original.body.title,
-    );
+    expect((await call(h, "GET", `/tasks/${taskId}`, owner)).body.title).toBe(original.body.title);
   });
 
   it("protects draft reads and updates by owner and draft state", async () => {

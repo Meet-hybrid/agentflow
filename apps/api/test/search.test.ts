@@ -9,8 +9,20 @@ beforeAll(async () => {
   h = await setup();
   client = await signIn(h);
   const rows = [
-    ["phrase", "open", "A rare cobalt phrase appears here.", "csv-aggregate", "criteria search text"],
-    ["word", "open", "Cobalt appears in a different context.", "csv-aggregate", "Violet requirements apply."],
+    [
+      "phrase",
+      "open",
+      "A rare cobalt phrase appears here.",
+      "csv-aggregate",
+      "criteria search text",
+    ],
+    [
+      "word",
+      "open",
+      "Cobalt appears in a different context.",
+      "csv-aggregate",
+      "Violet requirements apply.",
+    ],
     ["draft", "draft", "Private cobalt draft.", "csv-aggregate", "Private criterion."],
     ["prompt", "open", "Prompt search target.", "js-function", "Prompt task criteria."],
   ] as const;
@@ -35,16 +47,15 @@ beforeAll(async () => {
     ids[key] = created.body.id;
     await h.db.query("update tasks set status=$2 where id=$1", [created.body.id, status]);
   }
-  await h.db.query(
-    "update tasks set description=$2 where id=$1",
-    [ids.phrase, '<img src=x onerror="alert(1)"> rare cobalt safe result.'],
-  );
+  await h.db.query("update tasks set description=$2 where id=$1", [
+    ids.phrase,
+    '<img src=x onerror="alert(1)"> rare cobalt safe result.',
+  ]);
 });
 
 afterAll(() => h.close());
 
-const search = (query: string, token?: string) =>
-  call(h, "GET", `/tasks?${query}`, token);
+const search = (query: string, token?: string) => call(h, "GET", `/tasks?${query}`, token);
 
 describe("ranked task search (#129)", () => {
   it("finds text in task fields and the js-function prompt with safe snippets", async () => {
