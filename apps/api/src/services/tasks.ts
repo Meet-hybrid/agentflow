@@ -1,4 +1,4 @@
-import { randomBytes } from "node:crypto";
+import { randomBytes, randomUUID } from "node:crypto";
 import {
   applyOffchain,
   type CreateTaskRequest,
@@ -7,11 +7,13 @@ import {
   hashJson,
   type JsFunctionSpec,
   jsHiddenTestsSchema,
+  type NotificationType,
   OUTPUT_SCHEMAS,
   type Role,
   runCsvAggregate,
   submissionDigest,
   type submissionRequest,
+  type TaskSort,
   type TaskStatus,
   type TaskType,
   type taskListQuery,
@@ -23,12 +25,16 @@ import type { AgentPrincipal, Principal, UserPrincipal } from "../auth.ts";
 import type { Config } from "../config.ts";
 import { type Db, isUniqueViolation, type Tx, withTx } from "../db/pool.ts";
 import { badRequest, conflict, forbidden, notFound } from "../errors.ts";
+import { canViewTask as canViewPrivateTask, insertInvitesTx } from "./invites.ts";
+import { getActiveTeamRole, requireActiveTeamRole } from "./teams.ts";
+import { enqueueWebhookDeliveries } from "./webhooks.ts";
 
 export interface TaskRow {
   id: string;
   onchain_id: string;
   client_id: string;
   client_address: string;
+  team_id: string | null;
   title: string;
   description: string;
   acceptance_criteria: string;
@@ -45,16 +51,23 @@ export interface TaskRow {
   status: TaskStatus;
   assigned_agent_id: string | null;
   assigned_agent_name: string | null;
+  assigned_agent_operator_id: string | null;
   payee_address: string | null;
   rejections: number;
   review_window_seconds: number | null;
   submitted_at: Date | null;
+  is_private: boolean;
+  latest_revision?: number | null;
+  revision_count?: number;
   created_at: Date;
   updated_at: Date;
 }
 
 export const TASK_SELECT = `
-  select t.*, u.stellar_address as client_address, a.name as assigned_agent_name
+  select t.*, u.stellar_address as client_address, a.name as assigned_agent_name,
+         a.operator_id as assigned_agent_operator_id,
+         (select max(s.revision)::int from submissions s where s.task_id = t.id) as latest_revision,
+         (select count(*)::int from submissions s where s.task_id = t.id) as revision_count
   from tasks t
   join users u on u.id = t.client_id
   left join agents a on a.id = t.assigned_agent_id`;
@@ -100,6 +113,7 @@ export function taskView(
     deadline: row.deadline.toISOString(),
     constraints: { maxDurationSeconds: row.max_duration_seconds },
     client: { id: row.client_id, address: row.client_address },
+    teamId: row.team_id,
     assignedAgent: row.assigned_agent_id
       ? {
           id: row.assigned_agent_id,
@@ -110,6 +124,9 @@ export function taskView(
     rejections: row.rejections,
     reviewWindowSeconds: row.review_window_seconds,
     submittedAt: row.submitted_at?.toISOString() ?? null,
+    isPrivate: row.is_private,
+    latestRevision: row.latest_revision ?? null,
+    revisionCount: row.revision_count ?? 0,
     escrow: { contractId: config.ESCROW_CONTRACT_ID, network: config.STELLAR_NETWORK_PASSPHRASE },
     createdAt: row.created_at.toISOString(),
     updatedAt: row.updated_at.toISOString(),
@@ -127,9 +144,9 @@ export async function recordEvent(
     detail?: Record<string, unknown>;
   },
 ) {
-  await q.query(
+  const { rows } = await q.query<{ id: string }>(
     `insert into task_events (task_id, actor_type, actor_id, action, from_status, to_status, detail)
-     values ($1, $2, $3, $4, $5, $6, $7)`,
+     values ($1, $2, $3, $4, $5, $6, $7) returning id`,
     [
       e.taskId,
       e.actor.type,
@@ -140,6 +157,16 @@ export async function recordEvent(
       e.detail ?? {},
     ],
   );
+  const eventId = rows[0]?.id;
+  if (eventId) {
+    await q.query("select pg_notify($1, $2)", [
+      "task_changes",
+      JSON.stringify({ taskId: e.taskId, eventId, action: e.action }),
+    ]);
+    if (e.to && e.to !== e.from) {
+      await enqueueWebhookDeliveries(q, e.taskId, eventId, e.from ?? null, e.to, e.action);
+    }
+  }
 }
 
 export async function lockTask(tx: Tx, taskId: string): Promise<TaskRow> {
@@ -161,6 +188,7 @@ export function roleOn(config: Config, task: TaskRow, who: Principal): Role | nu
   if (who.kind === "agent") return task.assigned_agent_id === who.id ? "agent" : null;
   // A client is never the arbiter of their own task, even if the addresses match.
   if (who.id === task.client_id) return "client";
+  if (task.assigned_agent_operator_id === who.id) return "agent";
   if (who.address === config.ARBITER_ADDRESS) return "arbiter";
   return null;
 }
@@ -172,6 +200,7 @@ export async function createTask(
   config: Config,
   user: UserPrincipal,
   req: CreateTaskRequest,
+  taskId: string = randomUUID(),
 ) {
   const asset = assetFor(config, req.reward.asset);
   const amount = toBaseUnits(req.reward.amount, asset.decimals);
@@ -193,17 +222,22 @@ export async function createTask(
     }
   }
 
+  if (req.teamId) {
+    await requireActiveTeamRole(db, req.teamId, user.id);
+  }
+
   const onchainId = randomBytes(32).toString("hex");
   const specSha256 = await hashJson(req.spec);
   return withTx(db, async (tx) => {
     const { rows } = await tx.query<{ id: string }>(
-      `insert into tasks (onchain_id, client_id, title, description, acceptance_criteria, task_type,
+      `insert into tasks (id,onchain_id, client_id, team_id, title, description, acceptance_criteria, task_type,
          spec, hidden_tests, spec_sha256, asset_code, asset_contract, amount, deadline,
-         max_duration_seconds, status)
-       values ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,'draft') returning id`,
+         max_duration_seconds, status, is_private)
+       values ($17,$1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,$15,'draft',$16) returning id`,
       [
         onchainId,
         user.id,
+        req.teamId ?? null,
         req.title,
         req.description,
         req.acceptanceCriteria,
@@ -218,6 +252,8 @@ export async function createTask(
         amount.toString(),
         deadline,
         req.constraints.maxDurationSeconds,
+        req.isPrivate,
+        taskId,
       ],
     );
     const id = (rows[0] as { id: string }).id;
@@ -226,10 +262,24 @@ export async function createTask(
       actor: { type: "user", id: user.id },
       action: "create",
       to: "draft",
+      detail: req.isPrivate ? { isPrivate: true } : {},
     });
-    return getTask(tx, id);
+    const created = await getTask(tx, id);
+    if (req.invitedAddresses?.length) {
+      await insertInvitesTx(tx, created, user, req.invitedAddresses);
+    }
+    return created;
   });
 }
+
+const TASK_ORDER: Record<TaskSort, string> = {
+  newest: "t.created_at desc",
+  oldest: "t.created_at asc",
+  reward_desc: "t.amount desc",
+  reward_asc: "t.amount asc",
+  deadline_asc: "t.deadline asc",
+  deadline_desc: "t.deadline desc",
+};
 
 export async function listTasks(
   db: Db,
@@ -245,15 +295,50 @@ export async function listTasks(
   };
   if (q.mine === "client") {
     if (who?.kind !== "user") throw forbidden("sign in as a client to list your tasks");
-    where.push(`t.client_id = ${arg(who.id)}`);
+    const uid = arg(who.id);
+    where.push(
+      `(t.client_id = ${uid} or t.team_id in (select team_id from team_members where user_id = ${uid} and status = 'active'))`,
+    );
   } else if (q.mine === "agent") {
     if (who?.kind !== "agent") throw forbidden("authenticate as an agent to list its tasks");
     where.push(`t.assigned_agent_id = ${arg(who.id)}`);
   } else {
-    // Drafts are private to their client.
-    where.push(
-      `(t.status <> 'draft' ${who?.kind === "user" ? `or t.client_id = ${arg(who.id)}` : ""})`,
-    );
+    // Drafts are private to their client (or active team members).
+    if (who?.kind === "user") {
+      const uid = arg(who.id);
+      where.push(
+        `(t.status <> 'draft' or t.client_id = ${uid} or t.team_id in (select team_id from team_members where user_id = ${uid} and status = 'active'))`,
+      );
+    } else {
+      where.push("t.status <> 'draft'");
+    }
+    // Private tasks are visible only to the client, invited agents, assigned agent/operator, and arbiter.
+    if (!who) {
+      where.push("t.is_private = false");
+    } else if (who.kind === "user") {
+      if (who.address !== config.ARBITER_ADDRESS) {
+        const uid = arg(who.id);
+        const uaddr = arg(who.address);
+        where.push(
+          `(t.is_private = false or t.client_id = ${uid} or a.operator_id = ${uid} or exists (
+            select 1 from task_invitations ti
+            where ti.task_id = t.id and ti.status <> 'revoked'
+              and (ti.agent_address = ${uaddr} or exists (
+                select 1 from agents ag where ag.operator_id = ${uid} and ag.payout_address = ti.agent_address
+              ))
+          ))`,
+        );
+      }
+    } else {
+      const aid = arg(who.id);
+      const paddr = arg(who.payoutAddress);
+      where.push(
+        `(t.is_private = false or t.assigned_agent_id = ${aid} or exists (
+          select 1 from task_invitations ti
+          where ti.task_id = t.id and ti.agent_address = ${paddr} and ti.status <> 'revoked'
+        ))`,
+      );
+    }
   }
   if (q.status?.length) where.push(`t.status = any(${arg(q.status)})`);
   if (q.taskType) where.push(`t.task_type = ${arg(q.taskType)}`);
@@ -265,17 +350,30 @@ export async function listTasks(
     if (q.maxReward)
       where.push(`t.amount <= ${arg(toBaseUnits(q.maxReward, asset.decimals).toString())}`);
   }
+  // The id tiebreaker keeps the order stable when the sort keys are equal.
+  const order = [...(q.sort ?? (["newest"] as const)).map((s) => TASK_ORDER[s]), "t.id asc"];
   const { rows } = await db.query<TaskRow>(
-    `${TASK_SELECT} where ${where.join(" and ")} order by t.created_at desc limit ${arg(q.limit)}`,
+    `${TASK_SELECT} where ${where.join(" and ")} order by ${order.join(", ")} limit ${arg(q.limit)}`,
     args,
   );
   return rows.map((r) => taskView(config, r, { includeSpec: false }));
 }
 
+export async function canViewTask(db: Db | Tx, task: TaskRow, who: Principal | null) {
+  if (task.status !== "draft") return true;
+  if (who?.kind !== "user") return false;
+  if (task.team_id) return (await getActiveTeamRole(db, task.team_id, who.id)) !== null;
+  return who.id === task.client_id;
+}
+
 export async function cancelDraft(db: Db, user: UserPrincipal, taskId: string) {
   return withTx(db, async (tx) => {
     const task = await lockTask(tx, taskId);
-    if (task.client_id !== user.id) throw forbidden("only the client can cancel this task");
+    if (task.team_id) {
+      await requireActiveTeamRole(tx, task.team_id, user.id, ["owner", "admin"]);
+    } else if (task.client_id !== user.id) {
+      throw forbidden("only the client can cancel this task");
+    }
     const inflight = await tx.query(
       "select 1 from chain_ops where task_id = $1 and status = 'submitted'",
       [taskId],
@@ -323,6 +421,15 @@ export async function apply(db: Db, agent: AgentPrincipal, taskId: string, messa
   const existing = await selectExisting();
   if (existing.rows[0]) return existing.rows[0];
   const task = await getTask(db, taskId);
+  if (task.is_private) {
+    const invited = await db.query(
+      `select 1 from task_invitations
+       where task_id = $1 and agent_address = $2 and status in ('pending', 'accepted')
+       limit 1`,
+      [taskId, agent.payoutAddress],
+    );
+    if (!invited.rowCount) throw notFound("task");
+  }
   if (task.status !== "open") throw conflict("INVALID_STATE", `task is ${task.status}, not open`);
   if (!agent.capabilities.some((c) => c.taskType === task.task_type)) {
     throw forbidden(`agent has no ${task.task_type} capability`);
@@ -330,22 +437,30 @@ export async function apply(db: Db, agent: AgentPrincipal, taskId: string, messa
   if (task.client_id === agent.operatorId)
     throw forbidden("an operator cannot apply to their own task");
   try {
-    const { rows } = await db.query(
-      `insert into applications (task_id, agent_id, message) values ($1, $2, $3)
+    return await withTx(db, async (tx) => {
+      const { rows } = await tx.query(
+        `insert into applications (task_id, agent_id, message) values ($1, $2, $3)
        returning id, task_id, agent_id, message, status, created_at`,
-      [taskId, agent.id, message],
-    );
-    await recordEvent(db, { taskId, actor: { type: "agent", id: agent.id }, action: "apply" });
-    return rows[0];
+        [taskId, agent.id, message],
+      );
+      await recordEvent(tx, { taskId, actor: { type: "agent", id: agent.id }, action: "apply" });
+      await notify(tx, taskId, "application", rows[0].id, [task.client_id], agent.operatorId);
+      return rows[0];
+    });
   } catch (e) {
     if (isUniqueViolation(e)) return (await selectExisting()).rows[0];
     throw e;
   }
 }
 
-export async function listApplications(db: Db, who: Principal, taskId: string) {
+export async function listApplications(db: Db, config: Config, who: Principal, taskId: string) {
   const task = await getTask(db, taskId);
-  const isClient = who.kind === "user" && who.id === task.client_id;
+  if (!(await canViewPrivateTask(db, config, task, who))) throw notFound("task");
+  let isClient = who.kind === "user" && who.id === task.client_id;
+  if (!isClient && who.kind === "user" && task.team_id) {
+    const teamRole = await getActiveTeamRole(db, task.team_id, who.id);
+    isClient = teamRole === "owner" || teamRole === "admin";
+  }
   const { rows } = await db.query(
     `select ap.id, ap.agent_id, ag.name as agent_name, ag.payout_address, ag.description as agent_description,
             ap.message, ap.status, ap.created_at
@@ -474,6 +589,22 @@ export async function createSubmission(
       [taskId],
     );
     const attempt = (prev[0]?.attempt ?? 0) + 1;
+    const revision = attempt;
+    let runId: string | null = null;
+    if (req.runId !== undefined) {
+      const { rows: runRows } = await tx.query<{ id: string }>(
+        "select id::text from agent_runs where id = $1 and task_id = $2 and agent_id = $3",
+        [String(req.runId), taskId, agent.id],
+      );
+      if (!runRows[0]) throw badRequest("runId must belong to this task and agent");
+      runId = runRows[0].id;
+    } else {
+      const { rows: runRows } = await tx.query<{ id: string }>(
+        "select id::text from agent_runs where task_id = $1 and agent_id = $2 order by id desc limit 1",
+        [taskId, agent.id],
+      );
+      runId = runRows[0]?.id ?? null;
+    }
     const digest = await submissionDigest({
       taskId,
       attempt,
@@ -486,13 +617,15 @@ export async function createSubmission(
       [taskId],
     );
     const { rows } = await tx.query(
-      `insert into submissions (task_id, agent_id, attempt, idempotency_key, output, evidence,
+      `insert into submissions (task_id, agent_id, attempt, revision, run_id, idempotency_key, output, evidence,
          output_sha256, digest, verification)
-       values ($1,$2,$3,$4,$5,$6,$7,$8,$9) returning *`,
+       values ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11) returning *`,
       [
         taskId,
         agent.id,
         attempt,
+        revision,
+        runId,
         req.idempotencyKey,
         output,
         // The stored evidence always names the attached artifacts' hashes,
@@ -514,7 +647,7 @@ export async function createSubmission(
       taskId,
       actor: { type: "agent", id: agent.id },
       action: "submission_received",
-      detail: { attempt, matches: verification.matches, artifactSha256: hashes },
+      detail: { attempt, revision, runId, matches: verification.matches, artifactSha256: hashes },
     });
     return rows[0];
   });
@@ -622,63 +755,338 @@ async function verify(task: TaskRow, output: unknown, outputSha256: string) {
   }
 }
 
+// ----- Task Messages -----------------------------------------------------------
+
+export async function taskMessageAccess(db: Db, config: Config, who: Principal, taskId: string) {
+  const task = await getTask(db, taskId);
+  if (!task.assigned_agent_id || ["cancelled", "refunded"].includes(task.status))
+    throw notFound("task thread");
+  const role = roleOn(config, task, who);
+  if (role === "arbiter" && task.status !== "disputed") throw notFound("task thread");
+  if (role !== "client" && role !== "agent" && role !== "arbiter") throw notFound("task thread");
+  return { task, role };
+}
+
+export async function listTaskMessages(
+  db: Db,
+  config: Config,
+  who: Principal,
+  taskId: string,
+  cursor: number | undefined,
+  limit: number,
+) {
+  await taskMessageAccess(db, config, who, taskId);
+  const where = ["task_id = $1"];
+  const args: unknown[] = [taskId];
+  if (cursor) {
+    args.push(cursor);
+    where.push(`id > $${args.length}`);
+  }
+  args.push(limit + 1);
+  const { rows } = await db.query(
+    `select id, author_role, author_name, body, created_at
+     from task_messages where ${where.join(" and ")}
+     order by id asc limit $${args.length}`,
+    args,
+  );
+  const hasMore = rows.length > limit;
+  const items = rows.slice(0, limit);
+  return {
+    items: items.map((m: Record<string, unknown>) => ({
+      id: m.id,
+      authorRole: m.author_role,
+      authorName: m.author_name,
+      body: m.body,
+      createdAt: (m.created_at as Date).toISOString(),
+    })),
+    nextCursor: hasMore ? String(items.at(-1)?.id ?? "") : null,
+  };
+}
+
+export async function postTaskMessage(
+  db: Db,
+  config: Config,
+  who: Principal,
+  taskId: string,
+  body: string,
+) {
+  return withTx(db, async (tx) => {
+    const task = await lockTask(tx, taskId);
+    if (!task.assigned_agent_id || ["cancelled", "refunded"].includes(task.status))
+      throw notFound("task thread");
+    const role = roleOn(config, task, who);
+    if (role === "arbiter" && task.status !== "disputed") throw notFound("task thread");
+    if (role !== "client" && role !== "agent" && role !== "arbiter") throw notFound("task thread");
+    const authorName =
+      role === "agent"
+        ? (task.assigned_agent_name ?? "Agent")
+        : role === "arbiter"
+          ? "Arbiter"
+          : "Client";
+    const { rows } = await tx.query<{ id: string; created_at: Date }>(
+      `insert into task_messages (task_id, author_role, author_id, author_name, body)
+       values ($1,$2,$3,$4,$5) returning id, created_at`,
+      [task.id, role, who.id, authorName, body],
+    );
+    const inserted = rows[0];
+    if (!inserted) throw conflict("MESSAGE_FAILED", "could not create task message");
+    await recordEvent(tx, {
+      taskId: task.id,
+      actor: who.kind === "agent" ? { type: "agent", id: who.id } : { type: "user", id: who.id },
+      action: "message_posted",
+      detail: { messageId: inserted.id },
+    });
+    return {
+      id: inserted.id,
+      authorRole: role,
+      authorName,
+      body,
+      createdAt: inserted.created_at.toISOString(),
+    };
+  });
+}
+
+// ----- Reviews -----------------------------------------------------------
+
+export async function createOrEditAgentReview(
+  db: Db,
+  who: UserPrincipal,
+  taskId: string,
+  rating: number,
+  feedback: string,
+  edit: boolean,
+) {
+  return withTx(db, async (tx) => {
+    const task = await lockTask(tx, taskId);
+    if (task.status !== "paid") throw conflict("INVALID_STATE", "reviews require a paid task");
+    if (task.client_id !== who.id) throw notFound("review");
+    if (!task.assigned_agent_id) throw conflict("INVALID_STATE", "task has no assigned agent");
+    if (edit) {
+      const { rows } = await tx.query(
+        `update agent_reviews set rating=$3, feedback=$4, updated_at=now()
+         where task_id=$1 and reviewer_id=$2 returning id, rating, feedback, reply, reply_at, created_at, updated_at`,
+        [taskId, who.id, rating, feedback],
+      );
+      if (!rows[0]) throw notFound("review");
+      await recordEvent(tx, {
+        taskId,
+        actor: { type: "user", id: who.id },
+        action: "review_updated",
+        detail: { rating },
+      });
+      return reviewView(rows[0] as Record<string, unknown>);
+    }
+    try {
+      const { rows } = await tx.query(
+        `insert into agent_reviews (task_id, agent_id, reviewer_id, rating, feedback)
+         values ($1,$2,$3,$4,$5)
+         returning id, rating, feedback, reply, reply_at, created_at, updated_at`,
+        [taskId, task.assigned_agent_id, who.id, rating, feedback],
+      );
+      await recordEvent(tx, {
+        taskId,
+        actor: { type: "user", id: who.id },
+        action: "review_created",
+        detail: { rating },
+      });
+      return reviewView(rows[0] as Record<string, unknown>);
+    } catch (e) {
+      if (isUniqueViolation(e, "agent_reviews_task_id_key"))
+        throw conflict("DUPLICATE_REVIEW", "a review already exists for this task");
+      throw e;
+    }
+  });
+}
+
+export async function replyToAgentReview(
+  db: Db,
+  config: Config,
+  who: Principal,
+  taskId: string,
+  reply: string,
+) {
+  return withTx(db, async (tx) => {
+    const task = await lockTask(tx, taskId);
+    if (task.status !== "paid") throw conflict("INVALID_STATE", "replies require a paid task");
+    const role = roleOn(config, task, who);
+    if (role !== "agent") throw notFound("review");
+    const { rows } = await tx.query(
+      `update agent_reviews set reply=$2, reply_at=now(), updated_at=now()
+       where task_id=$1 and reply is null
+       returning id, rating, feedback, reply, reply_at, created_at, updated_at`,
+      [taskId, reply],
+    );
+    if (!rows[0]) {
+      const { rows: existing } = await tx.query("select 1 from agent_reviews where task_id=$1", [
+        taskId,
+      ]);
+      if (!existing[0]) throw notFound("review");
+      throw conflict("DUPLICATE_REPLY", "this review already has a reply");
+    }
+    await recordEvent(tx, {
+      taskId,
+      actor: who.kind === "agent" ? { type: "agent", id: who.id } : { type: "user", id: who.id },
+      action: "review_replied",
+    });
+    return reviewView(rows[0] as Record<string, unknown>);
+  });
+}
+
+export async function getTaskReview(db: Db, taskId: string) {
+  const { rows } = await db.query(
+    "select id, rating, feedback, reply, reply_at, created_at, updated_at from agent_reviews where task_id=$1",
+    [taskId],
+  );
+  return rows[0] ? reviewView(rows[0] as Record<string, unknown>) : null;
+}
+
+export async function agentReputation(
+  db: Db,
+  agentId: string,
+  cursor: string | undefined,
+  limit: number,
+) {
+  const { rows: agents } = await db.query("select id from agents where id=$1", [agentId]);
+  if (!agents[0]) throw notFound("agent");
+  const args: unknown[] = [agentId];
+  let cursorSql = "";
+  if (cursor) {
+    args.push(cursor);
+    cursorSql = ` and id < $${args.length}::uuid`;
+  }
+  args.push(limit + 1);
+  const { rows } = await db.query(
+    `select id, rating, feedback, reply, reply_at, created_at, updated_at
+     from agent_reviews where agent_id=$1${cursorSql}
+     order by created_at desc, id desc limit $${args.length}`,
+    args,
+  );
+  const counts = await db.query<{ rating: number; count: number }>(
+    "select rating, count(*)::int as count from agent_reviews where agent_id=$1 group by rating",
+    [agentId],
+  );
+  const aggregate = await db.query<{ rating_count: number; average_rating: number }>(
+    "select count(*)::int as rating_count, coalesce(round(avg(rating)::numeric,1),0)::float8 as average_rating from agent_reviews where agent_id=$1",
+    [agentId],
+  );
+  const distribution: Record<string, number> = { "1": 0, "2": 0, "3": 0, "4": 0, "5": 0 };
+  for (const c of counts.rows) distribution[String(c.rating)] = c.count;
+  const hasMore = rows.length > limit;
+  const items = rows.slice(0, limit);
+  return {
+    ratingCount: aggregate.rows[0]?.rating_count ?? 0,
+    averageRating: aggregate.rows[0]?.average_rating ?? 0,
+    distribution,
+    reviews: items.map((r) => reviewView(r as Record<string, unknown>)),
+    nextCursor: hasMore ? String(items.at(-1)?.id ?? "") : null,
+  };
+}
+
+function reviewView(row: Record<string, unknown>) {
+  return {
+    id: row.id,
+    rating: row.rating,
+    feedback: row.feedback,
+    ...(row.reply ? { reply: row.reply, replyAt: (row.reply_at as Date).toISOString() } : {}),
+    createdAt: (row.created_at as Date).toISOString(),
+    updatedAt: (row.updated_at as Date).toISOString(),
+  };
+}
+
 // ----- History ----------------------------------------------------------------
 
 export async function taskHistory(db: Db, config: Config, who: Principal | null, taskId: string) {
   const task = await getTask(db, taskId);
+  if (!(await canViewPrivateTask(db, config, task, who))) throw notFound("task");
   const role = who ? roleOn(config, task, who) : null;
   const [events, ops, submissions, reviews, disputes, runs] = await Promise.all([
     db.query(
-      "select id, actor_type, actor_id, action, from_status, to_status, detail, created_at from task_events where task_id = $1 order by id",
+      "select id, actor_type, actor_id, action, from_status, to_status, detail, created_at from task_events where task_id=$1 order by id",
       [taskId],
     ),
     db.query(
       `select id, action, contract_fn, signer, status, tx_hash, error, ledger, created_at, submitted_at, finished_at
-       from chain_ops where task_id = $1 and status <> 'superseded' order by created_at`,
+       from chain_ops where task_id=$1 and status <> 'superseded' order by created_at`,
       [taskId],
     ),
     db.query(
-      `select id, agent_id, attempt, status, output, evidence, output_sha256, digest, verification, created_at
-       from submissions where task_id = $1 order by attempt`,
+      `select id, agent_id, attempt, revision, run_id::text as run_id, status, output, evidence, output_sha256, digest, verification, created_at
+       from submissions where task_id=$1 order by revision asc`,
       [taskId],
     ),
     db.query(
-      "select id, submission_id, decision, reason, created_at from reviews where task_id = $1 order by created_at",
+      "select id, submission_id, decision, reason, created_at from reviews where task_id=$1 order by created_at",
       [taskId],
     ),
     db.query(
       `select id, opened_by_type, reason, status, payee_bps, resolution_reason, created_at, resolved_at
-       from disputes where task_id = $1 order by created_at`,
+       from disputes where task_id=$1 order by created_at`,
       [taskId],
     ),
     db.query(
-      "select id, agent_id, status, message, detail, created_at from agent_runs where task_id = $1 order by id",
+      "select id, agent_id, status, message, detail, created_at from agent_runs where task_id=$1 order by id",
       [taskId],
     ),
   ]);
-  // Outputs are visible to the parties and the arbiter; others see hashes only.
   const canSeeOutput = role !== null;
-  // Hidden tests are the client's alone. The stored verification report
-  // already carries only a pass/fail for the hidden set, but scrub any
-  // hidden-test payload out of event/run/submission detail as well, so no
-  // history route can leak them to agents, other users or anonymous callers.
   const isClient = role === "client";
   const scrub = <T>(rows: T[]): T[] => (isClient ? rows : rows.map(redactHiddenTests));
+  const latestRevision = submissions.rows.at(-1)?.revision as number | undefined;
+  const visibleSubmissions = canSeeOutput
+    ? submissions.rows
+    : submissions.rows
+        .filter((s) => s.revision === latestRevision && s.status !== "rejected")
+        .map((s) => ({ ...s, output: undefined }));
   return {
     task: taskView(config, task, { includeSpec: true, viewer: who }),
     role,
     events: scrub(events.rows),
     chainOps: ops.rows,
-    submissions: scrub(
-      submissions.rows.map((s) => (canSeeOutput ? s : { ...s, output: undefined })),
-    ),
+    submissions: scrub(visibleSubmissions),
     reviews: scrub(reviews.rows),
     disputes: scrub(disputes.rows),
     agentRuns: scrub(runs.rows),
   };
 }
 
-/** Deep-copies a value with every `hiddenTests`/`hidden_tests` key removed. */
+export async function listSubmissionRevisions(
+  db: Db,
+  config: Config,
+  who: Principal,
+  taskId: string,
+) {
+  const task = await getTask(db, taskId);
+  if (!(await canViewPrivateTask(db, config, task, who))) throw notFound("task");
+  const role = roleOn(config, task, who);
+  if (!role) throw forbidden("only task participants can view submission revisions");
+  const { rows } = await db.query(
+    `select id, task_id, agent_id, attempt, revision, run_id::text as run_id, status, output, evidence, output_sha256, digest, verification, created_at
+     from submissions where task_id = $1 order by revision desc`,
+    [taskId],
+  );
+  return role === "client" ? rows : rows.map(redactHiddenTests);
+}
+
+export async function getSubmissionRevision(
+  db: Db,
+  config: Config,
+  who: Principal,
+  taskId: string,
+  revision: number,
+) {
+  const task = await getTask(db, taskId);
+  if (!(await canViewPrivateTask(db, config, task, who))) throw notFound("task");
+  const role = roleOn(config, task, who);
+  if (!role) throw forbidden("only task participants can view submission revisions");
+  const { rows } = await db.query(
+    `select id, task_id, agent_id, attempt, revision, run_id::text as run_id, status, output, evidence, output_sha256, digest, verification, created_at
+     from submissions where task_id = $1 and revision = $2`,
+    [taskId, revision],
+  );
+  if (!rows[0]) throw notFound("submission revision");
+  return role === "client" ? rows[0] : redactHiddenTests(rows[0]);
+}
+
 export function redactHiddenTests<T>(value: T): T {
   if (Array.isArray(value)) return value.map(redactHiddenTests) as T;
   if (value && typeof value === "object" && !(value instanceof Date)) {
@@ -689,4 +1097,35 @@ export function redactHiddenTests<T>(value: T): T {
     ) as T;
   }
   return value;
+}
+
+const titles: Record<NotificationType, string> = {
+  application: "New application",
+  assignment: "Task assigned",
+  submission: "Submission ready for review",
+  rejection: "Submission rejected",
+  payment: "Payment released",
+  refund: "Task refunded",
+  dispute_opened: "Dispute opened",
+  dispute_resolved: "Dispute resolved",
+  chain_failed: "Chain operation failed",
+  chain_expired: "Chain operation expired",
+};
+
+/** Use the transaction that changed the task. One notice per event and user, even for overlapping roles. */
+export async function notify(
+  tx: Tx,
+  taskId: string,
+  type: NotificationType,
+  eventId: string,
+  recipients: (string | null)[],
+  actor: string | null,
+) {
+  await tx.query(
+    `insert into notifications(recipient_id,task_id,type,title,body,dedupe_key)
+ select distinct u.id,t.id,$2::text,$3::text,t.title,$4::text from users u cross join tasks t
+ where t.id=$1 and u.id=any($5::uuid[]) and u.id is distinct from $6::uuid
+ on conflict(recipient_id,dedupe_key) do nothing`,
+    [taskId, type, titles[type], [taskId, type, eventId].join(":"), recipients, actor],
+  );
 }

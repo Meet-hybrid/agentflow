@@ -17,6 +17,7 @@ const DB_URL =
   "postgres://agentflow:agentflow-dev@127.0.0.1:55432/agentflow_test";
 
 export interface Harness {
+  config: ReturnType<typeof loadConfig>;
   app: FastifyInstance;
   db: Db;
   chain: FakeChain;
@@ -32,6 +33,7 @@ export interface SetupOptions {
   artifactMaxBytes?: number;
   artifactMaxPerTask?: number;
   artifactContentTypes?: string;
+  adminApiKey?: string;
 }
 
 export async function setup(options: SetupOptions = {}): Promise<Harness> {
@@ -51,6 +53,7 @@ export async function setup(options: SetupOptions = {}): Promise<Harness> {
     SEP10_SERVER_SECRET: Keypair.random().secret(),
     LOG_LEVEL: "silent",
     ARTIFACT_DIR: artifactDir,
+    ...(options.adminApiKey ? { ADMIN_API_KEY: options.adminApiKey } : {}),
     ...(options.artifactMaxBytes ? { ARTIFACT_MAX_BYTES: String(options.artifactMaxBytes) } : {}),
     ...(options.artifactMaxPerTask
       ? { ARTIFACT_MAX_PER_TASK: String(options.artifactMaxPerTask) }
@@ -69,6 +72,7 @@ export async function setup(options: SetupOptions = {}): Promise<Harness> {
   });
   await app.ready();
   return {
+    config,
     app,
     db,
     chain,
