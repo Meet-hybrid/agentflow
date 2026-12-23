@@ -29,15 +29,16 @@
 //! Authorization: every state change requires the signature of the party
 //! named above (`require_auth`), except the dispute-timeout settlement:
 //! once the timeout has passed its outcome is fixed, so anyone may trigger
-//! it and the caller cannot redirect the funds. The arbiter, review window
-//! and dispute timeout are copied into each task when it is funded, so the
-//! admin cannot change the rules for money already in escrow. The admin can
-//! only change the arbiter, review window, dispute timeout and token
-//! allowlist for future tasks; it can never move escrowed funds.
+//! it and the caller cannot redirect the funds. The arbiter, review window,
+//! dispute timeout, protocol fee and treasury are copied into each task when
+//! it is funded, so the admin cannot change the rules for money already in
+//! escrow. The admin can only change those settings and the token allowlist
+//! for future tasks; it can never move escrowed funds directly.
 //!
 //! Safety: each task id can be funded once (no replay), every payout moves
-//! the task to a terminal state before transferring (no double payment), and
-//! Soroban forbids re-entering a contract during its own execution.
+//! the task to a terminal state and records payout amounts before any token
+//! transfer (no double payment), and Soroban forbids re-entering a contract
+//! during its own execution.
 #![no_std]
 
 use soroban_sdk::{
@@ -46,6 +47,16 @@ use soroban_sdk::{
 
 /// Basis points in 100%.
 pub const BPS_DENOMINATOR: u32 = 10_000;
+/// Maximum protocol fee in basis points (5%).
+pub const MAX_FEE_BPS: u32 = 500;
+/// Default protocol fee in basis points (disabled).
+pub const DEFAULT_FEE_BPS: u32 = 0;
+/// Schema version assumed for legacy task records stored without a version key.
+pub const LEGACY_SCHEMA_VERSION: u32 = 1;
+/// Current schema version written by this contract for new and migrated records.
+pub const CURRENT_SCHEMA_VERSION: u32 = 2;
+/// Maximum number of task ids accepted by a single `migrate_tasks` call.
+pub const MAX_MIGRATION_BATCH: u32 = 50;
 /// Longest allowed time between funding and the submission deadline.
 pub const MAX_DEADLINE_SECS: u64 = 90 * 24 * 60 * 60;
 /// Review window bounds (seconds).
@@ -83,6 +94,9 @@ pub enum Error {
     InvalidConfig = 13,
     ReviewWindowClosed = 14,
     DisputeTimeoutNotPassed = 15,
+    TreasuryNotSet = 16,
+    UnsupportedSchemaVersion = 17,
+    InvalidTaskRecord = 18,
 }
 
 #[contracttype]
@@ -130,6 +144,29 @@ pub struct Task {
 }
 
 #[contracttype]
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct FeeSnapshot {
+    pub fee_bps: u32,
+    pub treasury: Option<Address>,
+}
+
+#[contracttype]
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct PayoutRecord {
+    pub payee_amount: i128,
+    pub client_amount: i128,
+    pub fee_amount: i128,
+    pub treasury: Option<Address>,
+}
+
+#[contracttype]
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct MigrationReport {
+    pub migrated: u32,
+    pub skipped: u32,
+}
+
+#[contracttype]
 #[derive(Clone)]
 enum DataKey {
     Config,
@@ -149,6 +186,24 @@ enum DataKey {
     /// key for the same reason. Absent for tasks that have never been
     /// disputed, and for tasks already disputed before this was recorded.
     TaskDisputedAt(BytesN<32>),
+    /// Admin-set treasury address for protocol fees on future tasks
+    /// (instance storage). Its own key so existing `Config` keeps loading.
+    Treasury,
+    /// Admin-set protocol fee in basis points (0..=MAX_FEE_BPS) for future
+    /// tasks (instance storage). Absent means 0 (disabled).
+    FeeBps,
+    /// A task's fee and treasury snapshot, taken when it was funded
+    /// (persistent storage). Absent means 0 bps and no treasury.
+    TaskFee(BytesN<32>),
+    /// Final payout amounts saved before any token transfer (persistent
+    /// storage). Absent until the task enters a terminal state.
+    TaskPayout(BytesN<32>),
+    /// Contract storage schema version (instance storage). Fresh contracts
+    /// start at `CURRENT_SCHEMA_VERSION`; absent means `LEGACY_SCHEMA_VERSION`.
+    SchemaVersion,
+    /// Per-task record schema version (persistent storage). Absent means
+    /// `LEGACY_SCHEMA_VERSION` (1).
+    TaskVersion(BytesN<32>),
 }
 
 // ---------------------------------------------------------------------------
@@ -182,6 +237,13 @@ pub struct Submitted {
 }
 
 #[contractevent]
+pub struct DeadlineExtended {
+    #[topic]
+    pub task_id: BytesN<32>,
+    pub new_deadline: u64,
+}
+
+#[contractevent]
 pub struct Rejected {
     #[topic]
     pub task_id: BytesN<32>,
@@ -201,6 +263,8 @@ pub struct Released {
     pub task_id: BytesN<32>,
     pub payee: Address,
     pub amount: i128,
+    pub fee_amount: i128,
+    pub treasury: Option<Address>,
     pub by_timeout: bool,
 }
 
@@ -210,6 +274,8 @@ pub struct Refunded {
     pub task_id: BytesN<32>,
     pub client: Address,
     pub amount: i128,
+    pub fee_amount: i128,
+    pub treasury: Option<Address>,
 }
 
 #[contractevent]
@@ -225,10 +291,28 @@ pub struct Resolved {
     pub task_id: BytesN<32>,
     pub payee_amount: i128,
     pub client_amount: i128,
+    pub fee_amount: i128,
+    pub treasury: Option<Address>,
     pub payee_bps: u32,
     /// True when the dispute timeout, not the arbiter, settled the task;
     /// `payee_bps` is then always the default 50/50 split.
     pub by_timeout: bool,
+}
+
+#[contractevent]
+pub struct TaskMigrated {
+    #[topic]
+    pub task_id: BytesN<32>,
+    pub from_version: u32,
+    pub to_version: u32,
+}
+
+#[contractevent]
+pub struct TasksMigrated {
+    pub batch_size: u32,
+    pub migrated: u32,
+    pub skipped: u32,
+    pub to_version: u32,
 }
 
 #[contract]
@@ -254,6 +338,7 @@ impl TaskEscrow {
                 review_window,
             },
         );
+        storage::set_schema_version(&env, CURRENT_SCHEMA_VERSION);
         for token in tokens.iter() {
             env.storage().instance().set(&DataKey::Token(token), &true);
         }
@@ -290,6 +375,34 @@ impl TaskEscrow {
         Ok(())
     }
 
+    /// Sets the treasury address that receives protocol fees for tasks funded
+    /// after this call. Rejects the escrow contract's own address so fees
+    /// cannot be locked inside the escrow.
+    pub fn set_treasury(env: Env, treasury: Address) -> Result<(), Error> {
+        config(&env).admin.require_auth();
+        if treasury == env.current_contract_address() {
+            return Err(Error::InvalidConfig);
+        }
+        env.storage().instance().set(&DataKey::Treasury, &treasury);
+        Ok(())
+    }
+
+    /// Sets the protocol fee in basis points (0 to `MAX_FEE_BPS`, i.e. 0% to
+    /// 5%). Zero disables fees. A treasury must be set before enabling a
+    /// non-zero fee. Applies to tasks funded after this call; each funded
+    /// task keeps its own snapshot.
+    pub fn set_fee_bps(env: Env, fee_bps: u32) -> Result<(), Error> {
+        config(&env).admin.require_auth();
+        if fee_bps > MAX_FEE_BPS {
+            return Err(Error::InvalidBps);
+        }
+        if fee_bps > 0 && !env.storage().instance().has(&DataKey::Treasury) {
+            return Err(Error::TreasuryNotSet);
+        }
+        env.storage().instance().set(&DataKey::FeeBps, &fee_bps);
+        Ok(())
+    }
+
     pub fn set_token_allowed(env: Env, token: Address, allowed: bool) {
         config(&env).admin.require_auth();
         if allowed {
@@ -297,6 +410,57 @@ impl TaskEscrow {
         } else {
             env.storage().instance().remove(&DataKey::Token(token));
         }
+    }
+
+    /// Admin-only batch migration of task records to `CURRENT_SCHEMA_VERSION`.
+    /// Validates every task in the batch before mutating storage: a wrong
+    /// signer, an unknown newer version, a missing task, or an invalid record
+    /// fails without changing the batch. Already-current records are skipped.
+    /// Never changes funds, task state, snapshots, deadlines, or evidence.
+    pub fn migrate_tasks(
+        env: Env,
+        task_ids: soroban_sdk::Vec<BytesN<32>>,
+    ) -> Result<MigrationReport, Error> {
+        config(&env).admin.require_auth();
+        let batch_size = task_ids.len();
+        if batch_size > MAX_MIGRATION_BATCH {
+            return Err(Error::InvalidConfig);
+        }
+        storage::check_schema_version(&env)?;
+
+        // Pass 1: validate every task in the batch before writing anything.
+        for task_id in task_ids.iter() {
+            let task = storage::load_task(&env, &task_id)?;
+            validate_task_record(&env, &task_id, &task)?;
+        }
+
+        // Pass 2: upgrade legacy records and emit per-task + summary events.
+        let mut migrated: u32 = 0;
+        let mut skipped: u32 = 0;
+        for task_id in task_ids.iter() {
+            let from_version = storage::task_version(&env, &task_id)?;
+            if from_version == CURRENT_SCHEMA_VERSION {
+                skipped += 1;
+                continue;
+            }
+            storage::set_task_version(&env, &task_id, CURRENT_SCHEMA_VERSION);
+            migrated += 1;
+            TaskMigrated {
+                task_id,
+                from_version,
+                to_version: CURRENT_SCHEMA_VERSION,
+            }
+            .publish(&env);
+        }
+        storage::set_schema_version(&env, CURRENT_SCHEMA_VERSION);
+        TasksMigrated {
+            batch_size,
+            migrated,
+            skipped,
+            to_version: CURRENT_SCHEMA_VERSION,
+        }
+        .publish(&env);
+        Ok(MigrationReport { migrated, skipped })
     }
 
     // ----- Task lifecycle ----------------------------------------------------
@@ -311,6 +475,7 @@ impl TaskEscrow {
         deadline: u64,
     ) -> Result<(), Error> {
         client.require_auth();
+        storage::check_schema_version(&env)?;
         if amount <= 0 {
             return Err(Error::InvalidAmount);
         }
@@ -321,8 +486,12 @@ impl TaskEscrow {
         if deadline <= now || deadline - now > MAX_DEADLINE_SECS {
             return Err(Error::InvalidDeadline);
         }
-        let key = DataKey::Task(task_id.clone());
-        if env.storage().persistent().has(&key) {
+        if env
+            .storage()
+            .persistent()
+            .has(&DataKey::Task(task_id.clone()))
+        {
+            storage::task_version(&env, &task_id)?;
             return Err(Error::TaskExists);
         }
 
@@ -348,6 +517,12 @@ impl TaskEscrow {
             &env,
             &DataKey::TaskDisputeTimeout(task_id.clone()),
             &dispute_timeout(&env),
+        );
+        // Snapshot fee and treasury alongside the other task terms.
+        save_persistent(
+            &env,
+            &DataKey::TaskFee(task_id.clone()),
+            &current_fee_snapshot(&env),
         );
         token::Client::new(&env, &token).transfer(&client, env.current_contract_address(), &amount);
         Funded {
@@ -398,6 +573,36 @@ impl TaskEscrow {
             task_id,
             evidence,
             submitted_at: now,
+        }
+        .publish(&env);
+        Ok(())
+    }
+
+    /// Client moves the submission deadline later while the task is active.
+    /// The new deadline must be after the current one and within
+    /// `MAX_DEADLINE_SECS` of now.
+    pub fn extend_deadline(env: Env, task_id: BytesN<32>, new_deadline: u64) -> Result<(), Error> {
+        let mut task = load(&env, &task_id)?;
+        task.client.require_auth();
+        match task.state {
+            TaskState::Funded | TaskState::Assigned | TaskState::Submitted => {}
+            TaskState::Released
+            | TaskState::Refunded
+            | TaskState::Disputed
+            | TaskState::Resolved => return Err(Error::InvalidState),
+        }
+        let now = env.ledger().timestamp();
+        if new_deadline <= task.deadline || new_deadline <= now {
+            return Err(Error::InvalidDeadline);
+        }
+        if new_deadline - now > MAX_DEADLINE_SECS {
+            return Err(Error::InvalidDeadline);
+        }
+        task.deadline = new_deadline;
+        save(&env, &task_id, &task);
+        DeadlineExtended {
+            task_id,
+            new_deadline,
         }
         .publish(&env);
         Ok(())
@@ -484,17 +689,38 @@ impl TaskEscrow {
             }
             _ => return Err(Error::InvalidState),
         }
+        let fee = task_fee(&env, &task_id);
+        let (fee_bps, treasury) = effective_fee(&fee);
+        let (client_amount, fee_amount) = split_fee(task.amount, fee_bps);
+
         task.state = TaskState::Refunded;
         save(&env, &task_id, &task);
-        token::Client::new(&env, &task.token).transfer(
-            &env.current_contract_address(),
-            &task.client,
-            &task.amount,
+        save_persistent(
+            &env,
+            &DataKey::TaskPayout(task_id.clone()),
+            &PayoutRecord {
+                payee_amount: 0,
+                client_amount,
+                fee_amount,
+                treasury: treasury.clone(),
+            },
         );
+        let token = token::Client::new(&env, &task.token);
+        let this = env.current_contract_address();
+        if client_amount > 0 {
+            token.transfer(&this, &task.client, &client_amount);
+        }
+        if fee_amount > 0 {
+            if let Some(ref treasury_addr) = treasury {
+                token.transfer(&this, treasury_addr, &fee_amount);
+            }
+        }
         Refunded {
             task_id,
             client: task.client,
-            amount: task.amount,
+            amount: client_amount,
+            fee_amount,
+            treasury,
         }
         .publish(&env);
         Ok(())
@@ -590,25 +816,50 @@ impl TaskEscrow {
         Ok(disputed_at(&env, &task_id))
     }
 
+    /// The protocol fee (in basis points) new tasks will snapshot. Defaults
+    /// to 0 when never set.
+    pub fn get_fee_bps(env: Env) -> u32 {
+        fee_bps(&env)
+    }
+
+    /// The treasury address new tasks will snapshot when the fee is non-zero,
+    /// or `None` if never set.
+    pub fn get_treasury(env: Env) -> Option<Address> {
+        treasury(&env)
+    }
+
+    /// The protocol fee and treasury snapshotted for this task at funding
+    /// (zero and `None` for tasks funded before fees existed).
+    pub fn get_task_fee(env: Env, task_id: BytesN<32>) -> Result<FeeSnapshot, Error> {
+        load(&env, &task_id)?;
+        Ok(task_fee(&env, &task_id))
+    }
+
+    /// The payout amounts saved for this task before token transfers, or
+    /// `None` if the task has not reached a terminal state.
+    pub fn get_task_payout(env: Env, task_id: BytesN<32>) -> Result<Option<PayoutRecord>, Error> {
+        load(&env, &task_id)?;
+        Ok(storage::get_payout(&env, &task_id))
+    }
+
+    /// The contract's current storage schema version (`LEGACY_SCHEMA_VERSION`
+    /// when unset). Rejects versions newer than this contract supports.
+    pub fn get_schema_version(env: Env) -> Result<u32, Error> {
+        storage::schema_version(&env)
+    }
+
+    /// The storage schema version recorded for this task
+    /// (`LEGACY_SCHEMA_VERSION` for unversioned legacy records). Rejects
+    /// versions newer than this contract supports.
+    pub fn get_task_version(env: Env, task_id: BytesN<32>) -> Result<u32, Error> {
+        load(&env, &task_id)?;
+        storage::task_version(&env, &task_id)
+    }
+
     /// Anyone may extend a task's storage lifetime.
     pub fn bump(env: Env, task_id: BytesN<32>) -> Result<(), Error> {
-        let key = DataKey::Task(task_id.clone());
-        if !env.storage().persistent().has(&key) {
-            return Err(Error::TaskNotFound);
-        }
-        env.storage()
-            .persistent()
-            .extend_ttl(&key, TTL_THRESHOLD, TTL_EXTEND_TO);
-        for key in [
-            DataKey::TaskDisputeTimeout(task_id.clone()),
-            DataKey::TaskDisputedAt(task_id),
-        ] {
-            if env.storage().persistent().has(&key) {
-                env.storage()
-                    .persistent()
-                    .extend_ttl(&key, TTL_THRESHOLD, TTL_EXTEND_TO);
-            }
-        }
+        load(&env, &task_id)?;
+        storage::extend_task_ttl(&env, &task_id);
         Ok(())
     }
 }
@@ -658,15 +909,65 @@ fn disputed_at(env: &Env, task_id: &BytesN<32>) -> Option<u64> {
         .get(&DataKey::TaskDisputedAt(task_id.clone()))
 }
 
-fn load(env: &Env, task_id: &BytesN<32>) -> Result<Task, Error> {
+fn fee_bps(env: &Env) -> u32 {
+    env.storage()
+        .instance()
+        .get(&DataKey::FeeBps)
+        .unwrap_or(DEFAULT_FEE_BPS)
+}
+
+fn treasury(env: &Env) -> Option<Address> {
+    env.storage().instance().get(&DataKey::Treasury)
+}
+
+fn current_fee_snapshot(env: &Env) -> FeeSnapshot {
+    let fee_bps = fee_bps(env);
+    let treasury = if fee_bps > 0 { treasury(env) } else { None };
+    FeeSnapshot { fee_bps, treasury }
+}
+
+fn task_fee(env: &Env, task_id: &BytesN<32>) -> FeeSnapshot {
     env.storage()
         .persistent()
-        .get(&DataKey::Task(task_id.clone()))
-        .ok_or(Error::TaskNotFound)
+        .get(&DataKey::TaskFee(task_id.clone()))
+        .unwrap_or(FeeSnapshot {
+            fee_bps: DEFAULT_FEE_BPS,
+            treasury: None,
+        })
+}
+
+fn effective_fee(snapshot: &FeeSnapshot) -> (u32, Option<Address>) {
+    match (&snapshot.treasury, snapshot.fee_bps) {
+        (Some(treasury), bps) if bps > 0 => (bps, Some(treasury.clone())),
+        _ => (0, None),
+    }
+}
+
+/// Computes `floor(amount * bps / BPS_DENOMINATOR)` without intermediate
+/// multiplication overflow for any non-negative `amount` and `bps <= 10_000`.
+pub(crate) fn bps_of(amount: i128, bps: u32) -> i128 {
+    if amount <= 0 || bps == 0 {
+        return 0;
+    }
+    let denom = BPS_DENOMINATOR as i128;
+    let bps = bps as i128;
+    (amount / denom) * bps + ((amount % denom) * bps) / denom
+}
+
+/// Splits a gross payout into `(recipient_amount, fee_amount)`.
+/// The fee rounds down so the treasury never takes more than its share, and
+/// the recipient gets the exact remainder.
+fn split_fee(gross: i128, fee_bps: u32) -> (i128, i128) {
+    let fee = bps_of(gross, fee_bps);
+    (gross - fee, fee)
+}
+
+fn load(env: &Env, task_id: &BytesN<32>) -> Result<Task, Error> {
+    storage::load_task(env, task_id)
 }
 
 fn save(env: &Env, task_id: &BytesN<32>, task: &Task) {
-    save_persistent(env, &DataKey::Task(task_id.clone()), task);
+    storage::save_task(env, task_id, task);
 }
 
 fn save_persistent<T: soroban_sdk::IntoVal<Env, soroban_sdk::Val>>(
@@ -674,10 +975,164 @@ fn save_persistent<T: soroban_sdk::IntoVal<Env, soroban_sdk::Val>>(
     key: &DataKey,
     value: &T,
 ) {
-    env.storage().persistent().set(key, value);
-    env.storage()
+    storage::save_persistent(env, key, value);
+}
+
+fn validate_task_record(env: &Env, task_id: &BytesN<32>, task: &Task) -> Result<(), Error> {
+    if task.amount <= 0 {
+        return Err(Error::InvalidTaskRecord);
+    }
+    if !(MIN_REVIEW_WINDOW_SECS..=MAX_REVIEW_WINDOW_SECS).contains(&task.review_window) {
+        return Err(Error::InvalidTaskRecord);
+    }
+    if let Some(ref payee) = task.payee {
+        if payee == &task.client {
+            return Err(Error::InvalidTaskRecord);
+        }
+    }
+    match task.state {
+        TaskState::Funded => {
+            if task.payee.is_some() || task.evidence.is_some() || task.submitted_at != 0 {
+                return Err(Error::InvalidTaskRecord);
+            }
+        }
+        TaskState::Assigned => {
+            if task.payee.is_none() || task.evidence.is_some() || task.submitted_at != 0 {
+                return Err(Error::InvalidTaskRecord);
+            }
+        }
+        TaskState::Submitted => {
+            if task.payee.is_none() || task.evidence.is_none() {
+                return Err(Error::InvalidTaskRecord);
+            }
+        }
+        TaskState::Disputed | TaskState::Released | TaskState::Resolved => {
+            if task.payee.is_none() {
+                return Err(Error::InvalidTaskRecord);
+            }
+        }
+        TaskState::Refunded => {}
+    }
+    if let Some(timeout) = env
+        .storage()
         .persistent()
-        .extend_ttl(key, TTL_THRESHOLD, TTL_EXTEND_TO);
+        .get::<_, u64>(&DataKey::TaskDisputeTimeout(task_id.clone()))
+    {
+        if !(MIN_DISPUTE_TIMEOUT_SECS..=MAX_DISPUTE_TIMEOUT_SECS).contains(&timeout) {
+            return Err(Error::InvalidTaskRecord);
+        }
+    }
+    if let Some(fee) = env
+        .storage()
+        .persistent()
+        .get::<_, FeeSnapshot>(&DataKey::TaskFee(task_id.clone()))
+    {
+        if fee.fee_bps > MAX_FEE_BPS || (fee.fee_bps > 0 && fee.treasury.is_none()) {
+            return Err(Error::InvalidTaskRecord);
+        }
+    }
+    Ok(())
+}
+
+/// Single versioned storage layer for task records and associated keys.
+/// Unversioned records are interpreted as `LEGACY_SCHEMA_VERSION` (1);
+/// records with version `0` fail with `InvalidTaskRecord`, and records
+/// newer than `CURRENT_SCHEMA_VERSION` fail with `UnsupportedSchemaVersion`.
+mod storage {
+    use super::*;
+
+    pub(super) fn schema_version(env: &Env) -> Result<u32, Error> {
+        let version: u32 = env
+            .storage()
+            .instance()
+            .get(&DataKey::SchemaVersion)
+            .unwrap_or(LEGACY_SCHEMA_VERSION);
+        validate_version(version)
+    }
+
+    pub(super) fn check_schema_version(env: &Env) -> Result<(), Error> {
+        schema_version(env).map(|_| ())
+    }
+
+    pub(super) fn set_schema_version(env: &Env, version: u32) {
+        env.storage()
+            .instance()
+            .set(&DataKey::SchemaVersion, &version);
+    }
+
+    pub(super) fn task_version(env: &Env, task_id: &BytesN<32>) -> Result<u32, Error> {
+        let version: u32 = env
+            .storage()
+            .persistent()
+            .get(&DataKey::TaskVersion(task_id.clone()))
+            .unwrap_or(LEGACY_SCHEMA_VERSION);
+        validate_version(version)
+    }
+
+    pub(super) fn set_task_version(env: &Env, task_id: &BytesN<32>, version: u32) {
+        save_persistent(env, &DataKey::TaskVersion(task_id.clone()), &version);
+    }
+
+    pub(super) fn load_task(env: &Env, task_id: &BytesN<32>) -> Result<Task, Error> {
+        check_schema_version(env)?;
+        let key = DataKey::Task(task_id.clone());
+        let task: Task = env
+            .storage()
+            .persistent()
+            .get(&key)
+            .ok_or(Error::TaskNotFound)?;
+        task_version(env, task_id)?;
+        Ok(task)
+    }
+
+    pub(super) fn save_task(env: &Env, task_id: &BytesN<32>, task: &Task) {
+        save_persistent(env, &DataKey::Task(task_id.clone()), task);
+        set_task_version(env, task_id, CURRENT_SCHEMA_VERSION);
+    }
+
+    pub(super) fn get_payout(env: &Env, task_id: &BytesN<32>) -> Option<PayoutRecord> {
+        env.storage()
+            .persistent()
+            .get(&DataKey::TaskPayout(task_id.clone()))
+    }
+
+    pub(super) fn save_persistent<T: soroban_sdk::IntoVal<Env, soroban_sdk::Val>>(
+        env: &Env,
+        key: &DataKey,
+        value: &T,
+    ) {
+        env.storage().persistent().set(key, value);
+        env.storage()
+            .persistent()
+            .extend_ttl(key, TTL_THRESHOLD, TTL_EXTEND_TO);
+    }
+
+    pub(super) fn extend_task_ttl(env: &Env, task_id: &BytesN<32>) {
+        for key in [
+            DataKey::Task(task_id.clone()),
+            DataKey::TaskVersion(task_id.clone()),
+            DataKey::TaskDisputeTimeout(task_id.clone()),
+            DataKey::TaskDisputedAt(task_id.clone()),
+            DataKey::TaskFee(task_id.clone()),
+            DataKey::TaskPayout(task_id.clone()),
+        ] {
+            if env.storage().persistent().has(&key) {
+                env.storage()
+                    .persistent()
+                    .extend_ttl(&key, TTL_THRESHOLD, TTL_EXTEND_TO);
+            }
+        }
+    }
+
+    fn validate_version(version: u32) -> Result<u32, Error> {
+        if version == 0 {
+            return Err(Error::InvalidTaskRecord);
+        }
+        if version > CURRENT_SCHEMA_VERSION {
+            return Err(Error::UnsupportedSchemaVersion);
+        }
+        Ok(version)
+    }
 }
 
 fn expect_state(task: &Task, state: TaskState) -> Result<(), Error> {
@@ -691,21 +1146,44 @@ fn payee(task: &Task) -> Result<Address, Error> {
     task.payee.clone().ok_or(Error::InvalidState)
 }
 
-/// Pays the full escrow to the payee. The task is marked Released before the
-/// transfer, so a second approve or claim fails with InvalidState.
+/// Pays the escrow to the payee, minus any snapshotted protocol fee sent to
+/// the snapshotted treasury. The task is marked Released and payout amounts
+/// are saved before any transfer, so a second approve or claim fails with
+/// InvalidState.
 fn release(env: &Env, task_id: BytesN<32>, mut task: Task, by_timeout: bool) -> Result<(), Error> {
     let payee = payee(&task)?;
+    let fee = task_fee(env, &task_id);
+    let (fee_bps, treasury) = effective_fee(&fee);
+    let (payee_amount, fee_amount) = split_fee(task.amount, fee_bps);
+
     task.state = TaskState::Released;
     save(env, &task_id, &task);
-    token::Client::new(env, &task.token).transfer(
-        &env.current_contract_address(),
-        &payee,
-        &task.amount,
+    save_persistent(
+        env,
+        &DataKey::TaskPayout(task_id.clone()),
+        &PayoutRecord {
+            payee_amount,
+            client_amount: 0,
+            fee_amount,
+            treasury: treasury.clone(),
+        },
     );
+    let token = token::Client::new(env, &task.token);
+    let this = env.current_contract_address();
+    if payee_amount > 0 {
+        token.transfer(&this, &payee, &payee_amount);
+    }
+    if fee_amount > 0 {
+        if let Some(ref treasury_addr) = treasury {
+            token.transfer(&this, treasury_addr, &fee_amount);
+        }
+    }
     Released {
         task_id,
         payee,
-        amount: task.amount,
+        amount: payee_amount,
+        fee_amount,
+        treasury,
         by_timeout,
     }
     .publish(env);
@@ -713,11 +1191,15 @@ fn release(env: &Env, task_id: BytesN<32>, mut task: Task, by_timeout: bool) -> 
 }
 
 /// Splits a disputed escrow: `payee_bps` of it to the payee (rounded down),
-/// the exact remainder to the client, so no stroop is lost to rounding.
-/// The task is marked Resolved before any transfer, so a second settlement
-/// or a normal resolve fails with InvalidState. Shared by the arbiter's
-/// `resolve` and the permissionless dispute-timeout settlement, which
-/// differ only in who may call them and the split they pass.
+/// the exact remainder to the client, so no stroop is lost to rounding. Any
+/// snapshotted protocol fee is computed from each side's share with the same
+/// rounding rule, with the remainder of each side going to its party and the
+/// combined fee sent in a separate transfer to the snapshotted treasury.
+/// The task is marked Resolved and payout amounts are saved before any
+/// transfer, so a second settlement or a normal resolve fails with
+/// InvalidState. Shared by the arbiter's `resolve` and the permissionless
+/// dispute-timeout settlement, which differ only in who may call them and
+/// the split they pass.
 fn settle_dispute(
     env: &Env,
     task_id: BytesN<32>,
@@ -726,11 +1208,26 @@ fn settle_dispute(
     by_timeout: bool,
 ) -> Result<(), Error> {
     let payee = payee(&task)?;
-    let payee_amount = task.amount * payee_bps as i128 / BPS_DENOMINATOR as i128;
-    let client_amount = task.amount - payee_amount;
+    let gross_payee = bps_of(task.amount, payee_bps);
+    let gross_client = task.amount - gross_payee;
+    let fee = task_fee(env, &task_id);
+    let (fee_bps, treasury) = effective_fee(&fee);
+    let (payee_amount, payee_fee) = split_fee(gross_payee, fee_bps);
+    let (client_amount, client_fee) = split_fee(gross_client, fee_bps);
+    let fee_amount = payee_fee + client_fee;
 
     task.state = TaskState::Resolved;
     save(env, &task_id, &task);
+    save_persistent(
+        env,
+        &DataKey::TaskPayout(task_id.clone()),
+        &PayoutRecord {
+            payee_amount,
+            client_amount,
+            fee_amount,
+            treasury: treasury.clone(),
+        },
+    );
     let token = token::Client::new(env, &task.token);
     let this = env.current_contract_address();
     if payee_amount > 0 {
@@ -739,10 +1236,17 @@ fn settle_dispute(
     if client_amount > 0 {
         token.transfer(&this, &task.client, &client_amount);
     }
+    if fee_amount > 0 {
+        if let Some(ref treasury_addr) = treasury {
+            token.transfer(&this, treasury_addr, &fee_amount);
+        }
+    }
     Resolved {
         task_id,
         payee_amount,
         client_amount,
+        fee_amount,
+        treasury,
         payee_bps,
         by_timeout,
     }

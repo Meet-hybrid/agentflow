@@ -9,7 +9,44 @@ import type { EscrowClient } from "@agentflow/stellar";
 import type { FastifyBaseLogger } from "fastify";
 import { type Db, withTx } from "./db/pool.ts";
 import { recordArbiterDecision } from "./services/arbiter.ts";
-import { type ChainGateway, type ChainOpRow, pollOp, syncTask } from "./services/chain.ts";
+import {
+  type ChainGateway,
+  type ChainOpRow,
+  notifyOperation,
+  pollOp,
+  syncTask,
+} from "./services/chain.ts";
+import { metrics, withSpan } from "./services/metrics.ts";
+import { recordEvent } from "./services/tasks.ts";
+import {
+  deliverPendingWebhooks,
+  deliverWebhook,
+  deliverWebhookDeliveries,
+  deliverWebhooks,
+  flushWebhooks,
+  processWebhook,
+  processWebhookDeliveries,
+  processWebhookDelivery,
+  processWebhooks,
+  runWebhooks,
+  sendWebhookDeliveries,
+  sendWebhooks,
+} from "./services/webhooks.ts";
+
+export {
+  deliverPendingWebhooks,
+  deliverWebhook,
+  deliverWebhookDeliveries,
+  deliverWebhooks,
+  flushWebhooks,
+  processWebhook,
+  processWebhookDeliveries,
+  processWebhookDelivery,
+  processWebhooks,
+  runWebhooks,
+  sendWebhookDeliveries,
+  sendWebhooks,
+} from "./services/webhooks.ts";
 
 export interface WorkerDeps {
   db: Db;
@@ -21,43 +58,76 @@ export interface WorkerDeps {
 }
 
 export async function pollSubmittedOps({ db, chain, log }: WorkerDeps) {
-  const { rows } = await db.query<ChainOpRow>(
-    "select * from chain_ops where status = 'submitted' order by submitted_at limit 50",
-  );
-  let finished = 0;
-  for (const op of rows) {
-    // One op's failure (e.g. a DB error finalising it) must not starve the
-    // rest of the batch; it stays submitted and is retried next pass.
-    try {
-      if (await pollOp(db, chain, op, log)) finished++;
-    } catch (e) {
-      log.warn({ opId: op.id, err: String(e) }, "poll failed");
+  return withSpan(log, "worker.poll_submitted_ops", async (ctx) => {
+    const { rows } = await db.query<ChainOpRow & { depth: string }>(
+      "select *,count(*) over() as depth from chain_ops where status = 'submitted' order by submitted_at limit 50",
+    );
+    metrics.workerQueueDepth.set(Number(rows[0]?.depth ?? 0), { queue: "submitted" });
+    let finished = 0;
+    for (const op of rows) {
+      // One op's failure (e.g. a DB error finalising it) must not starve the
+      // rest of the batch; it stays submitted and is retried next pass.
+      try {
+        if (await withSpan(log, "task.confirm", () => pollOp(db, chain, op, log), op.task_id)) {
+          finished++;
+        }
+      } catch (e) {
+        log.warn({ traceId: ctx.traceId, opId: op.id, err: String(e) }, "poll failed");
+      }
     }
-  }
-  return { checked: rows.length, finished };
+    return { checked: rows.length, finished };
+  });
 }
 
 export async function expirePreparedOps({ db }: WorkerDeps) {
-  const { rowCount } = await db.query(
-    "update chain_ops set status = 'expired', finished_at = now(), updated_at = now() where status = 'prepared' and max_time < now()",
+  const { rows } = await db.query<ChainOpRow>(
+    "select * from chain_ops where status = 'prepared' and max_time < now()",
   );
-  return rowCount ?? 0;
+  metrics.workerQueueDepth.set(rows.length, { queue: "prepared" });
+  let expired = 0;
+  for (const op of rows) {
+    await withTx(db, async (tx) => {
+      const { rowCount } = await tx.query(
+        "update chain_ops set status = 'expired', finished_at = now(), updated_at = now() where id = $1 and status = 'prepared'",
+        [op.id],
+      );
+      if (rowCount) {
+        await recordEvent(tx, {
+          taskId: op.task_id,
+          actor: { type: "chain" },
+          action: "prepared_expired",
+          detail: { opId: op.id, txHash: op.tx_hash },
+        });
+        await notifyOperation(tx, op, "expired");
+
+        expired++;
+      }
+    });
+  }
+  if (expired) metrics.txSubmissions.inc({ outcome: "expired" }, expired);
+  return expired;
 }
 
 export async function reconcileTasks({ db, chain, log }: WorkerDeps, staleSeconds = 60) {
-  const { rows } = await db.query<{ id: string }>(
-    `select id from tasks
-     where status not in ('paid', 'resolved', 'refunded', 'cancelled')
-       and (last_synced_at is null or last_synced_at < now() - make_interval(secs => $1))
-     order by last_synced_at nulls first limit 25`,
-    [staleSeconds],
-  );
-  for (const { id } of rows) {
-    await syncTask(db, chain, id).catch((e: unknown) =>
-      log.warn({ taskId: id, err: String(e) }, "sync failed"),
+  return withSpan(log, "worker.reconcile_tasks", async (ctx) => {
+    const startedAt = Date.now();
+    metrics.reconcileCycles.inc({ mode: "worker" });
+    const { rows } = await db.query<{ id: string; depth: string }>(
+      `select id,count(*) over() as depth from tasks
+       where status not in ('paid', 'resolved', 'refunded', 'cancelled')
+         and (last_synced_at is null or last_synced_at < now() - make_interval(secs => $1))
+       order by last_synced_at nulls first limit 25`,
+      [staleSeconds],
     );
-  }
-  return rows.length;
+    metrics.workerQueueDepth.set(Number(rows[0]?.depth ?? 0), { queue: "stale_tasks" });
+    for (const { id } of rows) {
+      await withSpan(log, "task.reconcile", () => syncTask(db, chain, id), id).catch((e: unknown) =>
+        log.warn({ traceId: ctx.traceId, taskId: id, err: String(e) }, "sync failed"),
+      );
+    }
+    metrics.reconcileDuration.observe((Date.now() - startedAt) / 1000);
+    return rows.length;
+  });
 }
 
 export async function indexEvents({ db, chain, events, log, arbiterAddress }: WorkerDeps) {
@@ -79,6 +149,9 @@ export async function indexEvents({ db, chain, events, log, arbiterAddress }: Wo
     await db.query("delete from indexer_state where key = 'escrow'");
     return 0;
   }
+  metrics.reconcileLagLedgers.set(
+    Math.max(0, page.latestLedger - (state?.ledger ?? from.startLedger ?? page.latestLedger)),
+  );
   const touched = new Set<string>();
   // The page and the cursor advance atomically: a crash mid-page rolls both
   // back, so the restart re-fetches the same page (inserts are idempotent).
@@ -109,13 +182,15 @@ export async function indexEvents({ db, chain, events, log, arbiterAddress }: Wo
 }
 
 export function startWorker(deps: WorkerDeps, intervalMs = 4000) {
+  metrics.workerRestarts.inc();
   let stopped = false;
   let tick = 0;
   const loop = async () => {
     while (!stopped) {
       try {
         await pollSubmittedOps(deps);
-        await expirePreparedOps(deps);
+        await withSpan(deps.log, "worker.expire_prepared_ops", () => expirePreparedOps(deps));
+        await withSpan(deps.log, "worker.deliver_webhooks", () => deliverWebhooks(deps));
         if (tick % 3 === 0) await indexEvents(deps);
         if (tick % 5 === 0) await reconcileTasks(deps);
         await deps.db.query(
