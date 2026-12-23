@@ -49,7 +49,7 @@ beforeAll(async () => {
   }
   await h.db.query("update tasks set description=$2 where id=$1", [
     ids.phrase,
-    '<img src=x onerror="alert(1)"> rare cobalt safe result.',
+    '<img src=x onerror="alert(1)"> rare cobalt safe & sound result.',
   ]);
 });
 
@@ -66,7 +66,8 @@ describe("ranked task search (#129)", () => {
     expect(found).toHaveLength(3);
     expect(found.every((task: { searchSnippet: string }) => task.searchSnippet)).toBe(true);
     const snippet = found.find((task: { id: string }) => task.id === ids.phrase).searchSnippet;
-    expect(snippet).toContain("&lt;img");
+    // Postgres drops the tag itself; the rest of the text is escaped.
+    expect(snippet).toContain("safe &amp; sound");
     expect(snippet).not.toContain("<img");
     expect(snippet).toContain("<mark>");
   });

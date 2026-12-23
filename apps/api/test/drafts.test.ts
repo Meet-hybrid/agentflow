@@ -106,7 +106,7 @@ describe("editable task drafts (#130)", () => {
     expect((await call(h, "GET", `/tasks/${taskId}`, other)).status).toBe(404);
     const otherUpdate = await call(h, "PATCH", `/tasks/${taskId}`, other, {
       updatedAt: new Date().toISOString(),
-      title: "No",
+      title: "Must not be saved",
     });
     expect(otherUpdate.status).toBe(404);
 
@@ -114,7 +114,7 @@ describe("editable task drafts (#130)", () => {
     await h.db.query("update tasks set status='open' where id=$1", [taskId]);
     const closedDraft = await call(h, "PATCH", `/tasks/${taskId}`, owner, {
       updatedAt: loaded.body.updatedAt,
-      title: "No",
+      title: "Must not be saved",
     });
     expect(closedDraft.status).toBe(409);
   });
