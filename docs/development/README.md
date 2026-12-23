@@ -1,11 +1,38 @@
 # Development
 
-Toolchain: Node ≥ 22.12 (runs TypeScript directly; `tsc` is only used to type-check), pnpm 9, Rust stable with the `wasm32v1-none` target, Stellar CLI ≥ 28, Docker.
+## Set up
+
+For TypeScript development, install Node.js 22.12 or newer and pnpm 9.15.9 (the version pinned in `package.json`). The setup scripts use Bash; on Windows, use WSL or Git Bash. If Corepack is available with your Node.js installation, activate the pinned pnpm version:
 
 ```bash
-pnpm install                 # no dependency install scripts run (see .npmrc)
-bash scripts/db.sh up        # Postgres 16 on 127.0.0.1:55432 (databases: agentflow, agentflow_test)
+corepack enable
+corepack prepare pnpm@9.15.9 --activate
 ```
+
+If Corepack is unavailable, install the pinned pnpm version with `npm install --global pnpm@9.15.9`. Check the installed versions with `node --version` and `pnpm --version`.
+
+From the repository root, install dependencies and check the TypeScript workspaces:
+
+```bash
+pnpm install --frozen-lockfile
+pnpm lint
+pnpm typecheck
+```
+
+The package manager is configured not to run dependency install scripts (`.npmrc`). You do not need application credentials, a `.env` file, or Stellar keys for these checks.
+
+To run tests that exercise the API and reference agent, install Docker and start the local Postgres 16 container:
+
+```bash
+bash scripts/db.sh up
+pnpm test
+```
+
+The script creates `agentflow` and `agentflow_test` databases on `127.0.0.1:55432`. Tests connect to `agentflow_test` and recreate its `public` schema; use only this dedicated test database, as its data is discarded. Stop the container with `bash scripts/db.sh down`.
+
+For manual browser verification of funding, submission reviews, public reviews, disputes, and arbiter resolution, follow the [manual browser checklist](manual-browser-checklist.md).
+
+Rust stable (including `rustfmt`, `clippy`, and the `wasm32v1-none` target) is required for contract tests and builds. Stellar CLI 28 is needed to build the contract WASM; neither is needed for routine TypeScript work. Testnet deployment and running the full application require additional setup described in [the deployment guide](../deployment/testnet.md).
 
 | Command | What it does |
 |---|---|
@@ -13,8 +40,9 @@ bash scripts/db.sh up        # Postgres 16 on 127.0.0.1:55432 (databases: agentf
 | `pnpm typecheck` | `tsc` in every package |
 | `pnpm test` | Vitest in every package (API and agent tests need the DB) |
 | `pnpm hygiene` | repository hygiene check (also in CI) |
-| `pnpm contract:test` | contract unit tests |
-| `pnpm contract:build` | WASM build |
+| `bash scripts/test-ops.sh` | Hermetic deployment, testnet-verification and repository-hygiene script regressions (fixture data and fake CLI/HTTP tools; no network, Docker or keys) |
+| `pnpm contract:test` | contract unit tests (Rust toolchain required) |
+| `pnpm contract:build` | WASM build (Rust target and Stellar CLI required) |
 | `pnpm db:migrate` | apply SQL migrations (the API also migrates on start) |
 
 The web app's browser-test build includes an in-memory Stellar signer. Start its
@@ -24,6 +52,8 @@ is only compiled when `import.meta.env.MODE` is `test`; it uses an ephemeral key
 and supports Testnet only. Never deploy a test-mode build.
 
 Database migrations live in `apps/api/src/db/migrations/` and are applied in filename order inside an advisory lock. Add a new numbered file; never edit an applied one.
+
+The operational script harness runs from temporary directories. It covers success and failure cases for `verify-testnet.sh` and `deploy-testnet.sh`, and checks every blocked path/file type, npm install hook and auto-run editor setting in `check-repo-hygiene.sh`, including clean and bad commit refs. It does not contact Stellar or use the real repository as a hygiene fixture.
 
 Adding a task type touches the shared package, the API and the reference agent: run `pnpm new-task-type <name>` for the scaffold, then follow [adding-a-task-type.md](adding-a-task-type.md).
 

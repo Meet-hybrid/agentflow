@@ -1,4 +1,4 @@
-import { type ReactNode, useCallback, useEffect, useRef, useState } from "react";
+import { forwardRef, type ReactNode, useCallback, useEffect, useRef, useState } from "react";
 import type { Step } from "../useChainOp.ts";
 
 export function useAsync<T>(load: () => Promise<T>, deps: unknown[]) {
@@ -29,17 +29,59 @@ export function useAsync<T>(load: () => Promise<T>, deps: unknown[]) {
 
 export function Loading({ what = "Loading" }: { what?: string }) {
   return (
-    <p className="muted" role="status">
+    // role="status" with aria-live="polite" so screen readers announce the message.
+    <p className="muted" role="status" aria-live="polite" aria-label={`${what}…`}>
       {what}…
     </p>
   );
 }
 
-export function ErrorBox({ message }: { message: string }) {
+/**
+ * Displays an error message and moves focus to it so keyboard/screen-reader
+ * users are immediately aware of the problem.
+ *
+ * Accepts an optional forwarded ref so callers can hold a reference.
+ */
+export const ErrorBox = forwardRef<
+  HTMLDivElement,
+  { message: string; id?: string; autoFocus?: boolean }
+>(function ErrorBox({ message, id, autoFocus = true }, ref) {
+  const innerRef = useRef<HTMLDivElement>(null);
+  const setRef = useCallback(
+    (node: HTMLDivElement | null) => {
+      innerRef.current = node;
+      if (typeof ref === "function") ref(node);
+      else if (ref) ref.current = node;
+    },
+    [ref],
+  );
+  // Announce and focus every new error message.
+  useEffect(() => {
+    if (!autoFocus || !message) return;
+    innerRef.current?.focus();
+  }, [message, autoFocus]);
   return (
-    <div className="alert error" role="alert">
+    <div
+      id={id}
+      ref={setRef}
+      className="alert error"
+      // assertive so the message interrupts the user immediately.
+      role="alert"
+      aria-live="assertive"
+      tabIndex={-1}
+    >
       {message}
     </div>
+  );
+});
+
+/** Inline field error. Mounted next to the control and linked via aria-describedby. */
+export function FieldError({ id, children }: { id: string; children?: ReactNode }) {
+  if (!children) return null;
+  return (
+    <span id={id} className="error-text small" role="alert" aria-live="assertive">
+      {children}
+    </span>
   );
 }
 
@@ -48,7 +90,15 @@ export function Empty({ children }: { children: ReactNode }) {
 }
 
 export function StatusBadge({ status }: { status: string }) {
-  return <span className={`badge s-${status}`}>{status.replace("_", " ")}</span>;
+  return (
+    <span
+      role="img"
+      className={`badge s-${status}`}
+      aria-label={`Status: ${status.replace(/_/g, " ")}`}
+    >
+      {status.replace("_", " ")}
+    </span>
+  );
 }
 
 export const short = (s: string, n = 6) =>
@@ -73,8 +123,9 @@ export function ExplorerLink({
   network: string;
 }) {
   const href = explorer(kind, id, network);
+  const label = `View ${kind} ${short(id, 8)} on Stellar Expert (opens in new tab)`;
   return href ? (
-    <a href={href} target="_blank" rel="noreferrer" className="mono">
+    <a href={href} target="_blank" rel="noreferrer" className="mono" aria-label={label}>
       {short(id, 8)}
     </a>
   ) : (
@@ -103,21 +154,43 @@ export function TxProgress({
   txHash?: string;
   network: string;
 }) {
-  if (step === "idle") return null;
+  const isError = step === "failed";
+  const isSuccess = step === "confirmed";
+  const message = isError ? (error ?? "Transaction failed.") : STEP_TEXT[step];
+  const showTx = txHash && step !== "idle" && step !== "preparing" && step !== "signing";
   return (
-    <div
-      className={`alert ${step === "failed" ? "error" : step === "confirmed" ? "success" : "info"}`}
-      role="status"
-      aria-live="polite"
-    >
-      {step === "failed" ? error : STEP_TEXT[step]}
-      {txHash && step !== "preparing" && step !== "signing" && (
-        <>
-          {" "}
-          Transaction <ExplorerLink kind="tx" id={txHash} network={network} />
-        </>
-      )}
-    </div>
+    <>
+      {/* Polite live region stays mounted so step updates are always announced. */}
+      <div
+        className={`alert ${isSuccess ? "success" : "info"}${isError || !message ? " sr-only" : ""}`}
+        role="status"
+        aria-live="polite"
+        aria-atomic="true"
+      >
+        {!isError && message}
+        {!isError && showTx && (
+          <>
+            {" "}
+            Transaction <ExplorerLink kind="tx" id={txHash} network={network} />
+          </>
+        )}
+      </div>
+      {/* Assertive live region stays mounted so failures interrupt the user. */}
+      <div
+        className={`alert error${isError ? "" : " sr-only"}`}
+        role="alert"
+        aria-live="assertive"
+        aria-atomic="true"
+      >
+        {isError && message}
+        {isError && showTx && (
+          <>
+            {" "}
+            Transaction <ExplorerLink kind="tx" id={txHash} network={network} />
+          </>
+        )}
+      </div>
+    </>
   );
 }
 
