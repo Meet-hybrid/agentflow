@@ -1,6 +1,6 @@
 export type CreateTaskDraft = {
   version: 1;
-  taskType: "csv-aggregate" | "js-function";
+  taskType: "csv-aggregate" | "js-function" | "regex-extract";
   title: string;
   description: string;
   criteria: string;
@@ -34,7 +34,7 @@ function isCreateTaskDraft(value: unknown): value is CreateTaskDraft {
   return (
     isRecord(value) &&
     value.version === 1 &&
-    (value.taskType === "csv-aggregate" || value.taskType === "js-function") &&
+    ["csv-aggregate", "js-function", "regex-extract"].includes(String(value.taskType)) &&
     typeof value.title === "string" &&
     typeof value.description === "string" &&
     typeof value.criteria === "string" &&

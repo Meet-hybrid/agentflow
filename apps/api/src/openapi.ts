@@ -133,8 +133,8 @@ const routes: [string, string, string, Auth, z.ZodType?, QueryParam[]?][] = [
       },
       {
         name: "taskType",
-        description: "csv-aggregate or js-function",
-        schema: { type: "string", enum: ["csv-aggregate", "js-function"] },
+        description: "csv-aggregate, js-function or regex-extract",
+        schema: { type: "string", enum: ["csv-aggregate", "js-function", "regex-extract"] },
       },
       { name: "asset", description: "Reward asset code", schema: { type: "string" } },
       { name: "minReward", description: "Minimum reward (decimal)", schema: { type: "string" } },

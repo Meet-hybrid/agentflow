@@ -425,6 +425,11 @@ function Actions({
   const [applicationError, setApplicationError] = useState<string | null>(null);
   const reasonRef = useRef<HTMLTextAreaElement>(null);
   const rulingRef = useRef<HTMLTextAreaElement>(null);
+  const [newDeadline, setNewDeadline] = useState(() => {
+    const d = new Date(new Date(task.deadline).getTime() + 86_400_000);
+    d.setSeconds(0, 0);
+    return new Date(d.getTime() - d.getTimezoneOffset() * 60_000).toISOString().slice(0, 16);
+  });
   const apps = useAsync(
     () =>
       task.status === "open" && (role === "client" || role === "agent")
@@ -631,6 +636,36 @@ function Actions({
                 Open dispute
               </button>
             </div>
+          </div>
+        )}
+
+      {role === "client" &&
+        ["open", "assigned", "in_progress", "rejected", "submitted", "under_review"].includes(
+          s,
+        ) && (
+          <div className="reasoned">
+            <label>
+              New submission deadline
+              <input
+                type="datetime-local"
+                value={newDeadline}
+                onChange={(e) => setNewDeadline(e.target.value)}
+                required
+              />
+            </label>
+            <button
+              type="button"
+              className="ghost"
+              onClick={() =>
+                op.run({
+                  action: "extend_deadline",
+                  newDeadline: new Date(newDeadline).toISOString(),
+                })
+              }
+              disabled={op.busy}
+            >
+              Extend deadline
+            </button>
           </div>
         )}
 

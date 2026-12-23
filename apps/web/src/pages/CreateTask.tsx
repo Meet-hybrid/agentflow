@@ -280,16 +280,19 @@ export function templateToForm(
       decimals: resolved.spec.decimals,
     };
   }
-  return {
-    ...common,
-    functionName: resolved.spec.functionName,
-    prompt: resolved.spec.prompt,
-    publicTests: resolved.spec.tests.map((test, i) => ({
-      id: `p${i + 1}`,
-      args: JSON.stringify(test.args),
-      expected: JSON.stringify(test.expected),
-    })),
-  };
+  if (resolved.spec.type === "js-function") {
+    return {
+      ...common,
+      functionName: resolved.spec.functionName,
+      prompt: resolved.spec.prompt,
+      publicTests: resolved.spec.tests.map((test, i) => ({
+        id: `p${i + 1}`,
+        args: JSON.stringify(test.args),
+        expected: JSON.stringify(test.expected),
+      })),
+    };
+  }
+  return common;
 }
 
 export function CreateTask() {
@@ -297,7 +300,9 @@ export function CreateTask() {
   const navigate = useNavigate();
   const uid = useId();
   const errorId = `${uid}-error`;
-  const [taskType, setTaskType] = useState<"csv-aggregate" | "js-function">("csv-aggregate");
+  const [taskType, setTaskType] = useState<"csv-aggregate" | "js-function" | "regex-extract">(
+    "csv-aggregate",
+  );
   const [title, setTitle] = useState(CSV_DEFAULTS.title);
   const [description, setDescription] = useState(CSV_DEFAULTS.description);
   const [criteria, setCriteria] = useState(CSV_DEFAULTS.criteria);
@@ -528,7 +533,7 @@ export function CreateTask() {
 
   if (!me) return <p>Connect your wallet to post a task.</p>;
 
-  const switchTaskType = (next: "csv-aggregate" | "js-function") => {
+  const switchTaskType = (next: "csv-aggregate" | "js-function" | "regex-extract") => {
     setTaskType(next);
     // Swap the example wording too, unless the client has edited it.
     const from = next === "js-function" ? CSV_DEFAULTS : JS_DEFAULTS;
@@ -882,7 +887,9 @@ export function CreateTask() {
             <select
               id={taskTypeId}
               value={taskType}
-              onChange={(e) => switchTaskType(e.target.value as "csv-aggregate" | "js-function")}
+              onChange={(e) =>
+                switchTaskType(e.target.value as "csv-aggregate" | "js-function" | "regex-extract")
+              }
             >
               <option value="csv-aggregate">csv-aggregate</option>
               <option value="js-function">js-function</option>

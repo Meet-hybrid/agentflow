@@ -9,6 +9,7 @@ import {
   jsHiddenTestsSchema,
   type NotificationType,
   OUTPUT_SCHEMAS,
+  type RegexExtractSpec,
   type Role,
   runCsvAggregate,
   submissionDigest,
@@ -19,6 +20,7 @@ import {
   type taskListQuery,
 } from "@agentflow/shared";
 import { runJsFunctionTestsIsolated } from "@agentflow/shared/js-function-runner";
+import { runRegexExtractIsolated } from "@agentflow/shared/regex-extract-runner";
 import { fromBaseUnits, toBaseUnits } from "@agentflow/stellar";
 import type { z } from "zod";
 import type { AgentPrincipal, Principal, UserPrincipal } from "../auth.ts";
@@ -220,6 +222,11 @@ export async function createTask(
     } catch (e) {
       throw badRequest(`task input is not executable: ${(e as Error).message}`);
     }
+  }
+  if (req.spec.type === "regex-extract") {
+    // Isolated and time-limited: a client's pattern must never block the API.
+    const result = await runRegexExtractIsolated(req.spec, { timeoutMs: REGEX_TIMEOUT_MS });
+    if ("error" in result) throw badRequest(`task input is not executable: ${result.error}`);
   }
 
   if (req.teamId) {
@@ -763,6 +770,8 @@ function checkEvidenceArtifactHashes(
 
 /** Hard limit for running a js-function submission's tests. */
 const VERIFY_TIMEOUT_MS = 30_000;
+/** Creating a task runs its pattern once; keep the request short. */
+const REGEX_TIMEOUT_MS = 5_000;
 
 /**
  * Independent check of a submission, by task type:
@@ -796,6 +805,29 @@ async function verify(task: TaskRow, output: unknown, outputSha256: string) {
       hiddenTestsPassed: hiddenReport.matches,
       durationMs: report.durationMs + hiddenReport.durationMs,
       outputSha256,
+    };
+  }
+  if (task.task_type === "regex-extract") {
+    const started = Date.now();
+    const expected = await runRegexExtractIsolated(task.spec as RegexExtractSpec, {
+      timeoutMs: VERIFY_TIMEOUT_MS,
+    });
+    if ("error" in expected) {
+      return {
+        method: "deterministic-recompute",
+        matches: false,
+        error: expected.error,
+        outputSha256,
+        durationMs: Date.now() - started,
+      };
+    }
+    const expectedOutputSha256 = await hashJson(expected);
+    return {
+      method: "deterministic-recompute",
+      matches: expectedOutputSha256 === outputSha256,
+      expectedOutputSha256,
+      outputSha256,
+      durationMs: Date.now() - started,
     };
   }
   const started = Date.now();
