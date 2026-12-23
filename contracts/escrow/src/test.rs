@@ -436,10 +436,7 @@ fn escrow_events_match_topics_and_payload_schema() {
         &disputed,
         Map::from_array(
             &s.env,
-            [(
-                Symbol::new(&s.env, "by"),
-                s.agent.clone().into_val(&s.env),
-            )],
+            [(Symbol::new(&s.env, "by"), s.agent.clone().into_val(&s.env))],
         ),
     );
     s.escrow.resolve(&disputed, &3_333);
