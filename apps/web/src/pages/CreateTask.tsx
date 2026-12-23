@@ -275,16 +275,19 @@ export function templateToForm(
       decimals: resolved.spec.decimals,
     };
   }
-  return {
-    ...common,
-    functionName: resolved.spec.functionName,
-    prompt: resolved.spec.prompt,
-    publicTests: resolved.spec.tests.map((test, i) => ({
-      id: `p${i + 1}`,
-      args: JSON.stringify(test.args),
-      expected: JSON.stringify(test.expected),
-    })),
-  };
+  if (resolved.spec.type === "js-function") {
+    return {
+      ...common,
+      functionName: resolved.spec.functionName,
+      prompt: resolved.spec.prompt,
+      publicTests: resolved.spec.tests.map((test, i) => ({
+        id: `p${i + 1}`,
+        args: JSON.stringify(test.args),
+        expected: JSON.stringify(test.expected),
+      })),
+    };
+  }
+  return common;
 }
 
 export function CreateTask() {
@@ -440,7 +443,9 @@ export function CreateTask() {
     if (!t) return;
     try {
       const f = templateToForm(t, Date.now(), templateValues);
-      setTaskType(f.taskType);
+      if (f.taskType === "csv-aggregate" || f.taskType === "js-function") {
+        setTaskType(f.taskType);
+      }
       setTitle(f.title);
       setDescription(f.description);
       setCriteria(f.criteria);

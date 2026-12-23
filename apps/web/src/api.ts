@@ -571,3 +571,85 @@ export function listTeamTasks(teamId: string): Promise<Task[]> {
 export function listTeamAgents(teamId: string): Promise<TeamAgent[]> {
   return api<TeamAgent[]>("GET", `/teams/${teamId}/agents`);
 }
+
+export interface RubricCriterion {
+  id: string;
+  title: string;
+  description: string;
+  maxScore: number;
+  position: number;
+}
+
+export interface RubricReviewSummary {
+  taskId: string;
+  minReviewers: number;
+  isComplete: boolean;
+  overallMeanScore: number | null;
+  criteria: RubricCriterion[];
+  reviews: Array<{
+    id: string;
+    reviewerAddress: string;
+    status: "pending" | "completed";
+    meanScore: number | null;
+    completedAt: string | null;
+    scores: Array<{ criterionId: string; score: number; comment: string }>;
+  }>;
+}
+
+export function getTaskRubric(taskId: string): Promise<RubricReviewSummary> {
+  return api<RubricReviewSummary>("GET", `/tasks/${taskId}/rubric`);
+}
+
+export function assignRubricReviewer(
+  taskId: string,
+  reviewerAddress: string,
+): Promise<{ id: string; reviewerAddress: string; status: string }> {
+  return api("POST", `/tasks/${taskId}/rubric/reviewers`, { reviewerAddress });
+}
+
+export function submitRubricScores(
+  taskId: string,
+  scores: Array<{ criterionId: string; score: number; comment?: string }>,
+): Promise<{ reviewId: string; meanScore: number; reviewComplete: boolean }> {
+  return api("POST", `/tasks/${taskId}/rubric/scores`, { scores });
+}
+
+export interface FeeSponsor {
+  id: string;
+  sponsorAddress: string;
+  label: string;
+  budgetStroops: string;
+  spentStroops: string;
+  remainingStroops: string;
+  maxFeePerTxStroops: string;
+  active: boolean;
+  createdAt: string;
+}
+
+export interface FeeLedgerEntry {
+  id: string;
+  sponsorId: string;
+  taskId: string | null;
+  chainOpId: string | null;
+  beneficiaryAddress: string;
+  txHash: string;
+  feeStroops: string;
+  createdAt: string;
+}
+
+export function listFeeSponsors(): Promise<{ sponsors: FeeSponsor[] }> {
+  return api("GET", "/sponsors");
+}
+
+export function createFeeSponsor(body: {
+  sponsorAddress: string;
+  label?: string;
+  budgetStroops: string;
+  maxFeePerTxStroops?: string;
+}): Promise<FeeSponsor> {
+  return api("POST", "/sponsors", body);
+}
+
+export function listSponsorLedger(sponsorId: string): Promise<{ entries: FeeLedgerEntry[] }> {
+  return api("GET", `/sponsors/${sponsorId}/ledger`);
+}

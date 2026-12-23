@@ -15,13 +15,24 @@ interface FreighterWindow extends Window {
   __agentflowWalletSign: (xdr: string, networkPassphrase: string) => Promise<string>;
 }
 
+export interface TestWalletOptions {
+  rejectTransactions?: boolean;
+}
+
 /**
  * Replaces the Freighter extension in the test browser with a small
  * in-memory wallet that speaks Freighter's postMessage protocol. Signing runs
  * in the Playwright process so no test signer is bundled into the web app.
  */
-export async function installTestWallet(page: Page, keypair: Keypair): Promise<void> {
+export async function installTestWallet(
+  page: Page,
+  keypair: Keypair,
+  options: TestWalletOptions = {},
+): Promise<void> {
   await page.exposeFunction("__agentflowWalletSign", (xdr: string, networkPassphrase: string) => {
+    if (options.rejectTransactions) {
+      throw new Error("User rejected transaction");
+    }
     const tx = TransactionBuilder.fromXDR(xdr, networkPassphrase);
     tx.sign(keypair);
     return tx.toXdr();
@@ -87,8 +98,12 @@ export async function installTestWallet(page: Page, keypair: Keypair): Promise<v
 }
 
 /** Opens the app and signs in through the wallet button. */
-export async function signInInBrowser(page: Page, keypair: Keypair): Promise<void> {
-  await installTestWallet(page, keypair);
+export async function signInInBrowser(
+  page: Page,
+  keypair: Keypair,
+  options: TestWalletOptions = {},
+): Promise<void> {
+  await installTestWallet(page, keypair, options);
   await page.goto("/");
   await page.getByRole("button", { name: "Connect Freighter" }).click();
   await expect(page.getByRole("button", { name: "Sign out" })).toBeVisible();

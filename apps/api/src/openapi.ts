@@ -291,6 +291,23 @@ const routes: [string, string, string, Auth, z.ZodType?, QueryParam[]?][] = [
   ["get", "/teams/{id}/agents", "List agents owned by the team (active members only)", "user"],
   [
     "get",
+    "/tasks/{id}/rubric",
+    "Get rubric criteria and review summary (scores hidden until complete)",
+    "any",
+  ],
+  [
+    "post",
+    "/tasks/{id}/rubric/reviewers",
+    "Assign a human rubric reviewer to a rubric-review task",
+    "user",
+  ],
+  ["post", "/tasks/{id}/rubric/scores", "Submit 0-5 scores for each rubric criterion", "user"],
+  ["get", "/sponsors", "List fee sponsors owned by the authenticated user", "user"],
+  ["post", "/sponsors", "Register a fee sponsor account and budget", "user"],
+  ["get", "/sponsors/{id}/ledger", "List fee sponsorship accounting entries", "user"],
+  ["post", "/sponsors/{id}/fee-bump", "Sponsor a signed transaction via Stellar FeeBump", "any"],
+  [
+    "get",
     "/arbiter/decisions",
     "Arbiter decision audit trail, newest first",
     "none",
