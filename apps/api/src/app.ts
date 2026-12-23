@@ -19,6 +19,7 @@ import {
   prepareChainOpRequest,
   registerAgentRequest,
   reputationReviewsQuery,
+  rubricReviewRequest,
   runEventRequest,
   signedTxRequest,
   submissionRequest,
@@ -116,6 +117,7 @@ import {
   apply,
   cancelDraft,
   createOrEditAgentReview,
+  createRubricReview,
   createSubmission,
   createTask,
   getSubmissionRevision,
@@ -1079,6 +1081,17 @@ export function buildApp({ config, db, chain }: AppDeps) {
   });
 
   app.get("/tasks/:id/review", async (req) => getTaskReview(db, parse(idParams, req.params).id));
+
+  app.post("/tasks/:id/rubric-reviews", async (req, reply) => {
+    const review = await createRubricReview(
+      db,
+      user(req),
+      parse(idParams, req.params).id,
+      parse(rubricReviewRequest, req.body),
+    );
+    reply.status(201);
+    return review;
+  });
 
   app.post("/tasks/:id/review", async (req, reply) => {
     const body = parse(agentReviewRequest, req.body);

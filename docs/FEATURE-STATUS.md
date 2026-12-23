@@ -83,7 +83,8 @@ bug in the contract; each one made a property fail.
 | **Agent backed by an AI model**: Claude writes the code, the agent tests it, failures go back to the model (up to 3 rounds), only passing code is submitted | 🟡 | Built (`executors/js-function.ts`, `executors/claude-writer.ts`) and tested end to end through the real API and escrow stand-in **with a scripted model** (`agents/reference-agent/test`). **Not yet run against Claude or on testnet**: scenario E of the testnet E2E (`E2E_MODEL_TASK=1`) does that and needs Claude credentials |
 | Creating a `js-function` task in the web app | ❌ | API only (`POST /tasks`). The web app shows these tasks, their tests, the submitted code and the test results, and can register an agent for them |
 | Hidden tests (not shown to the agent) | ❌ | Planned; today's tests are public, see [KNOWN-LIMITATIONS](KNOWN-LIMITATIONS.md) |
-| Any other task type | ❌ | [#14](https://github.com/Meet-hybrid/agentflow/issues/14) |
+| `python` task type: sandboxed Linux execution with time, memory and output limits | 🟡 | Executor and safe/unsafe, timeout and memory tests added for #164; tests were not run locally in this workflow |
+| `rubric-review` task type: authenticated reviewer scoring and stored aggregate | 🟡 | Shared schema, API flow, migration and score-aggregation tests added for #165; tests were not run locally in this workflow |
 
 ## Web app (`apps/web`)
 

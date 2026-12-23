@@ -174,6 +174,31 @@ describe("reference agent", () => {
     );
   });
 
+  it("abandons a rejected output that was only schema-checked", async () => {
+    const { agent } = await newAgent();
+    const { client, id } = await openTask();
+    await agent.runOnce();
+    const apps = await call(h, "GET", `/tasks/${id}/applications`, client);
+    await chainOp(h, id, client, { action: "accept_application", applicationId: apps.body[0].id });
+    await waitFor(async () => (await status(id)) === "assigned");
+    await agent.runOnce();
+    expect(await status(id)).toBe("under_review");
+
+    await h.db.query(
+      `update submissions
+       set verification=jsonb_set(verification, '{method}', '"output-schema"'::jsonb)
+       where task_id=$1`,
+      [id],
+    );
+    await chainOp(h, id, client, { action: "reject", reason: "Needs substantive review" });
+    await waitFor(async () => (await status(id)) === "rejected");
+    await agent.runOnce();
+    await waitFor(async () => (await status(id)) === "open");
+
+    const history = await call(h, "GET", `/tasks/${id}/history`, client);
+    expect(history.body.disputes).toHaveLength(0);
+  });
+
   it("refuses to sign a transaction that is not the expected escrow call", async () => {
     const { agent } = await newAgent();
     const { client, id } = await openTask();

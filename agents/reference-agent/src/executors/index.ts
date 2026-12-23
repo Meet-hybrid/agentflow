@@ -8,6 +8,7 @@ import { fileURLToPath } from "node:url";
 import { type CsvAggregateSpec, csvAggregateSpecSchema, hashJson } from "@agentflow/shared";
 import { type ContainerSandboxOptions, runSandboxed, type SandboxMode } from "../sandbox.ts";
 import { type CodeWriter, jsFunctionExecutor } from "./js-function.ts";
+import { pythonExecutor } from "./python.ts";
 
 export interface Evaluation {
   accept: boolean;
