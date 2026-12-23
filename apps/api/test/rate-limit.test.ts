@@ -70,7 +70,7 @@ describe("API rate limits", () => {
   });
 
   it("keeps the stricter default limit on sign-in", async () => {
-    const defaults = await setup();
+    const defaults = await setup({ rateLimits: null });
     try {
       const statuses: number[] = [];
       for (let i = 0; i < 21; i++) {

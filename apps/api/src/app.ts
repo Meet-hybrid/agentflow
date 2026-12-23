@@ -40,7 +40,7 @@ import cors from "@fastify/cors";
 import helmet from "@fastify/helmet";
 import rateLimit from "@fastify/rate-limit";
 import { TransactionBuilder } from "@stellar/stellar-sdk";
-import Fastify, { type FastifyReply, type FastifyRequest } from "fastify";
+import Fastify, { type FastifyInstance, type FastifyReply, type FastifyRequest } from "fastify";
 import pg from "pg";
 import { z } from "zod";
 import {
@@ -273,7 +273,9 @@ export function buildApp({ config, db, chain }: AppDeps) {
     exposedHeaders: ["content-disposition", "content-length", "retry-after"],
   });
   app.register(rateLimit, {
-    // Looked up per request: the plugin reads route config before our onRoute hook runs.
+    // Routes are added before this plugin loads, so its own route hook never
+    // sees them. The onRequest hook below applies the IP limit instead.
+    global: false,
     max: (req) => rateLimitsFor(req.method, req.routeOptions.url ?? "__unmatched__").ip.max,
     timeWindow: (req) =>
       rateLimitsFor(req.method, req.routeOptions.url ?? "__unmatched__").ip.windowMs,
@@ -292,6 +294,31 @@ export function buildApp({ config, db, chain }: AppDeps) {
   }, 60_000);
   userBucketCleanup.unref();
   app.addHook("onClose", async () => clearInterval(userBucketCleanup));
+
+  const tooManyRequests = (reply: FastifyReply, max: number, retryAfterMs: number) => {
+    const retryAfterSeconds = Math.max(1, Math.ceil(retryAfterMs / 1000));
+    reply
+      .header("retry-after", String(retryAfterSeconds))
+      .header("x-ratelimit-limit", String(max))
+      .header("x-ratelimit-remaining", "0")
+      .header("x-ratelimit-reset", String(Math.ceil((Date.now() + retryAfterMs) / 1000)));
+    return new ApiError(
+      429,
+      "RATE_LIMITED",
+      `Rate limit exceeded. Retry after ${retryAfterSeconds} seconds.`,
+      { retryAfterSeconds },
+    );
+  };
+
+  let checkIpLimit: ReturnType<FastifyInstance["createRateLimit"]> | undefined;
+  app.addHook("onReady", async () => {
+    checkIpLimit = app.createRateLimit();
+  });
+  app.addHook("onRequest", async (req, reply) => {
+    const result = await checkIpLimit?.(req);
+    if (!result || result.isAllowed || !result.isExceeded) return;
+    throw tooManyRequests(reply, result.max, result.ttl);
+  });
 
   app.addHook("onRequest", async (req) => {
     const url = req.routeOptions.url ?? "";
@@ -326,18 +353,7 @@ export function buildApp({ config, db, chain }: AppDeps) {
     userRateLimitBuckets.set(key, bucket);
     if (bucket.count <= rule.max) return;
 
-    const retryAfterSeconds = Math.max(1, Math.ceil((bucket.resetAt - now) / 1000));
-    reply
-      .header("retry-after", String(retryAfterSeconds))
-      .header("x-ratelimit-limit", String(rule.max))
-      .header("x-ratelimit-remaining", "0")
-      .header("x-ratelimit-reset", String(Math.ceil(bucket.resetAt / 1000)));
-    throw new ApiError(
-      429,
-      "RATE_LIMITED",
-      `Rate limit exceeded. Retry after ${retryAfterSeconds} seconds.`,
-      { retryAfterSeconds },
-    );
+    throw tooManyRequests(reply, rule.max, bucket.resetAt - now);
   });
 
   app.addHook("onRoute", (routeOptions) => {
