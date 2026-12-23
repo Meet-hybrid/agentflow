@@ -273,8 +273,10 @@ export function buildApp({ config, db, chain }: AppDeps) {
     exposedHeaders: ["content-disposition", "content-length", "retry-after"],
   });
   app.register(rateLimit, {
-    max: config.API_RATE_LIMITS.default.ip.max,
-    timeWindow: config.API_RATE_LIMITS.default.ip.windowMs,
+    // Looked up per request: the plugin reads route config before our onRoute hook runs.
+    max: (req) => rateLimitsFor(req.method, req.routeOptions.url ?? "__unmatched__").ip.max,
+    timeWindow: (req) =>
+      rateLimitsFor(req.method, req.routeOptions.url ?? "__unmatched__").ip.windowMs,
     keyGenerator: (req) => `${req.ip}:${req.method}:${req.routeOptions.url ?? "__unmatched__"}`,
   });
 
@@ -344,14 +346,6 @@ export function buildApp({ config, db, chain }: AppDeps) {
       : [routeOptions.method];
     const route = routeOptions.url ?? "";
     for (const method of methods) registeredRateLimitRoutes.add(`${method} ${route}`);
-    const ipRules = methods.map((method) => rateLimitsFor(method, route).ip);
-    const ipRule = ipRules.reduce((strictest, rule) =>
-      rule.max < strictest.max ? rule : strictest,
-    );
-    routeOptions.config = {
-      ...routeOptions.config,
-      rateLimit: { max: ipRule.max, timeWindow: ipRule.windowMs },
-    };
     if (!methods.some((m) => isWriteRequest(m))) return;
     const orig = routeOptions.handler;
     routeOptions.handler = function auditedHandler(req, reply) {

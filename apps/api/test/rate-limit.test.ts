@@ -68,4 +68,24 @@ describe("API rate limits", () => {
     expect(blocked.json().error.code).toBe("RATE_LIMITED");
     expect(otherIp.statusCode).toBe(200);
   });
+
+  it("keeps the stricter default limit on sign-in", async () => {
+    const defaults = await setup();
+    try {
+      const statuses: number[] = [];
+      for (let i = 0; i < 21; i++) {
+        const res = await defaults.app.inject({
+          method: "POST",
+          url: "/auth/challenge",
+          remoteAddress: "192.0.2.20",
+          payload: {},
+        });
+        statuses.push(res.statusCode);
+      }
+      expect(statuses.slice(0, 20)).not.toContain(429);
+      expect(statuses[20]).toBe(429);
+    } finally {
+      await defaults.close();
+    }
+  });
 });
