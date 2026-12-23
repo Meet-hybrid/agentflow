@@ -1,4 +1,4 @@
-import { chmod, mkdir, mkdtemp, rm, writeFile } from "node:fs/promises";
+import { chmod, mkdir, mkdtemp, readdir, readFile, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { fileURLToPath } from "node:url";
@@ -46,23 +46,29 @@ async function createTempPlugin(
   return dir;
 }
 
-function isPidAlive(pid: number): boolean {
-  try {
-    process.kill(pid, 0);
-    return true;
-  } catch (e) {
-    return (e as NodeJS.ErrnoException).code === "EPERM";
-  }
+/** A sleep length no other process uses, to recognize a plugin's child from outside its sandbox. */
+const uniqueSleep = () => `30.${Math.floor(Math.random() * 1e9)}1`;
+
+/** Host processes with this argument. PIDs seen inside the sandbox mean nothing out here. */
+async function hostPidsWithArg(arg: string): Promise<string[]> {
+  const pids = (await readdir("/proc")).filter((name) => /^\d+$/.test(name));
+  const matches = await Promise.all(
+    pids.map(async (pid) => {
+      const cmdline = await readFile(`/proc/${pid}/cmdline`, "utf8").catch(() => "");
+      return cmdline.split("\0").includes(arg);
+    }),
+  );
+  return pids.filter((_, i) => matches[i]);
 }
 
-async function waitForPid(readStderr: () => string, timeoutMs = 4000): Promise<number> {
+async function waitForHostPids(arg: string, count: number, timeoutMs: number): Promise<void> {
   const deadline = Date.now() + timeoutMs;
-  while (Date.now() < deadline) {
-    const pid = readStderr().match(/^\s*(\d+)\s*$/m)?.[1];
-    if (pid) return Number(pid);
+  let found = await hostPidsWithArg(arg);
+  while (found.length !== count && Date.now() < deadline) {
     await new Promise((r) => setTimeout(r, 25));
+    found = await hostPidsWithArg(arg);
   }
-  throw new Error("timed out waiting for plugin process ID");
+  expect(found).toHaveLength(count);
 }
 
 afterEach(async () => {
@@ -461,7 +467,7 @@ describe("external executor plugins: protocol, limits, errors, isolation & clean
 
   it("kills the whole plugin process group on timeout so grandchildren do not survive", async () => {
     const root = await makeTempDir();
-    let stderr = "";
+    const sleep = uniqueSleep();
     // Use an executable shell plugin so it can spawn a background grandchild
     // process in the same process group, proving killProcessGroup kills both.
     const dir = await createTempPlugin(
@@ -479,45 +485,28 @@ describe("external executor plugins: protocol, limits, errors, isolation & clean
       {
         fileName: "run.sh",
         executable: true,
-        content: [
-          "#!/bin/sh",
-          "/bin/sleep 30 &",
-          "child=$!",
-          `awk '$1 == "NSpid:" { print $2 }' "/proc/$child/status" >&2`,
-          "/bin/sleep 30",
-        ].join("\n"),
+        content: ["#!/bin/sh", `/bin/sleep ${sleep} &`, `/bin/sleep ${sleep}`].join("\n"),
       },
     );
 
-    const [executor] = await loadPluginExecutors([dir], {
-      onStderr: (_name, chunk) => {
-        stderr += chunk;
-      },
-    });
+    const [executor] = await loadPluginExecutors([dir]);
     expect(executor).toBeDefined();
     if (!executor) return;
 
     const started = Date.now();
-    const executionPromise = executor.execute({}, { timeoutMs: 5000 });
-    const grandchildPid = await waitForPid(() => stderr, 3000);
-    expect(grandchildPid).toBeGreaterThan(0);
-
-    await expect(executionPromise).rejects.toMatchObject({
+    const rejected = expect(executor.execute({}, { timeoutMs: 5000 })).rejects.toMatchObject({
       kind: "timeout",
     });
+    // The plugin's own sleep and its background grandchild.
+    await waitForHostPids(sleep, 2, 800);
+    await rejected;
     expect(Date.now() - started).toBeLessThan(3500);
-
-    // Give the OS a brief moment to reap the SIGKILLed grandchild.
-    const deadline = Date.now() + 1500;
-    while (isPidAlive(grandchildPid) && Date.now() < deadline) {
-      await new Promise((r) => setTimeout(r, 25));
-    }
-    expect(isPidAlive(grandchildPid)).toBe(false);
+    await waitForHostPids(sleep, 0, 1500);
   });
 
   it("stops running plugin processes on agent shutdown without leaving children behind", async () => {
     const root = await makeTempDir();
-    let stderr = "";
+    const sleep = uniqueSleep();
     const dir = await createTempPlugin(
       root,
       "hang-until-shutdown",
@@ -533,19 +522,11 @@ describe("external executor plugins: protocol, limits, errors, isolation & clean
       {
         fileName: "run.sh",
         executable: true,
-        content: [
-          "#!/bin/sh",
-          `awk '$1 == "NSpid:" { print $2 }' "/proc/$$/status" >&2`,
-          "/bin/sleep 30",
-        ].join("\n"),
+        content: ["#!/bin/sh", `/bin/sleep ${sleep}`].join("\n"),
       },
     );
 
-    const [executor] = await loadPluginExecutors([dir], {
-      onStderr: (_name, chunk) => {
-        stderr += chunk;
-      },
-    });
+    const [executor] = await loadPluginExecutors([dir]);
     expect(executor).toBeDefined();
     if (!executor) return;
 
@@ -561,17 +542,13 @@ describe("external executor plugins: protocol, limits, errors, isolation & clean
       log: () => {},
     });
 
-    const executionPromise = executor.execute({}, { timeoutMs: 30_000 });
-    const pluginPid = await waitForPid(() => stderr, 3000);
-    expect(isPidAlive(pluginPid)).toBe(true);
+    const rejected = expect(executor.execute({}, { timeoutMs: 30_000 })).rejects.toMatchObject({
+      kind: "crashed",
+    });
+    await waitForHostPids(sleep, 1, 3000);
 
     await agent.shutdown();
-    await expect(executionPromise).rejects.toMatchObject({ kind: "crashed" });
-
-    const deadline = Date.now() + 1500;
-    while (isPidAlive(pluginPid) && Date.now() < deadline) {
-      await new Promise((r) => setTimeout(r, 25));
-    }
-    expect(isPidAlive(pluginPid)).toBe(false);
+    await rejected;
+    await waitForHostPids(sleep, 0, 1500);
   });
 });

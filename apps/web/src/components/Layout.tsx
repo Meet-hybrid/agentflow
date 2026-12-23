@@ -67,7 +67,7 @@ export function Layout() {
               aria-busy={busy}
               aria-describedby={error ? "wallet-error" : undefined}
             >
-              {busy ? "Check your wallet…" : "Connect Freighter"}
+              {busy ? "Check your wallet…" : "Connect wallet"}
             </button>
           )}
         </section>
