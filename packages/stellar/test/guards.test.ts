@@ -78,6 +78,7 @@ const validCalls: EscrowCall[] = [
   { fn: "claim", taskId },
   { fn: "abandon", taskId },
   { fn: "refund", taskId },
+  { fn: "extend_deadline", taskId, deadline: 4102444800 },
 ];
 
 function expectedArgs(call: EscrowCall): unknown[] {
@@ -92,6 +93,8 @@ function expectedArgs(call: EscrowCall): unknown[] {
       return [call.taskId, call.by];
     case "resolve":
       return [call.taskId, call.payeeBps];
+    case "extend_deadline":
+      return [call.taskId, String(call.deadline)];
     default:
       return [call.taskId];
   }

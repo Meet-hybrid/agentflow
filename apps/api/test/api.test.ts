@@ -378,6 +378,58 @@ describe("transaction failures never become payments", () => {
 });
 
 describe("idempotency and races", () => {
+  it("extends deadlines for the client, enforces permissions/states, and reconciles idempotently", async () => {
+    const t = await fundedTask();
+    const task = (await call(h, "GET", `/tasks/${t.id}`, t.client)).body;
+    const newDeadline = new Date(new Date(task.deadline).getTime() + 86_400_000).toISOString();
+
+    const stranger = await signIn(h);
+    expect(
+      (
+        await call(h, "POST", `/tasks/${t.id}/chain-ops`, stranger, {
+          action: "extend_deadline",
+          newDeadline,
+        })
+      ).status,
+    ).toBe(403);
+
+    const first = await call(h, "POST", `/tasks/${t.id}/chain-ops`, t.client, {
+      action: "extend_deadline",
+      newDeadline,
+    });
+    expect(first.status).toBe(201);
+    const repeated = await call(h, "POST", `/tasks/${t.id}/chain-ops`, t.client, {
+      action: "extend_deadline",
+      newDeadline,
+    });
+    expect(repeated.body.id).toBe(first.body.id);
+
+    const sent = await call(h, "POST", `/chain-ops/${first.body.id}/signed`, t.client, {
+      signedXdr: sign(first.body.xdr, t.client.kp),
+    });
+    expect(sent.status).toBe(200);
+    await worker();
+    const updated = (await call(h, "GET", `/tasks/${t.id}`, t.client)).body;
+    expect(updated.deadline).toBe(newDeadline);
+  });
+
+  it("rejects deadline extension in terminal task states", async () => {
+    const t = await fundedTask();
+    const task = (await call(h, "GET", `/tasks/${t.id}`, t.client)).body;
+    h.chain.direct(t.client.kp.publicKey(), { fn: "refund", taskId: task.onchainId });
+    await h.db.query("update tasks set last_synced_at = null where id = $1", [t.id]);
+    await reconcileTasks({ db: h.db, chain: h.chain, log }, 0);
+    const newDeadline = new Date(new Date(task.deadline).getTime() + 86_400_000).toISOString();
+    expect(
+      (
+        await call(h, "POST", `/tasks/${t.id}/chain-ops`, t.client, {
+          action: "extend_deadline",
+          newDeadline,
+        })
+      ).status,
+    ).toBe(409);
+  });
+
   it("returns the same prepared transaction for a repeated request", async () => {
     const t = await submittedTask();
     const a = await call(h, "POST", `/tasks/${t.id}/chain-ops`, t.client, { action: "approve" });
