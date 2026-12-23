@@ -69,7 +69,7 @@ const routes: [string, string, string, Auth, z.ZodType?, QueryParam[]?][] = [
   ["post", "/notifications/read-all", "Mark all your notices read", "user"],
   ["get", "/metrics", "Prometheus text metrics", "none"],
   ["get", "/openapi.json", "OpenAPI document for this API", "none"],
-  ["get", "/health", "Liveness and database check", "none"],
+  ["get", "/health", "Database and worker health metrics", "none"],
   ["get", "/config", "Network, escrow contract, arbiter and supported assets", "none"],
   [
     "post",
