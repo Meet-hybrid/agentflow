@@ -1,6 +1,7 @@
 {
   "name": "agentflow",
   "private": true,
+  "type": "module",
   "description": "Autonomous AI agent bounty and task coordination exchange on Stellar/Soroban",
   "license": "MIT OR Apache-2.0",
   "packageManager": "pnpm@9.15.9",
@@ -9,10 +10,12 @@
   },
   "scripts": {
     "build": "pnpm -r --workspace-concurrency=1 run build",
+    "dev": "bash scripts/dev.sh",
     "typecheck": "pnpm -r run typecheck",
     "lint": "biome check .",
     "format": "biome format --write .",
-    "test": "pnpm -r --workspace-concurrency=1 run test",
+    "test": "pnpm -r --workspace-concurrency=1 run test && vitest run scripts/new-task-type.test.ts",
+    "new-task-type": "node scripts/new-task-type.ts",
     "hygiene": "bash scripts/check-repo-hygiene.sh",
     "contract:build": "cd contracts && stellar contract build",
     "contract:test": "cd contracts && cargo test --locked",
@@ -21,7 +24,10 @@
     "db:migrate": "pnpm --filter @agentflow/api run migrate"
   },
   "pnpm": {
-    "onlyBuiltDependencies": []
+    "onlyBuiltDependencies": [],
+    "overrides": {
+      "axios@>=1.7.6 <1.21.0": "^1.21.0"
+    }
   },
   "devDependencies": {
     "@biomejs/biome": "2.6.8",

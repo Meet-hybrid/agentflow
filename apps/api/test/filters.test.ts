@@ -1,0 +1,103 @@
+import { afterAll, beforeAll, describe, expect, it } from "vitest";
+import { call, type Harness, setup, signIn, taskBody } from "./helpers.ts";
+
+let h: Harness;
+const ids: Record<string, string> = {};
+
+beforeAll(async () => {
+  h = await setup();
+  const client = await signIn(h);
+  const seed: [string, string, string, string][] = [
+    // name, status, task_type, amount (base units, 7 decimals)
+    ["a", "open", "csv-aggregate", "50000000"], // 5 XLM
+    ["b", "open", "js-function", "200000000"], // 20 XLM
+    ["c", "paid", "csv-aggregate", "100000000"], // 10 XLM
+    ["d", "disputed", "js-function", "30000000"], // 3 XLM
+  ];
+  for (const [name, status, type, amount] of seed) {
+    const res = await call(h, "POST", "/tasks", client, taskBody({ title: `Filter task ${name}` }));
+    expect(res.status).toBe(201);
+    ids[name] = res.body.id;
+    await h.db.query("update tasks set status=$2, task_type=$3, amount=$4 where id=$1", [
+      res.body.id,
+      status,
+      type,
+      amount,
+    ]);
+  }
+});
+afterAll(() => h.close());
+
+const list = async (qs: string) => {
+  const res = await call(h, "GET", `/tasks?${qs}`);
+  return {
+    status: res.status,
+    body: res.body,
+    got: (Array.isArray(res.body) ? res.body : []).map((t: { id: string }) => t.id).sort(),
+  };
+};
+
+describe("task filters (#86)", () => {
+  it("filters by one status, several statuses and comma list", async () => {
+    expect((await list("status=open")).got).toEqual([ids.a, ids.b].sort());
+    expect((await list("status=open&status=paid")).got).toEqual([ids.a, ids.b, ids.c].sort());
+    expect((await list("status=paid,disputed")).got).toEqual([ids.c, ids.d].sort());
+  });
+  it("filters by type and reward range, combined", async () => {
+    expect((await list("taskType=js-function")).got).toEqual([ids.b, ids.d].sort());
+    expect((await list("minReward=6")).got).toEqual([ids.b, ids.c].sort());
+    expect((await list("maxReward=10")).got).toEqual([ids.a, ids.c, ids.d].sort());
+    expect((await list("status=open&taskType=csv-aggregate&minReward=1&maxReward=10")).got).toEqual(
+      [ids.a],
+    );
+    expect((await list("status=open&minReward=100")).got).toEqual([]);
+  });
+  it("rejects invalid filter values with the error shape", async () => {
+    for (const qs of [
+      "status=nope",
+      "taskType=nope",
+      "minReward=-1",
+      "maxReward=abc",
+      "minReward=10&maxReward=5",
+    ]) {
+      const res = await list(qs);
+      expect(res.status, qs).toBe(400);
+      expect(res.body.error.code).toBe("BAD_REQUEST");
+    }
+  });
+  it("sorts by each key, combined keys and with filters", async () => {
+    const order = async (qs: string) =>
+      (await list(qs)).body.map((t: { id: string }) => t.id) as string[];
+    const { a, b, c, d } = ids as { a: string; b: string; c: string; d: string };
+    expect(await order("sort=newest")).toEqual([d, c, b, a]);
+    expect(await order("")).toEqual([d, c, b, a]);
+    expect(await order("sort=oldest")).toEqual([a, b, c, d]);
+    expect(await order("sort=reward_desc")).toEqual([b, c, a, d]);
+    expect(await order("sort=reward_asc")).toEqual([d, a, c, b]);
+    expect(await order("sort=reward_asc&status=open")).toEqual([a, b]);
+
+    await h.db.query("update tasks set deadline = now() + interval '2 days' where id in ($1, $2)", [
+      a,
+      b,
+    ]);
+    await h.db.query("update tasks set deadline = now() + interval '1 day' where id in ($1, $2)", [
+      c,
+      d,
+    ]);
+    expect(await order("sort=deadline_asc,reward_desc")).toEqual([c, d, b, a]);
+    expect(await order("sort=deadline_desc&sort=reward_asc")).toEqual([a, b, d, c]);
+  });
+  it("rejects an unknown sort key", async () => {
+    const res = await list("sort=reward_desc,nope");
+    expect(res.status).toBe(400);
+    expect(res.body.error.code).toBe("BAD_REQUEST");
+    expect(res.body.error.details[0].path).toContain("sort");
+  });
+  it("documents the parameters in OpenAPI", async () => {
+    const res = await call(h, "GET", "/openapi.json");
+    const names = res.body.paths["/tasks"].get.parameters.map((p: { name: string }) => p.name);
+    expect(names).toEqual(
+      expect.arrayContaining(["sort", "status", "taskType", "minReward", "maxReward"]),
+    );
+  });
+});

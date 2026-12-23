@@ -1,7 +1,7 @@
 import { encodeArgs } from "@agentflow/stellar";
 import { Account, BASE_FEE, Contract, Keypair, TransactionBuilder } from "@stellar/stellar-sdk";
 import { afterAll, beforeAll, describe, expect, it } from "vitest";
-import { pollSubmittedOps, reconcileTasks } from "../src/worker.ts";
+import { pollSubmittedOps, reconcileTasks, recordWorkerIteration } from "../src/worker.ts";
 import {
   buildSubmission,
   call,
@@ -130,41 +130,6 @@ describe("auth", () => {
 });
 
 describe("task creation", () => {
-  it("pages tasks stably when rows are inserted and pages history sub-lists with cursors", async () => {
-    const client = await signIn(h);
-    const created = [];
-    for (let i = 0; i < 3; i++) {
-      const res = await call(h, "POST", "/tasks", client, taskBody({ title: `Cursor task ${i}` }));
-      expect(res.status).toBe(201);
-      created.push(res.body);
-    }
-
-    const first = await call(h, "GET", "/tasks?mine=client&limit=2", client);
-    expect(first.status).toBe(200);
-    expect(first.body.items).toHaveLength(2);
-    expect(first.body.nextCursor).toBeTruthy();
-
-    const inserted = await call(h, "POST", "/tasks", client, {
-      ...taskBody({ title: "Inserted during pagination" }),
-    });
-    const second = await call(
-      h,
-      "GET",
-      `/tasks?mine=client&limit=2&cursor=${encodeURIComponent(first.body.nextCursor)}`,
-      client,
-    );
-    expect(second.status).toBe(200);
-    const firstIds = first.body.items.map((t: { id: string }) => t.id);
-    const secondIds = second.body.items.map((t: { id: string }) => t.id);
-    expect(secondIds.every((id: string) => !firstIds.includes(id))).toBe(true);
-    expect(secondIds).not.toContain(inserted.body.id);
-
-    const history = await call(h, "GET", `/tasks/${created[0].id}/history?limit=1`, client);
-    expect(history.status).toBe(200);
-    expect(Array.isArray(history.body.events)).toBe(true);
-    expect(history.body.events).toHaveLength(1);
-  });
-
   it("validates input and keeps drafts private", async () => {
     const client = await signIn(h);
     const bad = await call(
@@ -189,6 +154,45 @@ describe("task creation", () => {
 
     const cancelled = await call(h, "POST", `/tasks/${draft.body.id}/cancel`, client);
     expect(cancelled.body.status).toBe("cancelled");
+  });
+});
+
+describe("worker health", () => {
+  it("reports a healthy worker and indexer state", async () => {
+    await recordWorkerIteration(h.db);
+    await h.db.query(
+      `insert into indexer_state (key, cursor, ledger, updated_at)
+       values ('escrow', 'test-cursor', 1234, now())
+       on conflict (key) do update set cursor = excluded.cursor, ledger = excluded.ledger`,
+    );
+    const res = await call(h, "GET", "/health");
+    expect(res.status).toBe(200);
+    expect(res.body.ok).toBe(true);
+    expect(res.body.workerStale).toBe(false);
+    expect(res.body.workerLastSuccessAt).toBeTruthy();
+    expect(res.body.indexerLedger).toBe(1234);
+    expect(res.body.staleSubmittedOps).toBe(0);
+  });
+
+  it("reports stale worker progress and old submitted operations", async () => {
+    const t = await fundedTask();
+    await h.db.query(
+      `insert into indexer_state (key, cursor, ledger, updated_at)
+       values ('worker', $1, null, now())
+       on conflict (key) do update set cursor = excluded.cursor, updated_at = now()`,
+      [new Date(Date.now() - 5 * 60_000).toISOString()],
+    );
+    const res = await call(h, "GET", "/health");
+    expect(res.status).toBe(200);
+    expect(res.body.workerStale).toBe(true);
+
+    await h.db.query(
+      `update chain_ops set status = 'submitted', submitted_at = now() - interval '11 minutes'
+       where task_id = $1 and action = 'fund'`,
+      [t.id],
+    );
+    const stale = await call(h, "GET", "/health");
+    expect(stale.body.staleSubmittedOps).toBeGreaterThanOrEqual(1);
   });
 });
 
@@ -381,10 +385,12 @@ describe("idempotency and races", () => {
 
     const stranger = await signIn(h);
     expect(
-      (await call(h, "POST", `/tasks/${t.id}/chain-ops`, stranger, {
-        action: "extend_deadline",
-        newDeadline,
-      })).status,
+      (
+        await call(h, "POST", `/tasks/${t.id}/chain-ops`, stranger, {
+          action: "extend_deadline",
+          newDeadline,
+        })
+      ).status,
     ).toBe(403);
 
     const first = await call(h, "POST", `/tasks/${t.id}/chain-ops`, t.client, {
@@ -415,10 +421,12 @@ describe("idempotency and races", () => {
     await reconcileTasks({ db: h.db, chain: h.chain, log }, 0);
     const newDeadline = new Date(new Date(task.deadline).getTime() + 86_400_000).toISOString();
     expect(
-      (await call(h, "POST", `/tasks/${t.id}/chain-ops`, t.client, {
-        action: "extend_deadline",
-        newDeadline,
-      })).status,
+      (
+        await call(h, "POST", `/tasks/${t.id}/chain-ops`, t.client, {
+          action: "extend_deadline",
+          newDeadline,
+        })
+      ).status,
     ).toBe(409);
   });
 

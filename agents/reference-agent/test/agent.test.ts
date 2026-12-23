@@ -17,9 +17,10 @@ import {
   signIn,
   taskBody,
 } from "../../../apps/api/test/helpers.ts";
-import { ReferenceAgent } from "../src/agent.ts";
+import { type AgentConfig, ReferenceAgent } from "../src/agent.ts";
 import { createExecutors } from "../src/executors/index.ts";
 import type { CodeWriter } from "../src/executors/js-function.ts";
+import type { TaskRules } from "../src/task-rules.ts";
 
 let h: Harness;
 let url: string;
@@ -43,7 +44,12 @@ afterAll(async () => {
 
 async function newAgent(
   minReward = "1",
-  opts: { capabilities?: Record<string, unknown>[]; writer?: CodeWriter } = {},
+  opts: {
+    capabilities?: Record<string, unknown>[];
+    writer?: CodeWriter;
+    taskRules?: TaskRules;
+    approveUnsafeTransaction?: AgentConfig["approveUnsafeTransaction"];
+  } = {},
 ) {
   const operator = await signIn(h);
   const payout = Keypair.random();
@@ -57,6 +63,8 @@ async function newAgent(
     apiKey: reg.body.apiKey,
     signer: keypairSigner(payout.secret()),
     minReward,
+    taskRules: opts.taskRules,
+    approveUnsafeTransaction: opts.approveUnsafeTransaction,
     stateDir: await mkdtemp(join(tmpdir(), "agentflow-agent-")),
     maxExecutionAttempts: 2,
     maxFeeStroops: 50_000_000n,
@@ -129,6 +137,24 @@ describe("reference agent", () => {
     expect(logs.some((l) => l.event === "declined" && l.taskId === id)).toBe(true);
   });
 
+  it("skips tasks the operator rules rule out and logs why", async () => {
+    const { agent } = await newAgent("1", {
+      taskRules: {
+        minRewardPerToken: { XLM: "100" },
+        acceptedTaskTypes: ["js-function"],
+        maxInputSizeBytes: 10,
+      },
+    });
+    const { client, id } = await openTask();
+    await agent.runOnce();
+    expect((await call(h, "GET", `/tasks/${id}/applications`, client)).body).toHaveLength(0);
+    const declined = logs.find((l) => l.event === "declined" && l.taskId === id);
+    const reasons = ((declined?.reasons ?? []) as string[]).join("\n");
+    expect(reasons).toContain("not in acceptedTaskTypes");
+    expect(reasons).toContain("below minimum 100 XLM");
+    expect(reasons).toContain("exceeds maximum 10 bytes");
+  });
+
   it("disputes a rejection of output that matches recomputation", async () => {
     const { agent } = await newAgent();
     const { client, id } = await openTask();
@@ -168,6 +194,98 @@ describe("reference agent", () => {
       true,
     );
     expect(await status(id)).toBe("in_progress");
+  });
+
+  it("allows an explicit operator approval for a decoded policy mismatch", async () => {
+    const approvals: { reasons: string[] }[] = [];
+    const { agent } = await newAgent("1", {
+      approveUnsafeTransaction: ({ reasons }) => {
+        approvals.push({ reasons });
+        return true;
+      },
+    });
+    const { client, id } = await openTask();
+    await agent.runOnce();
+    const apps = await call(h, "GET", `/tasks/${id}/applications`, client);
+    await chainOp(h, id, client, {
+      action: "accept_application",
+      applicationId: apps.body.at(-1).id,
+    });
+    await waitFor(async () => (await status(id)) === "assigned");
+
+    (agent as unknown as { escrowContract: string }).escrowContract = "C".padEnd(56, "A");
+    await agent.runOnce();
+
+    expect(approvals).toHaveLength(1);
+    expect(approvals[0]?.reasons.join(" ")).toContain("is not the escrow");
+    expect(
+      logs.some((entry) => entry.event === "transaction_override_approved" && entry.taskId === id),
+    ).toBe(true);
+  });
+});
+
+describe("reference agent: claim after review window", () => {
+  it("does not claim before the review window expires", async () => {
+    const { agent } = await newAgent();
+    const { client, id } = await openTask();
+
+    await agent.runOnce();
+    const apps = await call(h, "GET", `/tasks/${id}/applications`, client);
+    await chainOp(h, id, client, {
+      action: "accept_application",
+      applicationId: apps.body.at(-1).id,
+    });
+    await waitFor(async () => (await status(id)) === "assigned");
+
+    await agent.runOnce();
+    expect(await status(id)).toBe("under_review");
+
+    // The review window is still open (default 1h). The agent must not claim.
+    await agent.runOnce();
+    expect(await status(id)).toBe("under_review");
+    const history = await call(h, "GET", `/tasks/${id}/history`, client);
+    expect(
+      history.body.chainOps.filter((o: { action: string }) => o.action === "claim"),
+    ).toHaveLength(0);
+  });
+
+  it("claims payment after the review window expires when the client does not review", async () => {
+    const { agent } = await newAgent();
+    const { client, id } = await openTask();
+
+    await agent.runOnce();
+    const apps = await call(h, "GET", `/tasks/${id}/applications`, client);
+    await chainOp(h, id, client, {
+      action: "accept_application",
+      applicationId: apps.body.at(-1).id,
+    });
+    await waitFor(async () => (await status(id)) === "assigned");
+
+    await agent.runOnce();
+    expect(await status(id)).toBe("under_review");
+
+    // Expire the review window in both the API view (DB) and the chain state.
+    await h.db.query(
+      "update tasks set submitted_at = now() - interval '2 hours', review_window_seconds = 60 where id = $1",
+      [id],
+    );
+    const task = (await call(h, "GET", `/tasks/${id}`)).body as { onchainId: string };
+    const onchain = h.chain.tasks.get(task.onchainId);
+    expect(onchain).toBeTruthy();
+    if (onchain) {
+      onchain.submittedAt = Math.floor(Date.now() / 1000) - 7200;
+      onchain.reviewWindow = 60;
+    }
+    h.chain.now = Math.floor(Date.now() / 1000);
+
+    await agent.runOnce();
+    await waitFor(async () => (await status(id)) === "paid");
+    expect(await status(id)).toBe("paid");
+
+    const history = await call(h, "GET", `/tasks/${id}/history`, client);
+    expect(
+      history.body.chainOps.filter((o: { action: string }) => o.action === "claim"),
+    ).toHaveLength(1);
   });
 });
 
