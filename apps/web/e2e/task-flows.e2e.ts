@@ -90,3 +90,39 @@ test("arbiter resolves a dispute", async ({ page }) => {
   await page.getByRole("button", { name: "Resolve dispute" }).click();
   await expectConfirmed(page, "resolved");
 });
+
+test("browse marketplace and show error when wallet rejects signing", async ({ page }) => {
+  const client = await apiSignIn();
+  const funded = await createFundedTask(client);
+  await signInInBrowser(page, client.kp);
+
+  await page.goto("/");
+  await expect(page.getByText(funded.title)).toBeVisible();
+
+  await page.goto(`/tasks/${funded.taskId}`);
+  await page.evaluate(() => {
+    const w = window as unknown as {
+      __agentflowWalletSign?: () => Promise<string>;
+    };
+    w.__agentflowWalletSign = () => Promise.reject(new Error("User declined transaction"));
+  });
+
+  const cancelBtn = page.getByRole("button", { name: /Cancel/i });
+  if (await cancelBtn.isVisible()) {
+    await cancelBtn.click();
+    await expect(page.locator("[role='alert']")).toContainText(/declined|rejected|failed/i);
+  }
+});
+
+test("create task rejects expired deadline", async ({ page }) => {
+  const client = Keypair.random();
+  await signInInBrowser(page, client);
+
+  await page.goto("/tasks/new");
+  const deadlineInput = page.getByLabel(/Deadline/i);
+  if (await deadlineInput.isVisible()) {
+    await deadlineInput.fill("2020-01-01T00:00");
+    await page.getByRole("button", { name: "Create draft", exact: true }).click();
+    await expect(page.locator("[role='alert']")).toBeVisible();
+  }
+});

@@ -19,6 +19,7 @@ import {
   type taskListQuery,
 } from "@agentflow/shared";
 import { runJsFunctionTestsIsolated } from "@agentflow/shared/js-function-runner";
+import { seedRubricCriteria } from "./rubric.ts";
 import { fromBaseUnits, toBaseUnits } from "@agentflow/stellar";
 import type { z } from "zod";
 import type { AgentPrincipal, Principal, UserPrincipal } from "../auth.ts";
@@ -257,6 +258,9 @@ export async function createTask(
       ],
     );
     const id = (rows[0] as { id: string }).id;
+    if (req.spec.type === "rubric-reviewed") {
+      await seedRubricCriteria(tx, id, req.spec.criteria);
+    }
     await recordEvent(tx, {
       taskId: id,
       actor: { type: "user", id: user.id },
@@ -705,6 +709,29 @@ const VERIFY_TIMEOUT_MS = 30_000;
  * - js-function: the client's tests, run in an isolated interpreter.
  */
 async function verify(task: TaskRow, output: unknown, outputSha256: string) {
+  if (task.task_type === "rubric-reviewed") {
+    return {
+      method: "human-rubric",
+      matches: false,
+      awaitingRubricReview: true,
+      outputSha256,
+      durationMs: 0,
+    };
+  }
+  if (task.task_type === "code-exec") {
+    const spec = task.spec as { expectedStdout?: string };
+    const execOut = output as { stdout?: string; exitCode?: number; timedOut?: boolean };
+    const ok =
+      execOut.exitCode === 0 &&
+      !execOut.timedOut &&
+      (spec.expectedStdout === undefined || execOut.stdout === spec.expectedStdout);
+    return {
+      method: "code-exec-check",
+      matches: ok,
+      outputSha256,
+      durationMs: 0,
+    };
+  }
   if (task.task_type === "js-function") {
     const spec = task.spec as JsFunctionSpec;
     const code = (output as { code: string }).code;
