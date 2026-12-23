@@ -173,6 +173,9 @@ importers:
       quickjs-emscripten-core:
         specifier: 0.32.0
         version: 0.32.0
+      safe-regex2:
+        specifier: 5.1.2
+        version: 5.1.2
       zod:
         specifier: 4.6.7
         version: 4.6.7
