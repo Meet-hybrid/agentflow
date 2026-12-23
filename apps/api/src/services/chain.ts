@@ -235,6 +235,20 @@ async function plan(
         params: { payeeBps: req.payeeBps, reason: req.reason },
         call: { fn: "resolve", taskId, payeeBps: req.payeeBps },
       };
+    case "extend_deadline": {
+      const deadline = new Date(req.newDeadline).getTime();
+      const now = Date.now();
+      if (deadline <= task.deadline.getTime())
+        throw badRequest("new deadline must be later than the current deadline");
+      if (deadline > now + 90 * 86_400_000) throw badRequest("new deadline must be within 90 days");
+      return {
+        action,
+        role,
+        signer: clientAddress,
+        params: { newDeadline: req.newDeadline },
+        call: { fn: "extend_deadline", taskId, deadline: Math.floor(deadline / 1000) },
+      };
+    }
   }
 }
 
@@ -688,6 +702,8 @@ export async function syncTask(db: Db, chain: ChainGateway, taskId: string) {
       if (onchain.rejections !== task.rejections) set("rejections", onchain.rejections);
       if (task.review_window_seconds !== onchain.reviewWindow)
         set("review_window_seconds", onchain.reviewWindow);
+      if (onchain.deadline * 1000 !== task.deadline.getTime())
+        set("deadline", new Date(onchain.deadline * 1000));
       if (onchain.payee && onchain.payee !== task.payee_address) {
         // Assigned outside the API: attach the agent with that payout address if unique.
         set("payee_address", onchain.payee);

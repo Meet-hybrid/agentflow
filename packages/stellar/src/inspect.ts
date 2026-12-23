@@ -17,6 +17,7 @@ const argumentTypes = new Map<EscrowCall["fn"], string[]>([
   ["claim", ["scvBytes"]],
   ["abandon", ["scvBytes"]],
   ["refund", ["scvBytes"]],
+  ["extend_deadline", ["scvBytes", "scvU64"]],
 ]);
 
 const argumentNames = new Map<EscrowCall["fn"], string[]>([
@@ -30,6 +31,7 @@ const argumentNames = new Map<EscrowCall["fn"], string[]>([
   ["claim", ["task ID"]],
   ["abandon", ["task ID"]],
   ["refund", ["task ID"]],
+  ["extend_deadline", ["task ID", "new deadline"]],
 ]);
 
 export interface EscrowInvocation {
