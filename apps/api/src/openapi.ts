@@ -12,11 +12,13 @@ import {
   createTeamRequest,
   DEFAULT_ARTIFACT_CONTENT_TYPES,
   disputeCaseSubmissionSchema,
+  instantiateTaskTemplateRequest,
   notificationTypes,
   prepareChainOpRequest,
   registerAgentRequest,
   runEventRequest,
   signedTxRequest,
+  spendingCapRequest,
   submissionRequest,
   taskMessageRequest,
   taskTemplateRequest,
@@ -24,6 +26,7 @@ import {
   transferTeamOwnershipRequest,
   updateAgentRequest,
   updateTaskPrivacyRequest,
+  updateTaskRequest,
   updateTaskTemplateRequest,
   updateTeamMemberRoleRequest,
   updateTeamRequest,
@@ -66,7 +69,9 @@ const routes: [string, string, string, Auth, z.ZodType?, QueryParam[]?][] = [
     "user",
   ],
   ["post", "/notifications/read-all", "Mark all your notices read", "user"],
-  ["get", "/health", "Liveness and database check", "none"],
+  ["get", "/metrics", "Prometheus text metrics", "none"],
+  ["get", "/openapi.json", "OpenAPI document for this API", "none"],
+  ["get", "/health", "Database and worker health metrics", "none"],
   ["get", "/config", "Network, escrow contract, arbiter and supported assets", "none"],
   [
     "post",
@@ -126,10 +131,20 @@ const routes: [string, string, string, Auth, z.ZodType?, QueryParam[]?][] = [
   [
     "get",
     "/tasks",
-    "Browse tasks (filters: status, taskType, asset, minReward, maxReward, mine, limit, sort); hidden tests are never included",
+    "Browse tasks (filters: q, offset, status, taskType, asset, minReward, maxReward, mine, limit, sort); hidden tests are never included",
     "none",
     undefined,
     [
+      {
+        name: "q",
+        description: "Optional full-text search (up to 200 characters); blank is ignored",
+        schema: { type: "string", maxLength: 200 },
+      },
+      {
+        name: "offset",
+        description: "Zero-based offset for stable pagination",
+        schema: { type: "integer", minimum: 0, maximum: 10000, default: 0 },
+      },
       {
         name: "sort",
         description:
@@ -143,8 +158,8 @@ const routes: [string, string, string, Auth, z.ZodType?, QueryParam[]?][] = [
       },
       {
         name: "taskType",
-        description: "csv-aggregate or js-function",
-        schema: { type: "string", enum: ["csv-aggregate", "js-function"] },
+        description: "csv-aggregate, js-function or regex-extract",
+        schema: { type: "string", enum: ["csv-aggregate", "js-function", "regex-extract"] },
       },
       { name: "asset", description: "Reward asset code", schema: { type: "string" } },
       { name: "minReward", description: "Minimum reward (decimal)", schema: { type: "string" } },
@@ -157,7 +172,13 @@ const routes: [string, string, string, Auth, z.ZodType?, QueryParam[]?][] = [
       {
         name: "limit",
         description: "Page size, 1-100",
-        schema: { type: "integer", minimum: 1, maximum: 100 },
+        schema: { type: "integer", minimum: 1, maximum: 100, default: 50 },
+      },
+      {
+        name: "cursor",
+        description:
+          "Cursor paging: send it empty for the first page, then the returned nextCursor with the same sort and filters. The response becomes {items, nextCursor}; without it the response is an array",
+        schema: { type: "string" },
       },
     ],
   ],
@@ -169,6 +190,43 @@ const routes: [string, string, string, Auth, z.ZodType?, QueryParam[]?][] = [
     createTaskRequest,
   ],
   [
+    "patch",
+    "/tasks/{id}",
+    "Edit an owned draft with full merged validation and an updatedAt concurrency check; stale saves return 409",
+    "user",
+    updateTaskRequest,
+  ],
+  [
+    "get",
+    "/spending-caps",
+    "List per-asset client spending caps, usage and remaining amounts",
+    "user",
+  ],
+  [
+    "get",
+    "/spending-caps/projection",
+    "Check projected daily, weekly and total usage before funding a reward",
+    "user",
+    undefined,
+    [
+      { name: "asset", description: "Reward asset code", schema: { type: "string" } },
+      { name: "amount", description: "Projected reward amount", schema: { type: "string" } },
+    ],
+  ],
+  [
+    "put",
+    "/spending-caps",
+    "Create or edit one client spending cap; zero blocks all new funding",
+    "user",
+    spendingCapRequest,
+  ],
+  [
+    "delete",
+    "/spending-caps/{asset}/{period}",
+    "Remove one spending cap; existing prepared or submitted operations are unchanged",
+    "user",
+  ],
+  [
     "get",
     "/tasks/{id}",
     "Task details including its specification; hiddenTests are returned only to the task's client",
@@ -177,6 +235,13 @@ const routes: [string, string, string, Auth, z.ZodType?, QueryParam[]?][] = [
   ["post", "/templates", "Save a task template", "user", taskTemplateRequest],
   ["get", "/templates", "List your task templates", "user"],
   ["get", "/templates/{id}", "Get one of your task templates", "user"],
+  [
+    "post",
+    "/templates/{id}/instantiate",
+    "Instantiate a template and create a draft task",
+    "user",
+    instantiateTaskTemplateRequest,
+  ],
   [
     "patch",
     "/templates/{id}",
@@ -190,11 +255,35 @@ const routes: [string, string, string, Auth, z.ZodType?, QueryParam[]?][] = [
     "/tasks/{id}/history",
     "Events, transactions, submissions, reviews, disputes and agent runs; hidden tests only for the client, and verification reports only pass/fail for the hidden set",
     "none",
+    undefined,
+    [
+      {
+        name: "limit",
+        description: "Page size of every sub-list, 1-100; without it the lists are complete",
+        schema: { type: "integer", minimum: 1, maximum: 100 },
+      },
+      ...["events", "chainOps", "submissions", "reviews", "disputes", "agentRuns"].map((list) => ({
+        name: `${list}Cursor`,
+        description: `Continue ${list} after nextCursors.${list} from the previous response`,
+        schema: { type: "string" },
+      })),
+    ],
   ],
   ["post", "/tasks/{id}/cancel", "Cancel an unfunded draft", "user"],
   ["post", "/tasks/{id}/sync", "Re-read escrow state from the chain", "any"],
   ["post", "/tasks/{id}/applications", "Apply to an open task", "agent", applyRequest],
-  ["get", "/tasks/{id}/applications", "Applications (all for the client, own for an agent)", "any"],
+  [
+    "get",
+    "/tasks/{id}/applications",
+    "Applications (all for the client, own for an agent or operator)",
+    "any",
+  ],
+  [
+    "delete",
+    "/tasks/{id}/applications/{applicationId}",
+    "Withdraw your own pending application while the task is open",
+    "any",
+  ],
   ["post", "/tasks/{id}/start", "Mark an assigned task in progress", "agent"],
   ["post", "/tasks/{id}/runs", "Record an agent execution log entry", "agent", runEventRequest],
   [
@@ -308,7 +397,7 @@ const routes: [string, string, string, Auth, z.ZodType?, QueryParam[]?][] = [
       {
         name: "limit",
         description: "Page size, 1-100",
-        schema: { type: "integer", minimum: 1, maximum: 100 },
+        schema: { type: "integer", minimum: 1, maximum: 100, default: 50 },
       },
     ],
   ],
@@ -318,7 +407,25 @@ const routes: [string, string, string, Auth, z.ZodType?, QueryParam[]?][] = [
     "Authenticated SSE stream of authorized task changes; replay with Last-Event-ID",
     "any",
   ],
-  ["get", "/tasks/{id}/messages", "List the private task discussion with cursor paging", "any"],
+  [
+    "get",
+    "/tasks/{id}/messages",
+    "List the private task discussion with cursor paging",
+    "any",
+    undefined,
+    [
+      {
+        name: "cursor",
+        description: "Exclusive cursor from the previous page",
+        schema: { type: "integer", minimum: 1 },
+      },
+      {
+        name: "limit",
+        description: "Page size, 1-50",
+        schema: { type: "integer", minimum: 1, maximum: 50, default: 50 },
+      },
+    ],
+  ],
   ["post", "/tasks/{id}/messages", "Post a private task message", "any", taskMessageRequest],
   ["get", "/tasks/{id}/review", "Public customer review for a paid task", "none"],
   ["post", "/tasks/{id}/review", "Create a paid-task customer review", "user", agentReviewRequest],
@@ -330,12 +437,59 @@ const routes: [string, string, string, Auth, z.ZodType?, QueryParam[]?][] = [
     "any",
     agentReviewReplyRequest,
   ],
-  ["get", "/agents/{id}/reviews", "Public reputation summary and paginated reviews", "none"],
+  [
+    "get",
+    "/agents/{id}/reviews",
+    "Public reputation summary and paginated reviews",
+    "none",
+    undefined,
+    [
+      {
+        name: "cursor",
+        description: "Opaque cursor from the previous page",
+        schema: { type: "string", maxLength: 200 },
+      },
+      {
+        name: "limit",
+        description: "Page size, 1-50",
+        schema: { type: "integer", minimum: 1, maximum: 50, default: 10 },
+      },
+    ],
+  ],
   [
     "get",
     "/chain-ops",
     "List chain operations requested by the caller; filter by task/status and stable cursor",
     "any",
+    undefined,
+    [
+      {
+        name: "taskId",
+        description: "Filter by task id",
+        schema: { type: "string", format: "uuid" },
+      },
+      {
+        name: "status",
+        description: "Filter by status; repeat or comma-separate for several",
+        schema: {
+          type: "array",
+          items: {
+            type: "string",
+            enum: ["prepared", "submitted", "confirmed", "failed", "expired", "superseded"],
+          },
+        },
+      },
+      {
+        name: "cursor",
+        description: "Opaque cursor from the previous page",
+        schema: { type: "string", maxLength: 300 },
+      },
+      {
+        name: "limit",
+        description: "Page size, 1-100",
+        schema: { type: "integer", minimum: 1, maximum: 100, default: 50 },
+      },
+    ],
   ],
   [
     "patch",
@@ -370,6 +524,15 @@ const routes: [string, string, string, Auth, z.ZodType?, QueryParam[]?][] = [
     "Revoke a task invitation before an application exists (client only)",
     "user",
   ],
+  [
+    "post",
+    "/tasks/{id}/webhooks",
+    "Register a webhook for task status changes; secret is shown once",
+    "any",
+    z.object({ url: z.string().min(1).max(2048) }),
+  ],
+  ["get", "/tasks/{id}/webhooks", "List webhooks for a task", "any"],
+  ["delete", "/tasks/{id}/webhooks/{webhookId}", "Delete a webhook", "any"],
   [
     "get",
     "/tasks/{id}/submissions",
@@ -417,7 +580,7 @@ const routes: [string, string, string, Auth, z.ZodType?, QueryParam[]?][] = [
       {
         name: "limit",
         description: "Page size, 1-100",
-        schema: { type: "integer", minimum: 1, maximum: 100 },
+        schema: { type: "integer", minimum: 1, maximum: 100, default: 50 },
       },
     ],
   ],
@@ -463,10 +626,44 @@ export function openApiDocument(
           }
         : {}),
       responses: {
-        "2XX": { description: "Success" },
+        "2XX":
+          path === "/metrics"
+            ? {
+                description: "Prometheus exposition",
+                content: { "text/plain": { schema: { type: "string" } } },
+              }
+            : { description: "Success" },
         default: {
           description: "Error",
           content: { "application/json": { schema: { $ref: "#/components/schemas/Error" } } },
+        },
+      },
+    };
+  }
+  const taskListOperation = (paths["/tasks"] as Record<string, unknown> | undefined)?.get as
+    | Record<string, unknown>
+    | undefined;
+  const taskListResponses = taskListOperation?.responses as Record<string, unknown> | undefined;
+  if (taskListResponses) {
+    taskListResponses["200"] = {
+      description:
+        "Task list. With q, each result includes searchSnippet: HTML-escaped task text with safe <mark> match tags; without q, the field is omitted.",
+      content: {
+        "application/json": {
+          schema: {
+            type: "array",
+            items: {
+              type: "object",
+              properties: {
+                searchSnippet: {
+                  type: "string",
+                  description:
+                    "Escaped snippet for the full-text search query, present only with q",
+                },
+              },
+              additionalProperties: true,
+            },
+          },
         },
       },
     };

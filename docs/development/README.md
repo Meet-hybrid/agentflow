@@ -30,6 +30,8 @@ pnpm test
 
 The script creates `agentflow` and `agentflow_test` databases on `127.0.0.1:55432`. Tests connect to `agentflow_test` and recreate its `public` schema; use only this dedicated test database, as its data is discarded. Stop the container with `bash scripts/db.sh down`.
 
+For manual browser verification of funding, submission reviews, public reviews, disputes, and arbiter resolution, follow the [manual browser checklist](manual-browser-checklist.md).
+
 Rust stable (including `rustfmt`, `clippy`, and the `wasm32v1-none` target) is required for contract tests and builds. Stellar CLI 28 is needed to build the contract WASM; neither is needed for routine TypeScript work. Testnet deployment and running the full application require additional setup described in [the deployment guide](../deployment/testnet.md).
 
 | Command | What it does |
@@ -38,11 +40,20 @@ Rust stable (including `rustfmt`, `clippy`, and the `wasm32v1-none` target) is r
 | `pnpm typecheck` | `tsc` in every package |
 | `pnpm test` | Vitest in every package (API and agent tests need the DB) |
 | `pnpm hygiene` | repository hygiene check (also in CI) |
+| `bash scripts/test-ops.sh` | Hermetic deployment, testnet-verification and repository-hygiene script regressions (fixture data and fake CLI/HTTP tools; no network, Docker or keys) |
 | `pnpm contract:test` | contract unit tests (Rust toolchain required) |
 | `pnpm contract:build` | WASM build (Rust target and Stellar CLI required) |
 | `pnpm db:migrate` | apply SQL migrations (the API also migrates on start) |
 
+The web app's browser-test build includes an in-memory Stellar signer. Start its
+Vite server with `pnpm --filter @agentflow/web dev -- --mode test` (or build it
+with `pnpm --filter @agentflow/web build -- --mode test`) to enable it. The signer
+is only compiled when `import.meta.env.MODE` is `test`; it uses an ephemeral key
+and supports Testnet only. Never deploy a test-mode build.
+
 Database migrations live in `apps/api/src/db/migrations/` and are applied in filename order inside an advisory lock. Add a new numbered file; never edit an applied one.
+
+The operational script harness runs from temporary directories. It covers success and failure cases for `verify-testnet.sh` and `deploy-testnet.sh`, and checks every blocked path/file type, npm install hook and auto-run editor setting in `check-repo-hygiene.sh`, including clean and bad commit refs. It does not contact Stellar or use the real repository as a hygiene fixture.
 
 Adding a task type touches the shared package, the API and the reference agent: run `pnpm new-task-type <name>` for the scaffold, then follow [adding-a-task-type.md](adding-a-task-type.md).
 

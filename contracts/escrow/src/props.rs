@@ -14,9 +14,9 @@
 //! to exactly the amount funded.
 //!
 //! **P2, exact model over arbitrary call sequences.** Random sequences of
-//! every lifecycle call (fund, assign, submit, reject, approve, claim, abandon,
-//! refund, dispute, resolve, settle after the dispute timeout, and the admin
-//! setters), across three task ids, three counterparties and
+//! every lifecycle call (fund, top up, assign, submit, reject, approve, claim,
+//! abandon, refund, dispute, resolve, settle after the dispute timeout, and
+//! the admin setters), across three task ids, three counterparties and
 //! moving time, are run against a plain Rust model of the rules. After every
 //! call:
 //! - the call succeeds exactly when the model says it should, and fails with
@@ -67,6 +67,10 @@ use soroban_sdk::{
 const START: u64 = 1_000_000;
 const MAX_AMOUNT: i128 = 1_000_000_000_000_000;
 const TASKS: usize = 3;
+/// Largest single top-up in P2, and the most ops in one P2 sequence; the
+/// client is minted enough for every fund plus a top-up on every step.
+const MAX_TOP_UP: i128 = 1_000_000_000;
+const MAX_OPS: usize = 80;
 
 fn quiet_env() -> Env {
     // Proptest runs hundreds of cases per test; don't write a snapshot file
@@ -533,6 +537,10 @@ enum Op {
         amount: i128,
         deadline_in: u64,
     },
+    TopUp {
+        task: usize,
+        amount: i128,
+    },
     Assign {
         task: usize,
         to: Who,
@@ -623,6 +631,11 @@ fn op() -> impl Strategy<Value = Op> {
             ],
         )
             .prop_map(|(task, amount, deadline_in)| Op::Fund { task, amount, deadline_in }),
+        2 => (
+            task.clone(),
+            prop_oneof![1 => -5i128..=0, 9 => 1i128..=MAX_TOP_UP],
+        )
+            .prop_map(|(task, amount)| Op::TopUp { task, amount }),
         // Assigning the client must fail; the outsider is never assigned, so
         // it stays a non-party for disputes.
         3 => (
@@ -804,6 +817,22 @@ impl Model {
                     rejected_at: 0,
                     state: TaskState::Funded,
                 });
+                self.balances[Who::Client as usize] -= amount;
+                self.held += amount;
+                Ok(())
+            }
+            Op::TopUp { task, amount } => {
+                let t = self.task(task)?;
+                if t.state != TaskState::Funded {
+                    return Err(Error::InvalidState);
+                }
+                if now >= t.deadline {
+                    return Err(Error::DeadlinePassed);
+                }
+                if amount <= 0 {
+                    return Err(Error::InvalidAmount);
+                }
+                self.tasks[task].as_mut().unwrap().amount += amount;
                 self.balances[Who::Client as usize] -= amount;
                 self.held += amount;
                 Ok(())
@@ -1016,6 +1045,7 @@ fn run(w: &World, op: &Op, step: u8) -> Result<(), Error> {
             &amount,
             &(w.now() + deadline_in),
         )),
+        Op::TopUp { task, amount } => outcome(e.try_top_up(&w.tid(task), &amount)),
         Op::Assign { task, to } => outcome(e.try_assign(&w.tid(task), w.addr(to))),
         Op::Submit { task } => outcome(e.try_submit(&w.tid(task), &w.evidence(step))),
         Op::Reject { task } => outcome(e.try_reject(&w.tid(task))),
@@ -1046,11 +1076,11 @@ proptest! {
     #[test]
     fn p2_random_sequences_match_the_model(
         window in MIN_REVIEW_WINDOW_SECS..=7200,
-        ops in proptest::collection::vec(op(), 1..80),
+        ops in proptest::collection::vec(op(), 1..MAX_OPS),
     ) {
-        // Enough for every possible fund, so a failed transfer never hides
-        // a contract bug.
-        let start_balance = MAX_AMOUNT * TASKS as i128;
+        // Enough for every possible fund and top-up, so a failed transfer
+        // never hides a contract bug.
+        let start_balance = MAX_AMOUNT * TASKS as i128 + MAX_TOP_UP * MAX_OPS as i128;
         let w = World::new(window, start_balance);
         let mut m = Model {
             window,
@@ -1844,5 +1874,154 @@ proptest! {
         };
 
         prop_assert_eq!(run_case(false), run_case(true));
+    }
+
+    #[test]
+    fn p7_fee_and_payout_conservation_under_arbitrary_bps(
+        reward in 1_i128..1_000_000_000,
+        fee_bps in 0_u32..=500,
+        split_bps in 0_u32..=10_000,
+        dispute_outcome in 0_u8..3,
+    ) {
+        let initial_balance = reward + 1_000;
+        let w = World::new(MIN_REVIEW_WINDOW_SECS, initial_balance);
+        w.env.mock_all_auths();
+        if fee_bps > 0 {
+            w.escrow.set_treasury(&w.treasuries[0]);
+            w.escrow.set_fee_bps(&fee_bps);
+        }
+        let client = w.addr(Who::Client).clone();
+        let payee = w.addr(Who::PayeeA).clone();
+        let id = w.tid(1);
+        let deadline = w.now() + 3_600;
+        w.escrow.fund(&id, &client, &w.token.address, &reward, &deadline);
+        w.escrow.assign(&id, &payee);
+        w.escrow.submit(&id, &w.evidence(0x11));
+
+        match dispute_outcome {
+            0 => w.escrow.approve(&id),
+            1 => {
+                w.escrow.dispute(&id, &payee);
+                w.escrow.resolve(&id, &split_bps);
+            }
+            _ => {
+                w.escrow.dispute(&id, &payee);
+                w.advance(DEFAULT_DISPUTE_TIMEOUT_SECS);
+                w.escrow.settle_dispute_after_timeout(&id);
+            }
+        }
+
+        let client_bal = w.balance(Who::Client);
+        let payee_bal = w.balance(Who::PayeeA);
+        let treasury_bal = w.treasury_balance(0);
+        prop_assert_eq!(w.held(), 0);
+        prop_assert_eq!(client_bal + payee_bal + treasury_bal, initial_balance);
+    }
+
+    #[test]
+    fn p8_unauthorized_and_duplicate_ops_never_mutate_state(
+        reward in 10_i128..1_000_000,
+    ) {
+        let initial_balance = reward * 2 + 1_000;
+        let w = World::new(MIN_REVIEW_WINDOW_SECS, initial_balance);
+        w.env.mock_all_auths();
+        let client = w.addr(Who::Client).clone();
+        let payee = w.addr(Who::PayeeA).clone();
+        let id = w.tid(2);
+        let deadline = w.now() + 3_600;
+        w.escrow.fund(&id, &client, &w.token.address, &reward, &deadline);
+        w.escrow.assign(&id, &payee);
+
+        let snap = (
+            w.balance(Who::Client),
+            w.balance(Who::PayeeA),
+            w.held(),
+            w.escrow.get_task(&id).state,
+        );
+
+        // Duplicate fund and invalid refund/approve before submission must fail cleanly
+        prop_assert!(w.escrow.try_fund(&id, &client, &w.token.address, &reward, &deadline).is_err());
+        prop_assert!(w.escrow.try_refund(&id).is_err());
+        prop_assert!(w.escrow.try_approve(&id).is_err());
+
+        let after = (
+            w.balance(Who::Client),
+            w.balance(Who::PayeeA),
+            w.held(),
+            w.escrow.get_task(&id).state,
+        );
+        prop_assert_eq!(after, snap);
+    }
+}
+
+proptest! {
+    // The lifecycle model uses bps_of itself, so independently check its
+    // rounding identity across the full positive i128 domain.
+    #![proptest_config(ProptestConfig::with_cases(4096))]
+    #[test]
+    fn p9_complementary_splits_conserve_full_width_amounts(
+        amount in 0i128..=i128::MAX, rate in 0u32..=10_000
+    ) {
+        let (net, fee) = split_fee(amount, rate);
+        let complement = bps_of(amount, 10_000 - rate);
+        let dust = i128::from((amount % 10_000) * i128::from(rate) % 10_000 != 0);
+        prop_assert_eq!(net, complement + dust);
+        prop_assert_eq!(net.checked_add(fee), Some(amount));
+        prop_assert!(fee >= 0 && net >= 0);
+        prop_assert_eq!(bps_of(amount, 10_000), amount);
+        prop_assert_eq!(bps_of(amount, 0), 0);
+    }
+}
+proptest! {
+ #![proptest_config(ProptestConfig::with_cases(32))]
+ #[test]
+ fn milestone_conservation(amounts in proptest::collection::vec(1i128..100000,1..=10), count in 0usize..=10, rate in 0u32..=MAX_FEE_BPS, split in 0u32..=10000) {
+    let total=amounts.iter().sum::<i128>();
+    let w=World::new(MIN_REVIEW_WINDOW_SECS,total);
+    let c=&w.escrow;
+    let id=BytesN::from_array(&w.env,&[9;32]);
+    c.set_treasury(&w.treasuries[0]);
+    c.set_fee_bps(&rate);
+    let mut terms=soroban_sdk::Vec::new(&w.env);
+    for value in &amounts { terms.push_back((*value,w.now()+3600)); }
+    c.fund_milestones(&id,w.addr(Who::Client),&w.token.address,&total,&terms);
+    c.assign(&id,w.addr(Who::PayeeA));
+    let balances=|| w.held()+w.balance(Who::Client)+w.balance(Who::PayeeA)+w.treasury_balance(0);
+    let mut paid=0;
+    for (index,value) in amounts.iter().take(count).enumerate(){
+        let i=index as u32;
+        c.submit_milestone(&id,&i,&id);
+        c.approve_milestone(&id,&i);
+        paid+=value;
+        prop_assert_eq!(c.get_schedule(&id).paid_total,paid);
+        prop_assert_eq!(w.held(),total-paid);
+        prop_assert_eq!(balances(),total);
+    }
+    if paid<total{
+        c.dispute(&id,w.addr(Who::Client));
+        c.resolve(&id,&split);
+    }
+    prop_assert_eq!(w.held(),0);
+    prop_assert_eq!(balances(),total);
+ }
+}
+
+proptest! {
+    #[test]
+    fn only_current_admin_can_configure(accepted in any::<bool>(),role in 0usize..3,window in MIN_REVIEW_WINDOW_SECS..=MAX_REVIEW_WINDOW_SECS){
+        use soroban_sdk::{IntoVal,testutils::{MockAuth,MockAuthInvoke}};
+        let w=World::new(MIN_REVIEW_WINDOW_SECS,100);
+        let c=&w.escrow;
+        let original=c.get_config().admin;
+        let next=w.addr(Who::PayeeA);
+        c.propose_admin(next);
+        if accepted { c.accept_admin(); }
+        let signer=[&original,next,w.addr(Who::Outsider)][role];
+        let allowed=signer==if accepted {next} else {&original};
+        w.env.mock_auths(&[MockAuth{address:signer,invoke:&MockAuthInvoke{
+            contract:&c.address,fn_name:"set_review_window",args:(window,).into_val(&w.env),sub_invokes:&[]
+        }}]);
+        prop_assert_eq!(c.try_set_review_window(&window).is_ok(),allowed);
+        prop_assert_eq!(c.get_config().review_window,if allowed {window} else {MIN_REVIEW_WINDOW_SECS});
     }
 }

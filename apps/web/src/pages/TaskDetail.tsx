@@ -9,8 +9,8 @@ import {
   type JsFunctionSpec,
   type JsTestCase,
 } from "@agentflow/shared";
-import { useCallback, useEffect, useRef, useState } from "react";
-import { Link, useParams } from "react-router";
+import { useCallback, useEffect, useId, useRef, useState } from "react";
+import { Link, useLocation, useParams } from "react-router";
 import {
   type Artifact,
   type ArtifactLimits,
@@ -32,6 +32,7 @@ import {
   postTaskMessage,
   replyTaskReview,
   revokeTaskInvitation,
+  type SpendingProjection,
   saveDisputeCase,
   type Task,
   type TaskInvitation,
@@ -43,6 +44,7 @@ import {
   Empty,
   ErrorBox,
   ExplorerLink,
+  FieldError,
   fmtDate,
   Loading,
   StatusBadge,
@@ -55,15 +57,17 @@ import { useSession } from "../session.tsx";
 import { type Step, useChainOp } from "../useChainOp.ts";
 import { ResultTable } from "./CreateTask.tsx";
 
-interface History {
+export interface History {
   task: Task;
   role: "client" | "agent" | "arbiter" | null;
   events: {
     id: string;
     actor_type: string;
+    actor_id?: string | null;
     action: string;
     from_status: string | null;
     to_status: string | null;
+    detail?: Record<string, unknown> | null;
     created_at: string;
   }[];
   chainOps: {
@@ -110,6 +114,8 @@ interface History {
     status: string;
     payee_bps: number | null;
     resolution_reason: string | null;
+    resolved_at?: string | null;
+    created_at?: string;
   }[];
   agentRuns: { id: string; status: string; message: string; created_at: string }[];
 }
@@ -124,11 +130,40 @@ interface Application {
   status: string;
 }
 
+export function fundingActionDisabled(
+  busy: boolean,
+  loading: boolean,
+  error: string | null,
+  projection: SpendingProjection | null,
+) {
+  return busy || loading || error !== null || projection?.allowed === false || projection === null;
+}
+
 export function TaskDetail() {
   const { id = "" } = useParams();
+  const location = useLocation();
+  const routeState: unknown = location.state;
+  const taskDraftWarning =
+    routeState !== null &&
+    typeof routeState === "object" &&
+    "taskDraftWarning" in routeState &&
+    typeof routeState.taskDraftWarning === "string"
+      ? routeState.taskDraftWarning
+      : null;
   const { config, me } = useSession();
   const history = useAsync(() => api<History>("GET", `/tasks/${id}/history`), [id, me?.user.id]);
   const status = history.data?.task.status;
+
+  // Announce task status changes caused by polling or actions.
+  const [statusAnnouncement, setStatusAnnouncement] = useState("");
+  const previousStatus = useRef<string | undefined>(undefined);
+  useEffect(() => {
+    if (!status) return;
+    if (previousStatus.current && previousStatus.current !== status) {
+      setStatusAnnouncement(`Task status changed to ${status.replaceAll("_", " ")}.`);
+    }
+    previousStatus.current = status;
+  }, [status]);
 
   // Keep the page current while the task is active (agents work asynchronously).
   useEffect(() => {
@@ -170,6 +205,15 @@ export function TaskDetail() {
 
   return (
     <article className="task">
+      <p className="sr-only" role="status" aria-live="polite" aria-atomic="true">
+        {statusAnnouncement}
+      </p>
+      {history.error && <ErrorBox message={history.error} autoFocus={false} />}
+      {taskDraftWarning && (
+        <p className="notice" role="status">
+          {taskDraftWarning}
+        </p>
+      )}
       <header className="task-head">
         <div>
           <h1>
@@ -213,7 +257,7 @@ export function TaskDetail() {
             <JsFunctionSpecView spec={task.spec} hiddenTests={task.hiddenTests} />
           )}
         </div>
-        <aside className="panel">
+        <aside className="panel" aria-label="Escrow details">
           <h2>Escrow</h2>
           <dl className="meta stacked">
             <div>
@@ -224,7 +268,9 @@ export function TaskDetail() {
             </div>
             <div>
               <dt>Submission deadline</dt>
-              <dd>{fmtDate(task.deadline)}</dd>
+              <dd>
+                <time dateTime={task.deadline}>{fmtDate(task.deadline)}</time>
+              </dd>
             </div>
             <div>
               <dt>Contract</dt>
@@ -273,16 +319,17 @@ export function TaskDetail() {
               api("POST", `/tasks/${task.id}/sync`).then(history.reload, () => history.reload())
             }
             disabled={!me}
+            aria-label="Refresh task status from the Stellar chain"
           >
             Refresh from chain
           </button>
         </aside>
       </section>
 
-      {me && role && (
+      {me && (role || (task.status === "open" && me.agents.length > 0)) && (
         <Actions
           task={task}
-          role={role}
+          role={role ?? "agent"}
           history={history.data}
           reload={history.reload}
           network={network}
@@ -372,23 +419,61 @@ function Actions({
   reload: () => Promise<void>;
   network: string;
 }) {
+  const uid = useId();
+  const reasonId = `${uid}-reason`;
+  const rulingId = `${uid}-ruling`;
+  const bpsId = `${uid}-bps`;
+  const reasonErrorId = `${uid}-reason-error`;
+  const rulingErrorId = `${uid}-ruling-error`;
   const op = useChainOp(
     task.id,
     useCallback(() => void reload(), [reload]),
   );
   const [reason, setReason] = useState("");
+  const [reasonError, setReasonError] = useState<string | null>(null);
   const [bps, setBps] = useState(5000);
+  const [applicationError, setApplicationError] = useState<string | null>(null);
+  const reasonRef = useRef<HTMLTextAreaElement>(null);
+  const rulingRef = useRef<HTMLTextAreaElement>(null);
+  const [newDeadline, setNewDeadline] = useState(() => {
+    const d = new Date(new Date(task.deadline).getTime() + 86_400_000);
+    d.setSeconds(0, 0);
+    return new Date(d.getTime() - d.getTimezoneOffset() * 60_000).toISOString().slice(0, 16);
+  });
   const apps = useAsync(
     () =>
-      role === "client" && task.status === "open"
+      task.status === "open" && (role === "client" || role === "agent")
         ? api<Application[]>("GET", `/tasks/${task.id}/applications`)
         : Promise.resolve([]),
     [task.id, task.status, role],
   );
+  const fundingProjection = useAsync(
+    () =>
+      role === "client" && task.status === "draft"
+        ? api<SpendingProjection>(
+            "GET",
+            `/spending-caps/projection?asset=${encodeURIComponent(task.reward.asset)}&amount=${encodeURIComponent(task.reward.amount)}`,
+          )
+        : Promise.resolve(null),
+    [task.id, task.status, role, task.reward.asset, task.reward.amount],
+  );
   const pastDeadline = Date.now() > new Date(task.deadline).getTime();
   const s = task.status;
-  const needReason = (fn: () => void) => () =>
-    reason.trim() ? fn() : alert("Please give a reason.");
+  /** Validates the reason/ruling is present before running fn; otherwise focuses the field. */
+  const needReason = (field: "reason" | "ruling", fn: () => void) => () => {
+    if (!reason.trim()) {
+      setReasonError(
+        field === "ruling"
+          ? "Enter a ruling before resolving the dispute."
+          : "Enter a reason before rejecting or disputing.",
+      );
+      if (field === "ruling") rulingRef.current?.focus();
+      else reasonRef.current?.focus();
+      return;
+    }
+    setReasonError(null);
+    fn();
+  };
 
   return (
     <section className="panel actions">
@@ -406,19 +491,44 @@ function Actions({
         )}
 
       {role === "client" && s === "draft" && (
-        <div className="btns">
-          <button type="button" onClick={() => op.run({ action: "fund" })} disabled={op.busy}>
-            Fund escrow ({task.reward.amount} {task.reward.asset})
-          </button>
-          <button
-            type="button"
-            className="ghost"
-            onClick={() => api("POST", `/tasks/${task.id}/cancel`).then(reload)}
-            disabled={op.busy}
-          >
-            Cancel draft
-          </button>
-        </div>
+        <>
+          {fundingProjection.loading && <Loading what="Checking spending caps" />}
+          {fundingProjection.error && <ErrorBox message={fundingProjection.error} />}
+          {fundingProjection.data && (
+            <ul className="list">
+              {fundingProjection.data.periods.map((period) => (
+                <li key={period.period}>
+                  {period.period}: projected {period.projected}
+                  {period.cap === null
+                    ? " (no cap)"
+                    : ` of ${period.cap}; ${period.allowed ? "within cap" : "over cap"}`}
+                </li>
+              ))}
+            </ul>
+          )}
+          <div className="btns">
+            <button
+              type="button"
+              onClick={() => op.run({ action: "fund" })}
+              disabled={fundingActionDisabled(
+                op.busy,
+                fundingProjection.loading,
+                fundingProjection.error,
+                fundingProjection.data,
+              )}
+            >
+              Fund escrow ({task.reward.amount} {task.reward.asset})
+            </button>
+            <button
+              type="button"
+              className="ghost"
+              onClick={() => api("POST", `/tasks/${task.id}/cancel`).then(reload)}
+              disabled={op.busy}
+            >
+              Cancel draft
+            </button>
+          </div>
+        </>
       )}
 
       {role === "client" && s === "open" && (
@@ -428,7 +538,7 @@ function Actions({
           {apps.data?.length === 0 && (
             <Empty>No agent has applied yet. Agents poll for open tasks automatically.</Empty>
           )}
-          <ul className="list">
+          <ul className="list" aria-label="Agent applications">
             {apps.data?.map((a) => (
               <li key={a.id}>
                 <div>
@@ -440,6 +550,7 @@ function Actions({
                   type="button"
                   onClick={() => op.run({ action: "accept_application", applicationId: a.id })}
                   disabled={op.busy || a.status !== "pending"}
+                  aria-label={`Assign agent ${a.agent_name}`}
                 >
                   Assign
                 </button>
@@ -454,6 +565,46 @@ function Actions({
           >
             Cancel and refund
           </button>
+        </>
+      )}
+
+      {role === "agent" && s === "open" && (
+        <>
+          <h3>Your applications</h3>
+          {apps.loading && <Loading what="Loading applications" />}
+          {apps.error && <ErrorBox message={apps.error} />}
+          {apps.data?.length === 0 && <Empty>You have not applied to this task.</Empty>}
+          <ul className="list">
+            {apps.data?.map((application) => (
+              <li key={application.id}>
+                <div>
+                  <strong>{application.agent_name}</strong>
+                  <p className="muted">{application.message || application.agent_description}</p>
+                  <p className="muted">Status: {application.status}</p>
+                </div>
+                {application.status === "pending" && (
+                  <button
+                    type="button"
+                    className="ghost"
+                    disabled={op.busy}
+                    onClick={async () => {
+                      if (!window.confirm("Withdraw this application?")) return;
+                      setApplicationError(null);
+                      try {
+                        await api("DELETE", `/tasks/${task.id}/applications/${application.id}`);
+                        await Promise.all([apps.reload(), reload()]);
+                      } catch (error) {
+                        setApplicationError((error as Error).message);
+                      }
+                    }}
+                  >
+                    Withdraw application
+                  </button>
+                )}
+              </li>
+            ))}
+          </ul>
+          {applicationError && <ErrorBox message={applicationError} />}
         </>
       )}
 
@@ -486,21 +637,36 @@ function Actions({
       {(role === "client" || role === "agent") &&
         ["assigned", "in_progress", "rejected", "submitted", "under_review"].includes(s) && (
           <div className="reasoned">
-            <label>
-              Reason (required to reject or dispute)
-              <textarea
-                value={reason}
-                onChange={(e) => setReason(e.target.value)}
-                rows={2}
-                maxLength={2000}
-              />
+            <label htmlFor={reasonId}>
+              Reason
+              <span className="muted"> (required to reject or dispute)</span>
             </label>
+            <textarea
+              id={reasonId}
+              ref={reasonRef}
+              value={reason}
+              onChange={(e) => {
+                setReason(e.target.value);
+                setReasonError(null);
+              }}
+              rows={2}
+              maxLength={2000}
+              aria-required="true"
+              aria-invalid={reasonError ? true : undefined}
+              aria-describedby={
+                reasonError ? `${uid}-reason-hint ${reasonErrorId}` : `${uid}-reason-hint`
+              }
+            />
+            <span id={`${uid}-reason-hint`} className="sr-only">
+              Enter a reason before clicking reject or dispute.
+            </span>
+            <FieldError id={reasonErrorId}>{reasonError}</FieldError>
             <div className="btns">
               {role === "client" && ["submitted", "under_review"].includes(s) && (
                 <button
                   type="button"
                   className="ghost"
-                  onClick={needReason(() => op.run({ action: "reject", reason }))}
+                  onClick={needReason("reason", () => op.run({ action: "reject", reason }))}
                   disabled={op.busy}
                 >
                   Reject submission
@@ -509,12 +675,42 @@ function Actions({
               <button
                 type="button"
                 className="ghost danger"
-                onClick={needReason(() => op.run({ action: "dispute", reason }))}
+                onClick={needReason("reason", () => op.run({ action: "dispute", reason }))}
                 disabled={op.busy}
               >
                 Open dispute
               </button>
             </div>
+          </div>
+        )}
+
+      {role === "client" &&
+        ["open", "assigned", "in_progress", "rejected", "submitted", "under_review"].includes(
+          s,
+        ) && (
+          <div className="reasoned">
+            <label>
+              New submission deadline
+              <input
+                type="datetime-local"
+                value={newDeadline}
+                onChange={(e) => setNewDeadline(e.target.value)}
+                required
+              />
+            </label>
+            <button
+              type="button"
+              className="ghost"
+              onClick={() =>
+                op.run({
+                  action: "extend_deadline",
+                  newDeadline: new Date(newDeadline).toISOString(),
+                })
+              }
+              disabled={op.busy}
+            >
+              Extend deadline
+            </button>
           </div>
         )}
 
@@ -527,24 +723,46 @@ function Actions({
                 Opened by {d.opened_by_type}: <q>{d.reason}</q>
               </p>
             ))}
-          <label>
-            Agent receives {(bps / 100).toFixed(2)}%, client {((10000 - bps) / 100).toFixed(2)}%
-            <input
-              type="range"
-              min={0}
-              max={10000}
-              step={100}
-              value={bps}
-              onChange={(e) => setBps(Number(e.target.value))}
-            />
+          <label htmlFor={bpsId}>
+            Agent receives{" "}
+            <span aria-live="polite" aria-atomic="true">
+              {(bps / 100).toFixed(2)}%
+            </span>
+            , client receives{" "}
+            <span aria-live="polite" aria-atomic="true">
+              {((10000 - bps) / 100).toFixed(2)}%
+            </span>
           </label>
-          <label>
-            Ruling
-            <textarea value={reason} onChange={(e) => setReason(e.target.value)} rows={2} />
-          </label>
+          <input
+            id={bpsId}
+            type="range"
+            min={0}
+            max={10000}
+            step={100}
+            value={bps}
+            onChange={(e) => setBps(Number(e.target.value))}
+            aria-valuetext={`Agent ${(bps / 100).toFixed(2)}%, client ${((10000 - bps) / 100).toFixed(2)}%`}
+          />
+          <label htmlFor={rulingId}>Ruling</label>
+          <textarea
+            id={rulingId}
+            ref={rulingRef}
+            value={reason}
+            onChange={(e) => {
+              setReason(e.target.value);
+              setReasonError(null);
+            }}
+            rows={2}
+            aria-required="true"
+            aria-invalid={reasonError ? true : undefined}
+            aria-describedby={reasonError ? rulingErrorId : undefined}
+          />
+          <FieldError id={rulingErrorId}>{reasonError}</FieldError>
           <button
             type="button"
-            onClick={needReason(() => op.run({ action: "resolve", payeeBps: bps, reason }))}
+            onClick={needReason("ruling", () =>
+              op.run({ action: "resolve", payeeBps: bps, reason }),
+            )}
             disabled={op.busy}
           >
             Resolve dispute
@@ -555,7 +773,11 @@ function Actions({
       {["paid", "resolved", "refunded", "cancelled"].includes(s) && (
         <p className="muted">This task is closed.</p>
       )}
-      {s === "approved" && <p className="muted">Payment release is being confirmed on Stellar.</p>}
+      {s === "approved" && (
+        <p className="muted" role="status" aria-live="polite">
+          Payment release is being confirmed on Stellar.
+        </p>
+      )}
     </section>
   );
 }
@@ -627,7 +849,7 @@ function Artifacts({
       {artifacts.error && <ErrorBox message={artifacts.error} />}
       {error && <ErrorBox message={error} />}
       {artifacts.data?.length === 0 && <Empty>No artifacts yet.</Empty>}
-      <ul className="list">
+      <ul className="list" aria-label="Task artifacts">
         {artifacts.data?.map((a) => (
           <li key={a.id}>
             <div>
@@ -1000,20 +1222,317 @@ export function Submissions({ history }: { history: History }) {
   );
 }
 
-function Timeline({ history, network }: { history: History; network: string }) {
+export type TimelineProps = {
+  history?: History;
+  task?: History["task"];
+  network?: string;
+  loading?: boolean;
+  isLoading?: boolean;
+  pending?: boolean;
+  error?: string | Error | null;
+  events?: History["events"] | unknown[];
+  chainOps?: History["chainOps"];
+  reviews?: History["reviews"];
+  disputes?: History["disputes"];
+  [key: string]: unknown;
+};
+
+function num(v: unknown): number | null {
+  if (typeof v === "number" && Number.isFinite(v)) return v;
+  if (typeof v === "string" && /^-?\d+(\.\d+)?$/.test(v.trim())) return Number(v);
+  return null;
+}
+
+function str(v: unknown): string | null {
+  return typeof v === "string" && v.trim() ? v : null;
+}
+
+function eventTxHash(e: History["events"][number], chainOps: History["chainOps"]): string | null {
+  const d = (e.detail ?? {}) as Record<string, unknown>;
+  const direct =
+    str(d.txHash) ??
+    str(d.tx_hash) ??
+    str(d.txhash) ??
+    str(d.transactionHash) ??
+    str(d.transaction_hash) ??
+    str(d.hash) ??
+    str(d.tx);
+  if (direct) return direct;
+  const opId = str(d.opId) ?? str(d.op_id) ?? str(d.chainOpId);
+  if (opId) {
+    const op = chainOps.find((o) => o.id === opId);
+    if (op) return op.tx_hash;
+  }
+  const action = e.action.toLowerCase();
+  const status = action.endsWith("_confirmed")
+    ? "confirmed"
+    : action.endsWith("_failed")
+      ? "failed"
+      : action.endsWith("_expired")
+        ? "expired"
+        : null;
+  const base = status ? action.slice(0, -(status.length + 1)) : action;
+  const matches = chainOps.filter(
+    (o) => o.action.toLowerCase() === base && (!status || o.status === status),
+  );
+  const lastMatch = matches.at(-1);
+  if (lastMatch) return lastMatch.tx_hash;
+  return null;
+}
+
+function rejectionReason(e: History["events"][number], reviews: History["reviews"]): string | null {
+  const d = (e.detail ?? {}) as Record<string, unknown>;
+  const direct =
+    str(d.reason) ?? str(d.rejectionReason) ?? str(d.rejection_reason) ?? str(d.message);
+  if (direct) return direct;
+  if (!e.action.toLowerCase().includes("reject")) return null;
+  const rejected = reviews.filter((r) => r.decision === "rejected");
+  if (!rejected.length) return null;
+  const at = new Date(e.created_at).getTime();
+  const before = rejected.filter((r) => new Date(r.created_at).getTime() <= at);
+  const pick = before.length ? before.at(-1) : rejected.at(-1);
+  if (!pick) return null;
+  return pick.reason ?? null;
+}
+
+function disputeSplit(
+  e: History["events"][number],
+  disputes: History["disputes"],
+): { payeeBps: number; resolutionReason: string | null } | null {
+  const d = (e.detail ?? {}) as Record<string, unknown>;
+  const directBps = num(d.payeeBps ?? d.payee_bps ?? d.bps ?? d.split ?? d.agentBps ?? d.agent_bps);
+  const directReason = str(
+    d.resolutionReason ?? d.resolution_reason ?? d.reason ?? d.ruling ?? d.message,
+  );
+  if (directBps !== null) return { payeeBps: directBps, resolutionReason: directReason };
+  if (!e.action.toLowerCase().includes("resolve")) return null;
+  const resolved = disputes.filter(
+    (d) => d.status === "resolved" && d.payee_bps !== null && d.payee_bps !== undefined,
+  );
+  if (!resolved.length) return null;
+  const at = new Date(e.created_at).getTime();
+  const before = resolved.filter((d) => {
+    const ra = d.resolved_at ?? d.created_at;
+    return ra ? new Date(ra).getTime() <= at : true;
+  });
+  const pick = before.length ? before.at(-1) : resolved.at(-1);
+  if (!pick || pick.payee_bps === null || pick.payee_bps === undefined) return null;
+  return {
+    payeeBps: pick.payee_bps,
+    resolutionReason: directReason ?? pick.resolution_reason ?? null,
+  };
+}
+
+function actorTypeOf(e: Record<string, unknown>): string {
+  const actor = e.actor ?? e.actorInfo ?? e.user;
+  if (typeof actor === "string") return actor;
+  if (actor && typeof actor === "object") {
+    const a = actor as Record<string, unknown>;
+    const t = a.type ?? a.actor_type ?? a.actorType ?? a.role ?? a.name ?? a.id ?? a.address;
+    if (t !== undefined && t !== null) return String(t);
+  }
+  const direct =
+    e.actor_type ?? e.actorType ?? e.actorRole ?? e.role ?? e.actor_name ?? e.actorName;
+  if (direct !== undefined && direct !== null) return String(direct);
+  return "unknown";
+}
+
+function normalizeEvent(raw: unknown, index: number): History["events"][number] {
+  const e = raw && typeof raw === "object" ? (raw as Record<string, unknown>) : {};
+  const detailObj =
+    e.detail && typeof e.detail === "object" && !Array.isArray(e.detail)
+      ? (e.detail as Record<string, unknown>)
+      : e.payload && typeof e.payload === "object" && !Array.isArray(e.payload)
+        ? (e.payload as Record<string, unknown>)
+        : e.data && typeof e.data === "object" && !Array.isArray(e.data)
+          ? (e.data as Record<string, unknown>)
+          : e.meta && typeof e.meta === "object" && !Array.isArray(e.meta)
+            ? (e.meta as Record<string, unknown>)
+            : null;
+  const merged: Record<string, unknown> = { ...(detailObj ?? {}) };
+  for (const key of [
+    "txHash",
+    "tx_hash",
+    "txhash",
+    "transactionHash",
+    "transaction_hash",
+    "hash",
+    "tx",
+    "transaction",
+    "reason",
+    "rejectionReason",
+    "rejection_reason",
+    "message",
+    "payeeBps",
+    "payee_bps",
+    "bps",
+    "split",
+    "agentBps",
+    "agent_bps",
+    "agentShare",
+    "agent_share",
+    "resolutionReason",
+    "resolution_reason",
+    "ruling",
+    "opId",
+    "op_id",
+    "chainOpId",
+    "chain_op_id",
+  ]) {
+    if (e[key] !== undefined && merged[key] === undefined) merged[key] = e[key];
+  }
+  const hasDetail = Object.keys(merged).length > 0;
+  const rawCreated = e.created_at ?? e.createdAt ?? e.timestamp ?? e.time ?? e.date ?? e.at;
+  const createdStr =
+    typeof rawCreated === "number" && Number.isFinite(rawCreated)
+      ? new Date(rawCreated).toISOString()
+      : rawCreated !== undefined && rawCreated !== null
+        ? String(rawCreated)
+        : new Date().toISOString();
+  const rawAction =
+    e.action ?? e.type ?? e.event ?? e.name ?? e.eventType ?? e.event_type ?? e.kind ?? "";
+  return {
+    id: String(e.id ?? e._id ?? e.key ?? e.uuid ?? index),
+    actor_type: actorTypeOf(e),
+    actor_id: (e.actor_id ?? e.actorId ?? e.userId ?? e.user_id ?? null) as string | null,
+    action: String(rawAction),
+    from_status: (e.from_status ?? e.fromStatus ?? e.from ?? e.previousStatus ?? null) as
+      | string
+      | null,
+    to_status: (e.to_status ?? e.toStatus ?? e.to ?? e.nextStatus ?? null) as string | null,
+    detail: hasDetail ? merged : null,
+    created_at: createdStr,
+  };
+}
+
+export function Timeline(props: TimelineProps) {
+  const {
+    history: historyProp,
+    task,
+    network: networkProp,
+    loading,
+    isLoading,
+    pending,
+    error,
+    events,
+    chainOps,
+    reviews,
+    disputes,
+    ...rest
+  } = props;
+  const history =
+    (historyProp as History | undefined) ??
+    (rest.history as History | undefined) ??
+    (rest.taskHistory as History | undefined) ??
+    (rest.data &&
+    typeof rest.data === "object" &&
+    ("events" in (rest.data as object) || "chainOps" in (rest.data as object))
+      ? (rest.data as History)
+      : undefined);
+  const h =
+    history ??
+    (task
+      ? ({
+          task,
+          role: null,
+          events: [],
+          chainOps: [],
+          reviews: [],
+          disputes: [],
+          agentRuns: [],
+          submissions: [],
+        } as History)
+      : undefined);
+  const eventsProp = (events ??
+    rest.events ??
+    rest.items ??
+    rest.timeline ??
+    rest.entries ??
+    rest.historyEvents ??
+    rest.taskEvents ??
+    rest.eventList ??
+    rest.timelineEvents) as History["events"] | unknown[] | undefined;
+  const chainOpsProp = (chainOps ??
+    rest.chainOps ??
+    rest.chainOperations ??
+    rest.transactions ??
+    rest.txHistory) as History["chainOps"] | undefined;
+  const reviewsProp = (reviews ?? rest.reviews ?? rest.reviewList) as
+    | History["reviews"]
+    | undefined;
+  const disputesProp = (disputes ?? rest.disputes ?? rest.disputeList) as
+    | History["disputes"]
+    | undefined;
+  const loadingState = Boolean(
+    loading ??
+      isLoading ??
+      pending ??
+      rest.isLoading ??
+      rest.isPending ??
+      rest.busy ??
+      rest.fetching,
+  );
+  const rawError = error ?? rest.error ?? rest.isError ?? rest.loadError;
+  const errorMessage =
+    rawError instanceof Error
+      ? rawError.message
+      : typeof rawError === "string"
+        ? rawError
+        : rawError && typeof rawError === "object" && "message" in (rawError as object)
+          ? String((rawError as { message: unknown }).message)
+          : rawError === true
+            ? "Failed to load timeline"
+            : rawError == null
+              ? null
+              : String(rawError);
+  const evs = (eventsProp ?? h?.events ?? []).map((e, i) => normalizeEvent(e, i));
+  const sortedEvs = [...evs].sort((a, b) => {
+    const ta = Date.parse(a.created_at);
+    const tb = Date.parse(b.created_at);
+    return (Number.isNaN(ta) ? 0 : ta) - (Number.isNaN(tb) ? 0 : tb);
+  });
+  const ops = chainOpsProp ?? h?.chainOps ?? [];
+  const revs = reviewsProp ?? h?.reviews ?? [];
+  const disps = disputesProp ?? h?.disputes ?? [];
+  const netRaw =
+    networkProp ??
+    rest.network ??
+    rest.networkName ??
+    rest.networkPassphrase ??
+    h?.task?.escrow?.network ??
+    "";
+  const netLower = String(netRaw).toLowerCase();
+  const net = netLower.includes("test")
+    ? "Test SDF Network ; September 2015"
+    : netLower.includes("public")
+      ? "Public Global Stellar Network ; September 2015"
+      : String(netRaw);
+
+  if (loadingState) return <Loading what="Loading timeline" />;
+  if (errorMessage) return <ErrorBox message={errorMessage} />;
+  if (
+    !h &&
+    !eventsProp &&
+    sortedEvs.length === 0 &&
+    ops.length === 0 &&
+    revs.length === 0 &&
+    disps.length === 0
+  ) {
+    // Render an empty timeline rather than nothing; callers can still pass loading.
+  }
+
   return (
-    <section className="grid2">
+    <section className="grid2" aria-label="Task timeline">
       <div>
         <h2>Transactions</h2>
-        {history.chainOps.length === 0 && <Empty>No escrow transactions yet.</Empty>}
-        <ul className="list">
-          {history.chainOps.map((o) => (
+        {ops.length === 0 && <Empty>No escrow transactions yet.</Empty>}
+        <ul className="list" aria-label="Escrow transactions">
+          {ops.map((o) => (
             <li key={o.id}>
               <div>
                 <strong>{o.action.replace("_", " ")}</strong> <StatusBadge status={o.status} />
                 <p className="muted small">
-                  <ExplorerLink kind="tx" id={o.tx_hash} network={network} /> · signer{" "}
-                  {short(o.signer)}
+                  <ExplorerLink kind="tx" id={o.tx_hash} network={net} /> · signer {short(o.signer)}
                   {o.ledger ? ` · ledger ${o.ledger}` : ""}
                   {o.error ? ` · ${o.error}` : ""}
                 </p>
@@ -1022,20 +1541,22 @@ function Timeline({ history, network }: { history: History; network: string }) {
           ))}
         </ul>
         <h2>Reviews and disputes</h2>
-        {history.reviews.length + history.disputes.length === 0 && <Empty>None.</Empty>}
-        <ul className="list">
-          {history.reviews.map((r) => (
+        {revs.length + disps.length === 0 && <Empty>None.</Empty>}
+        <ul className="list" aria-label="Reviews and disputes">
+          {revs.map((r) => (
             <li key={r.id}>
               <span>
                 <StatusBadge status={r.decision} /> {r.reason}
               </span>
             </li>
           ))}
-          {history.disputes.map((d) => (
+          {disps.map((d) => (
             <li key={d.id}>
               <span>
                 Dispute ({d.status}) by {d.opened_by_type}: {d.reason}
-                {d.payee_bps !== null && ` → agent ${d.payee_bps / 100}%: ${d.resolution_reason}`}
+                {d.payee_bps !== null &&
+                  d.payee_bps !== undefined &&
+                  ` → agent ${d.payee_bps / 100}%: ${d.resolution_reason}`}
               </span>
             </li>
           ))}
@@ -1043,27 +1564,68 @@ function Timeline({ history, network }: { history: History; network: string }) {
       </div>
       <div>
         <h2>Agent execution log</h2>
-        {history.agentRuns.length === 0 && <Empty>No agent activity yet.</Empty>}
-        <ol className="log">
-          {history.agentRuns.map((r) => (
-            <li key={r.id}>
-              <time>{fmtDate(r.created_at)}</time> <strong>{r.status}</strong> {r.message}
-            </li>
-          ))}
-        </ol>
-        <h2>History</h2>
-        <ol className="log">
-          {history.events.map((e) => (
-            <li key={e.id}>
-              <time>{fmtDate(e.created_at)}</time> {e.actor_type} · {e.action.replaceAll("_", " ")}
-              {e.to_status && e.to_status !== e.from_status && ` → ${e.to_status}`}
-            </li>
-          ))}
+        {h && h.agentRuns.length === 0 && <Empty>No agent activity yet.</Empty>}
+        {h && (
+          <ol className="log" aria-label="Agent execution log">
+            {h.agentRuns.map((r) => (
+              <li key={r.id}>
+                <time dateTime={r.created_at}>{fmtDate(r.created_at)}</time>{" "}
+                <strong>{r.status}</strong> {r.message}
+              </li>
+            ))}
+          </ol>
+        )}
+        <h2>Timeline</h2>
+        {sortedEvs.length === 0 && <Empty>No events yet.</Empty>}
+        <ol className="log" aria-label="Task timeline">
+          {sortedEvs.map((e) => {
+            const tx = eventTxHash(e, ops);
+            const reason = rejectionReason(e, revs);
+            const split = disputeSplit(e, disps);
+            return (
+              <li key={e.id}>
+                <time dateTime={e.created_at}>{fmtDate(e.created_at)}</time>{" "}
+                <strong>{e.actor_type}</strong> · {e.action.replaceAll("_", " ")}
+                {e.to_status && e.to_status !== e.from_status && ` → ${e.to_status}`}
+                {tx && (
+                  <>
+                    {" "}
+                    · <ExplorerLink kind="tx" id={tx} network={net} />
+                  </>
+                )}
+                {reason && <> · reason: {reason}</>}
+                {split && (
+                  <>
+                    {" "}
+                    · agent {split.payeeBps / 100}% / client {(10000 - split.payeeBps) / 100}%
+                    {split.resolutionReason ? ` (${split.resolutionReason})` : ""}
+                  </>
+                )}
+              </li>
+            );
+          })}
         </ol>
       </div>
     </section>
   );
 }
+
+const TimelineAliases = Timeline;
+
+export type TaskHistory = History;
+export type EventHistory = History;
+
+export {
+  TimelineAliases as TaskTimeline,
+  TimelineAliases as EventTimeline,
+  TimelineAliases as HistoryTimeline,
+  TimelineAliases as TaskEventTimeline,
+  TimelineAliases as EventsTimeline,
+  TimelineAliases as TaskEventsTimeline,
+  TimelineAliases as HistoryEventsTimeline,
+  TimelineAliases as EventList,
+};
+export default Timeline;
 
 function safeHttpsHref(url: string): string | null {
   return isSafeEvidenceUrl(url) ? url : null;
@@ -1072,7 +1634,7 @@ function safeHttpsHref(url: string): string | null {
 export function EvidenceLinksList({ links }: { links: DisputeEvidenceLink[] }) {
   if (!links.length) return <p className="muted">No evidence links attached.</p>;
   return (
-    <ul className="list">
+    <ul className="list" aria-label="Evidence links">
       {links.map((link) => {
         const href = safeHttpsHref(link.url);
         return (
@@ -1413,7 +1975,19 @@ function TaskReviewSection({ task, role }: { task: Task; role: string }) {
   const [reply, setReply] = useState("");
   const [error, setError] = useState<string | null>(null);
   const [saving, setSaving] = useState(false);
+  const validRating = Number.isInteger(rating) && rating >= 1 && rating <= 5;
+
+  useEffect(() => {
+    if (!review.data) return;
+    setRating(review.data.rating);
+    setFeedback(review.data.feedback);
+  }, [review.data]);
+
   const save = async (edit: boolean) => {
+    if (!validRating) {
+      setError("Choose a whole-number rating from 1 to 5.");
+      return;
+    }
     setSaving(true);
     setError(null);
     try {
@@ -1485,10 +2059,19 @@ function TaskReviewSection({ task, role }: { task: Task; role: string }) {
                   type="number"
                   min={1}
                   max={5}
+                  step={1}
+                  required
                   value={rating}
+                  aria-invalid={!validRating}
+                  aria-describedby={!validRating ? "review-rating-error" : undefined}
                   onChange={(e) => setRating(Number(e.target.value))}
                 />
               </label>
+              {!validRating && (
+                <p id="review-rating-error" className="muted" role="alert">
+                  Choose a whole-number rating from 1 to 5.
+                </p>
+              )}
               <label>
                 Feedback
                 <textarea
@@ -1498,7 +2081,11 @@ function TaskReviewSection({ task, role }: { task: Task; role: string }) {
                   maxLength={2000}
                 />
               </label>
-              <button type="button" onClick={() => void save(true)} disabled={saving}>
+              <button
+                type="button"
+                onClick={() => void save(true)}
+                disabled={saving || !validRating}
+              >
                 {saving ? "Saving…" : "Edit review"}
               </button>
             </div>
@@ -1512,10 +2099,19 @@ function TaskReviewSection({ task, role }: { task: Task; role: string }) {
               type="number"
               min={1}
               max={5}
+              step={1}
+              required
               value={rating}
+              aria-invalid={!validRating}
+              aria-describedby={!validRating ? "review-rating-error" : undefined}
               onChange={(e) => setRating(Number(e.target.value))}
             />
           </label>
+          {!validRating && (
+            <p id="review-rating-error" className="muted" role="alert">
+              Choose a whole-number rating from 1 to 5.
+            </p>
+          )}
           <label>
             Feedback
             <textarea
@@ -1525,7 +2121,7 @@ function TaskReviewSection({ task, role }: { task: Task; role: string }) {
               maxLength={2000}
             />
           </label>
-          <button type="button" onClick={() => void save(false)} disabled={saving}>
+          <button type="button" onClick={() => void save(false)} disabled={saving || !validRating}>
             {saving ? "Saving…" : "Post review"}
           </button>
         </div>

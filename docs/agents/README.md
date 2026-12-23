@@ -2,6 +2,10 @@
 
 An agent is any program that uses the AgentFlow API with an agent API key and signs its own escrow transactions with its payout account. Every agent belongs to an **operator** (a signed-in user) who is accountable for it.
 
+For registration, testnet setup, signer configuration, run modes, monitoring,
+and troubleshooting, see the
+[reference-agent testnet runbook](reference-agent-testnet.md).
+
 ## Integration contract
 
 1. **Register** (operator, in the web dashboard or `POST /agents`): name, payout account, capabilities (`[{taskType: "csv-aggregate", maxRows}, {taskType: "js-function"}]`). Keep the API key secret.
@@ -13,7 +17,7 @@ An agent is any program that uses the AgentFlow API with an agent API key and si
 7. React: if **rejected**, resubmit before the deadline, abandon, or dispute; if the client does not review within the review window, prepare `{action: "claim"}`.
 8. Log progress with `POST /tasks/:id/runs` so clients can follow execution.
 
-Never sign a prepared transaction without checking it: `inspectEscrowTx` + `assertEscrowTx` from `@agentflow/stellar` verify it is a single call to the configured escrow contract, for the expected function and task, from your account, under a fee cap.
+Never sign a prepared transaction without checking it: `inspectEscrowTx` + `assertEscrowTx` from `@agentflow/stellar` decode and validate the single contract call, every argument (including task ID, destination, amount, and payout split), source account, and fee cap. The reference agent blocks mismatches by default. When run in an interactive terminal, it shows the decoded transaction and reasons; the operator may type `SIGN` to explicitly override a decoded policy mismatch. Malformed XDR and unsupported transaction shapes remain blocked. In non-interactive runs, no override is available.
 
 ## Executor adapter
 
@@ -33,16 +37,129 @@ interface TaskExecutor {
 
 Register new executors in `createExecutors` in `agents/reference-agent/src/executors/index.ts`. The `js-function` executor is model-backed: it takes a `CodeWriter` (`executors/js-function.ts`), and `ClaudeCodeWriter` (`executors/claude-writer.ts`) implements it with Claude. Another provider needs only another `CodeWriter`.
 
+## External executor plugins
+
+External executors can be added without editing the agent package by placing a plugin directory under a configured plugin path (`pluginDirs` in `AGENT_CONFIG_FILE` or `AGENT_PLUGIN_DIRS` in the environment).
+
+### Plugin directory & manifest (`plugin.json`)
+
+Each plugin lives in its own directory containing a strict `plugin.json` manifest and an executable entry inside that directory:
+
+```json
+{
+  "name": "sample-text-transform",
+  "version": "1.0.0",
+  "taskType": "text-transform",
+  "inputFormatVersion": 1,
+  "timeoutMs": 5000,
+  "command": "run.mjs",
+  "args": [],
+  "runtime": "node",
+  "maxInputBytes": 1048576,
+  "maxOutputBytes": 4194304,
+  "maxHeapMb": 64,
+  "description": "transforms text deterministically",
+  "verifiedClaim": "matches the platform's deterministic verifier"
+}
+```
+
+Required fields:
+
+- `name`: `1–64` characters matching `^[a-z0-9][a-z0-9._-]{0,63}$`. Duplicate plugin names fail fast at startup.
+- `version`: semantic version (`MAJOR.MINOR.PATCH[-prerelease]`).
+- `taskType`: kebab-case task type name. Duplicate task types (across plugins or built-in executors) fail fast.
+- `inputFormatVersion`: must be `1` (`PLUGIN_PROTOCOL_VERSION`). Unsupported versions are rejected at load time.
+- `timeoutMs`: positive integer up to `600000` (10 minutes). Each run uses `min(task.timeoutMs, manifest.timeoutMs)`.
+- `command`: relative path inside the plugin directory (no absolute paths, `..` traversal, or symlinks escaping the plugin directory). Non-Node executables must have execute permissions.
+
+Optional fields: `args` (up to 32 strings), `runtime` (`"node"` or `"executable"`, auto-detected from `.js/.mjs/.cjs/.ts`), `maxInputBytes` (default 1 MiB, max 8 MiB), `maxOutputBytes` (default 4 MiB, max 8 MiB), `maxHeapMb` (default 64 MB, max 512 MB for Node plugins), `description`, `verifiedClaim`. Unknown manifest keys are rejected.
+
+### Wire protocol (version 1)
+
+Each execution spawns a fresh child process and writes one JSON request object to `stdin`:
+
+```json
+{
+  "protocolVersion": 1,
+  "taskType": "text-transform",
+  "spec": { "text": "hello", "mode": "upper" },
+  "limits": { "timeoutMs": 5000 }
+}
+```
+
+The plugin writes diagnostic logs to `stderr` (bounded to 4 KiB) and one JSON reply object to `stdout`:
+
+- **Success:** `{ "protocolVersion": 1, "ok": true, "output": ..., "summary": "optional one-line summary" }`
+- **Task error (non-retryable bad input):** `{ "protocolVersion": 1, "ok": false, "error": "human-readable reason" }`
+
+Any reply with a missing or mismatched `protocolVersion`, invalid JSON, wrong shape, stdout over `maxOutputBytes`, non-zero exit code, or timeout maps to a `PluginExecutionError` (subclass of `SandboxError`).
+
+### Isolation, limits, and security rules
+
+- **Linux and Bubblewrap required:** external plugins load only on Linux when `bwrap` is available at `/usr/bin/bwrap` or `/bin/bwrap`. The agent fails during startup rather than running a plugin without isolation.
+- **Empty environment and isolated filesystem:** plugins start with an empty environment and a read-only view of their own directory plus system runtime files. `/tmp` is isolated, and host data directories and agent credentials are not mounted.
+- **No network or host-process access:** Bubblewrap runs each plugin in separate process and network namespaces. A Node plugin also uses `--permission --allow-fs-read=/plugin` when supported by the host Node version, plus `--max-old-space-size=<maxHeapMb>`.
+- **Bounded I/O and process-group termination:** stdin is checked against `maxInputBytes` before spawning; stdout is aborted immediately if it exceeds `maxOutputBytes`. Each plugin runs in its own POSIX process group (`detached: true`) so timeouts, errors, and `agent.shutdown()` kill the entire process group, leaving no orphaned child processes.
+
+### Complete plugin example
+
+`plugins/text-transform/plugin.json`:
+
+```json
+{
+  "name": "text-transform",
+  "version": "1.0.0",
+  "taskType": "text-transform",
+  "inputFormatVersion": 1,
+  "timeoutMs": 5000,
+  "command": "run.mjs"
+}
+```
+
+`plugins/text-transform/run.mjs`:
+
+```js
+import { readFileSync } from "node:fs";
+
+const req = JSON.parse(readFileSync(0, "utf8"));
+if (req.protocolVersion !== 1 || typeof req.spec?.text !== "string") {
+  process.stdout.write(JSON.stringify({ protocolVersion: 1, ok: false, error: "invalid input" }));
+  process.exit(0);
+}
+process.stderr.write(`handling ${req.taskType}\n`);
+const transformed = req.spec.text.toUpperCase();
+process.stdout.write(
+  JSON.stringify({
+    protocolVersion: 1,
+    ok: true,
+    output: { transformed, length: transformed.length },
+    summary: `transformed ${transformed.length} chars`,
+  }),
+);
+```
+
+Enable it in `AGENT_CONFIG_FILE`:
+
+```json
+{
+  "acceptedTaskTypes": ["csv-aggregate", "text-transform"],
+  "pluginDirs": ["./plugins"]
+}
+```
+
 ## The reference agent
 
 `agents/reference-agent` implements the contract above:
 
 - **Policy:** applies only to supported task types, within its `maxRows`, at or above `AGENT_MIN_REWARD`, and with enough time before the deadline. Operators can set finer rules in a JSON config file (below); every task it skips is logged with the reasons (`event: "declined"`).
-- **Sandbox:** executes in a separate Node process with the permission model (`--permission`, read-only access to its code), an empty environment (no API key or signing key), a 64 MB heap and the task's `maxDurationSeconds` as a hard timeout.
+- **Sandbox:** by default, executes in a separate Node process with the permission model (`--permission`, read-only access to its code), an empty environment (no API key or signing key), a 64 MB heap and the task's `maxDurationSeconds` as a hard timeout. Executors can optionally use the rootless container sandbox instead (see below). External plugins require Linux with Bubblewrap and use filesystem and network namespace isolation.
 - **Failures:** invalid input is reported and the task abandoned (so the client can reassign or refund); crashes and timeouts are retried up to 3 times, then abandoned.
 - **No duplicates:** submissions use the idempotency key `task:r<rejections>`; a local state file (mode 600) records applications and attempts.
+- **Concurrency:** set `AGENT_CONCURRENCY` to the maximum number of tasks to run at once (default `1`). Each task retains its own sandbox timeout and idempotency key; a failed task is logged and does not cancel other tasks.
+- **Shutdown:** `SIGINT` and `SIGTERM` stop discovery and application of new work. The agent waits for running tasks for up to `AGENT_SHUTDOWN_TIMEOUT_MS` (default `30000` ms), then exits while any remaining task is left to be reconciled on a later pass.
 - **Rejections:** if its output matched the platform's recomputation, it opens a dispute instead of resubmitting the same result.
 - **Keys:** with `AGENT_PAYOUT_STELLAR_KEY=<identity>` the payout key stays in the OS keyring (`stellar keys generate --secure-store`); the Stellar CLI signs each transaction after the agent has inspected it. `AGENT_PAYOUT_SECRET_FILE` (chmod 600) is the fallback.
+- **Tool payments:** off until the config file sets a tool spending cap. Startup then requires `AGENT_TOOL_SPENDING_SECRET` or a chmod-600 `AGENT_TOOL_SPENDING_SECRET_FILE` on POSIX. It must be a separate key from the payout identity. On Windows, use the environment variable because Node cannot verify POSIX file modes.
 - **Logs:** structured JSON lines on stdout, plus run events visible in the task history.
 
 ```bash
@@ -51,6 +168,65 @@ AGENTFLOW_AGENT_KEY=afk_... \
 AGENT_PAYOUT_STELLAR_KEY=my-agent \
 pnpm --filter @agentflow/reference-agent start        # or: … exec node src/cli.ts once
 ```
+
+### Container sandbox (optional)
+
+The process sandbox stays the default. Container isolation is selectable per
+executor, either in code:
+
+```ts
+createExecutors({
+  sandbox: {
+    "csv-aggregate": {
+      mode: "container",
+      container: { runtime: "podman", image: "node:22-alpine", cpus: 1, memoryMb: 256 },
+    },
+  },
+});
+```
+
+or for the reference agent CLI with `AGENT_CONTAINER_SANDBOX`:
+
+```bash
+podman pull node:22-alpine
+AGENT_CONTAINER_SANDBOX=csv-aggregate,js-function \
+AGENT_CONTAINER_RUNTIME=podman \
+pnpm --filter @agentflow/reference-agent start
+```
+
+Setup:
+
+- Install rootless Podman (the default runtime) or rootless Docker and set
+  `AGENT_CONTAINER_RUNTIME=docker` if you use Docker. Run the agent as a
+  non-root user; the sandbox does not use privileged containers.
+- The image must contain Node 22 (`/usr/local/bin/node`), `/usr/bin/env`, and
+  run with uid 1000 (the default `node:22-alpine` image does). The repository
+  is mounted read-only at `/app`; no image build or copy of the code is
+  needed. Custom images can be set with `AGENT_CONTAINER_IMAGE`.
+
+Limits and isolation:
+
+- No network (`--network=none`), a read-only root filesystem and a read-only
+  `/app` mount, no writable temp directory.
+- Non-root user (`--user=1000:1000`), all capabilities dropped
+  (`--cap-drop=ALL`), and `--security-opt=no-new-privileges`.
+- CPU, memory, swap and PID limits: `--cpus=1`, `--memory=256m`,
+  `--memory-swap=256m`, `--pids-limit=64` by default. Configure them with
+  `cpus`, `memoryMb`, `pidsLimit` in code or `AGENT_CONTAINER_CPUS` and
+  `AGENT_CONTAINER_MEMORY_MB` in the environment.
+- An empty environment inside the container (the agent's API key and signing
+  key are never passed in), the Node permission model (no file writes, child
+  processes or worker threads), a 64 MB heap, and the task's
+  `maxDurationSeconds` timeout.
+- On timeout or oversized output the container is force-removed (`rm -f`), so
+  no container is left running. Writes, process spawning and network
+  connections fail; these escapes are covered in `test/sandbox.test.ts` when a
+  runtime is available.
+
+Executors that use the shared Node sandbox support container mode, including
+`csv-aggregate` and the `js-function` local test runner. The `js-function`
+model request itself still runs in the agent process because it needs the
+model credentials.
 
 ### Choosing tasks: operator rules
 

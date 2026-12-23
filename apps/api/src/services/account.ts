@@ -442,6 +442,9 @@ export async function confirmAccountDeletion(
     );
     await tx.query("delete from notifications where recipient_id = $1", [user.id]);
     await tx.query("delete from task_templates where owner_id = $1", [user.id]);
+    // Webhooks hold a signing secret and keep sending; caps are personal settings.
+    await tx.query("delete from task_webhooks where created_by = $1", [user.id]);
+    await tx.query("delete from spending_caps where client_id = $1", [user.id]);
 
     // Remove unused agent identities; anonymize any retained for historical tasks/submissions.
     await tx.query(

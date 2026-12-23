@@ -34,6 +34,8 @@ import type { Principal } from "../auth.ts";
 import type { Config } from "../config.ts";
 import { type Db, isUniqueViolation, type Tx, withTx } from "../db/pool.ts";
 import { ApiError, badRequest, conflict, forbidden, notFound, unavailable } from "../errors.ts";
+import { assertCanFund } from "./caps.ts";
+import { metrics, withSpan } from "./metrics.ts";
 import { getTask, lockTask, notify, recordEvent, roleOn, type TaskRow } from "./tasks.ts";
 
 /** What the API needs from the network; implemented by EscrowClient. */
@@ -234,6 +236,20 @@ async function plan(
         params: { payeeBps: req.payeeBps, reason: req.reason },
         call: { fn: "resolve", taskId, payeeBps: req.payeeBps },
       };
+    case "extend_deadline": {
+      const deadline = new Date(req.newDeadline).getTime();
+      const now = Date.now();
+      if (deadline <= task.deadline.getTime())
+        throw badRequest("new deadline must be later than the current deadline");
+      if (deadline > now + 90 * 86_400_000) throw badRequest("new deadline must be within 90 days");
+      return {
+        action,
+        role,
+        signer: clientAddress,
+        params: { newDeadline: req.newDeadline },
+        call: { fn: "extend_deadline", taskId, deadline: Math.floor(deadline / 1000) },
+      };
+    }
   }
 }
 
@@ -274,6 +290,8 @@ export async function prepareOp(
       [task.id, p.action, who.id, p.params],
     );
     if (reusable[0]) return opView(reusable[0]);
+
+    if (req.action === "fund") await assertCanFund(tx, config, task.client_id, task);
 
     let prepared: PreparedTx;
     try {
@@ -380,6 +398,7 @@ export async function submitSigned(
   who: Principal,
   opId: string,
   signedXdr: string,
+  log?: Parameters<typeof withSpan>[0],
 ) {
   const op = await withTx(db, async (tx) => {
     const { rows } = await tx.query<ChainOpRow>(
@@ -450,9 +469,10 @@ export async function submitSigned(
 
   if (!op) throw conflict("TX_EXPIRED", "the prepared transaction expired; prepare it again");
   if (op.status === "submitted") {
-    const sent = await chain
-      .send(signedXdr)
-      .catch((e: unknown) => ({ status: "UNKNOWN", error: String(e) }));
+    const send = () =>
+      chain.send(signedXdr).catch((e: unknown) => ({ status: "UNKNOWN", error: String(e) }));
+    const sent = await (log ? withSpan(log, "task.broadcast", send, op.task_id) : send());
+    metrics.txSubmissions.inc({ outcome: sent.status.toLowerCase() });
     if (sent.status === "ERROR") {
       // Rejected before inclusion: it can never succeed.
       await finishOp(db, chain, op.id, {
@@ -493,7 +513,10 @@ export async function pollOp(
     outcome = await chain.outcome(op.tx_hash);
   } catch (e) {
     // Network trouble: try again later; never guess a final state.
-    log?.warn({ opId: op.id, txHash: op.tx_hash, err: String(e) }, "outcome check failed");
+    log?.warn(
+      { traceId: op.task_id, opId: op.id, txHash: op.tx_hash, err: String(e) },
+      "outcome check failed",
+    );
     return false;
   }
   if (outcome.status === "success") {
@@ -518,7 +541,10 @@ export async function pollOp(
     await chain
       .send(op.signed_xdr)
       .catch((e: unknown) =>
-        log?.warn({ opId: op.id, txHash: op.tx_hash, err: String(e) }, "resend failed"),
+        log?.warn(
+          { traceId: op.task_id, opId: op.id, txHash: op.tx_hash, err: String(e) },
+          "resend failed",
+        ),
       );
   }
   return false;
@@ -558,11 +584,15 @@ async function finishOp(
       actor: { type: "chain" },
       action: `${op.action}_${result.status}`,
       from: task.status,
+      to: result.status === "confirmed" ? task.status : op.from_status,
       detail: { opId: op.id, txHash: op.tx_hash, ledger: result.ledger, error: result.error },
     });
     return task.id;
   });
-  if (taskId) await syncTask(db, chain, taskId);
+  if (taskId) {
+    metrics.txSubmissions.inc({ outcome: result.status });
+    await syncTask(db, chain, taskId);
+  }
   return taskId !== null;
 }
 
@@ -675,6 +705,8 @@ export async function syncTask(db: Db, chain: ChainGateway, taskId: string) {
       if (onchain.rejections !== task.rejections) set("rejections", onchain.rejections);
       if (task.review_window_seconds !== onchain.reviewWindow)
         set("review_window_seconds", onchain.reviewWindow);
+      if (onchain.deadline * 1000 !== task.deadline.getTime())
+        set("deadline", new Date(onchain.deadline * 1000));
       if (onchain.payee && onchain.payee !== task.payee_address) {
         // Assigned outside the API: attach the agent with that payout address if unique.
         set("payee_address", onchain.payee);
