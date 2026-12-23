@@ -17,7 +17,7 @@ import {
   signIn,
   taskBody,
 } from "../../../apps/api/test/helpers.ts";
-import { ReferenceAgent, type AgentConfig } from "../src/agent.ts";
+import { type AgentConfig, ReferenceAgent } from "../src/agent.ts";
 import { createExecutors } from "../src/executors/index.ts";
 import type { CodeWriter } from "../src/executors/js-function.ts";
 import type { TaskRules } from "../src/task-rules.ts";
@@ -219,9 +219,7 @@ describe("reference agent", () => {
     expect(approvals).toHaveLength(1);
     expect(approvals[0]?.reasons.join(" ")).toContain("is not the escrow");
     expect(
-      logs.some(
-        (entry) => entry.event === "transaction_override_approved" && entry.taskId === id,
-      ),
+      logs.some((entry) => entry.event === "transaction_override_approved" && entry.taskId === id),
     ).toBe(true);
   });
 });

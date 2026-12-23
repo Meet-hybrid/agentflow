@@ -83,13 +83,7 @@ const validCalls: EscrowCall[] = [
 function expectedArgs(call: EscrowCall): unknown[] {
   switch (call.fn) {
     case "fund":
-      return [
-        call.taskId,
-        call.client,
-        call.token,
-        call.amount.toString(),
-        String(call.deadline),
-      ];
+      return [call.taskId, call.client, call.token, call.amount.toString(), String(call.deadline)];
     case "assign":
       return [call.taskId, call.payee];
     case "submit":

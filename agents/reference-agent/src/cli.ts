@@ -86,8 +86,9 @@ const approveUnsafeTransaction: UnsafeTransactionApprover | undefined =
         for (const reason of reasons) console.error(`- ${reason}`);
         const prompt = createInterface({ input: process.stdin, output: process.stdout });
         try {
-          return (await prompt.question('Type "SIGN" to explicitly override this block: ')) ===
-            "SIGN";
+          return (
+            (await prompt.question('Type "SIGN" to explicitly override this block: ')) === "SIGN"
+          );
         } finally {
           prompt.close();
         }

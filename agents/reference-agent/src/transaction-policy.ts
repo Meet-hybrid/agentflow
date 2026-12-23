@@ -1,4 +1,4 @@
-import { escrowTxProblems, type EscrowInvocation } from "@agentflow/stellar";
+import { type EscrowInvocation, escrowTxProblems } from "@agentflow/stellar";
 
 export interface TransactionReview {
   taskId: string;

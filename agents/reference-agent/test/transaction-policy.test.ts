@@ -1,5 +1,5 @@
-import { describe, expect, it } from "vitest";
 import type { EscrowInvocation } from "@agentflow/stellar";
+import { describe, expect, it } from "vitest";
 import { authorizeEscrowTransaction } from "../src/transaction-policy.ts";
 
 const invocation: EscrowInvocation = {
