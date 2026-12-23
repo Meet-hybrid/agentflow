@@ -1,9 +1,8 @@
 import {
   createTaskRequest,
   jsFunctionSpecSchema,
-  type RegexExtractSpec,
+  regexExtractSpecSchema,
   runCsvAggregate,
-  runRegexExtract,
   substituteTaskTemplate,
   type TaskTemplateRequest,
   taskTemplateVariableNames,
@@ -70,10 +69,16 @@ function validate(config: Config, req: Partial<TaskTemplateRequest>) {
       return;
     }
     if (req.spec.type === "regex-extract") {
-      try {
-        runRegexExtract(req.spec as RegexExtractSpec);
-      } catch (e) {
-        throw badRequest(`task input is not executable: ${(e as Error).message}`);
+      // The pattern itself runs, isolated, when a task is created from the template.
+      const result = regexExtractSpecSchema.safeParse(req.spec);
+      if (!result.success) {
+        throw badRequest(
+          "task input is invalid",
+          result.error.issues.map((issue) => ({
+            path: issue.path.join("."),
+            message: issue.message,
+          })),
+        );
       }
       return;
     }

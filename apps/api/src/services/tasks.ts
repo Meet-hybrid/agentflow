@@ -9,11 +9,9 @@ import {
   jsHiddenTestsSchema,
   type NotificationType,
   OUTPUT_SCHEMAS,
-  REGEX_EXTRACT,
   type RegexExtractSpec,
   type Role,
   runCsvAggregate,
-  runRegexExtract,
   submissionDigest,
   type submissionRequest,
   type TaskSort,
@@ -22,6 +20,7 @@ import {
   type taskListQuery,
 } from "@agentflow/shared";
 import { runJsFunctionTestsIsolated } from "@agentflow/shared/js-function-runner";
+import { runRegexExtractIsolated } from "@agentflow/shared/regex-extract-runner";
 import { fromBaseUnits, toBaseUnits } from "@agentflow/stellar";
 import type { z } from "zod";
 import type { AgentPrincipal, Principal, UserPrincipal } from "../auth.ts";
@@ -225,11 +224,9 @@ export async function createTask(
     }
   }
   if (req.spec.type === "regex-extract") {
-    try {
-      runRegexExtract(req.spec as RegexExtractSpec);
-    } catch (e) {
-      throw badRequest(`task input is not executable: ${(e as Error).message}`);
-    }
+    // Isolated and time-limited: a client's pattern must never block the API.
+    const result = await runRegexExtractIsolated(req.spec, { timeoutMs: REGEX_TIMEOUT_MS });
+    if ("error" in result) throw badRequest(`task input is not executable: ${result.error}`);
   }
 
   if (req.teamId) {
@@ -708,6 +705,8 @@ function checkEvidenceArtifactHashes(
 
 /** Hard limit for running a js-function submission's tests. */
 const VERIFY_TIMEOUT_MS = 30_000;
+/** Creating a task runs its pattern once; keep the request short. */
+const REGEX_TIMEOUT_MS = 5_000;
 
 /**
  * Independent check of a submission, by task type:
@@ -745,25 +744,26 @@ async function verify(task: TaskRow, output: unknown, outputSha256: string) {
   }
   if (task.task_type === "regex-extract") {
     const started = Date.now();
-    try {
-      const expected = runRegexExtract(task.spec as RegexExtractSpec);
-      const expectedOutputSha256 = await hashJson(expected);
-      return {
-        method: "deterministic-recompute",
-        matches: expectedOutputSha256 === outputSha256,
-        expectedOutputSha256,
-        outputSha256,
-        durationMs: Date.now() - started,
-      };
-    } catch (e) {
+    const expected = await runRegexExtractIsolated(task.spec as RegexExtractSpec, {
+      timeoutMs: VERIFY_TIMEOUT_MS,
+    });
+    if ("error" in expected) {
       return {
         method: "deterministic-recompute",
         matches: false,
-        error: (e as Error).message,
+        error: expected.error,
         outputSha256,
         durationMs: Date.now() - started,
       };
     }
+    const expectedOutputSha256 = await hashJson(expected);
+    return {
+      method: "deterministic-recompute",
+      matches: expectedOutputSha256 === outputSha256,
+      expectedOutputSha256,
+      outputSha256,
+      durationMs: Date.now() - started,
+    };
   }
   const started = Date.now();
   try {

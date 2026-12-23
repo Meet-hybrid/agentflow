@@ -31,7 +31,17 @@ export interface SetupOptions {
   artifactMaxPerTask?: number;
   artifactContentTypes?: string;
   adminApiKey?: string;
+  /** API_RATE_LIMITS value; null uses the production defaults (tests get high limits). */
+  rateLimits?: string | null;
 }
+
+const TEST_RATE_LIMITS = JSON.stringify({
+  default: {
+    ip: { max: 100_000, windowMs: 60_000 },
+    user: { max: 100_000, windowMs: 60_000 },
+  },
+  routes: {},
+});
 
 export async function setup(options: SetupOptions = {}): Promise<Harness> {
   const db = createPool(DB_URL);
@@ -58,6 +68,9 @@ export async function setup(options: SetupOptions = {}): Promise<Harness> {
     ...(options.artifactContentTypes
       ? { ARTIFACT_ALLOWED_CONTENT_TYPES: options.artifactContentTypes }
       : {}),
+    ...(options.rateLimits === null
+      ? {}
+      : { API_RATE_LIMITS: options.rateLimits ?? TEST_RATE_LIMITS }),
   });
   const chain = new FakeChain(contractId, PASS);
   const app = buildApp({ config, db, chain });

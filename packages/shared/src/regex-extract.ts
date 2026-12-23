@@ -4,11 +4,10 @@
  * compares the ordered list of matches, so a submission is only accepted when
  * it agrees with an independent computation.
  *
- * Patterns are checked with `safe-regex2` before they are accepted: anything
- * that can backtrack catastrophically (nested quantifiers, overlapping
- * alternation, ...) is refused at task creation time instead of being run.
- * That is the chosen protection against ReDoS; no separate wall-clock limit
- * is needed for a pattern that passes the check.
+ * Two protections against catastrophic backtracking: `safe-regex2` refuses
+ * nested quantifiers up front, and because it misses other slow patterns (such
+ * as overlapping alternation), the platform runs every pattern in a separate
+ * process with a time limit (see regex-extract-runner.ts).
  */
 import safeRegex from "safe-regex2";
 import { z } from "zod";
@@ -93,6 +92,9 @@ export function runRegexExtract(spec: RegexExtractSpec): { matches: string[] } {
   while (match !== null) {
     if (matches.length >= MAX_REGEX_MATCHES) {
       throw new TaskInputError(`more than ${MAX_REGEX_MATCHES} matches`);
+    }
+    if (byteLength(match[0]) > MAX_REGEX_MATCH_BYTES) {
+      throw new TaskInputError(`a match is larger than ${MAX_REGEX_MATCH_BYTES} bytes`);
     }
     matches.push(match[0]);
     if (match[0] === "") {

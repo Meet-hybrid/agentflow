@@ -9,6 +9,10 @@ export interface RegexExtractIsolatedOptions {
   timeoutMs: number;
 }
 
+/**
+ * Runs `runRegexExtract` in a separate Node process with an empty environment
+ * and read-only access to the code, killed after `timeoutMs`.
+ */
 export function runRegexExtractIsolated(
   spec: RegexExtractSpec,
   opts: RegexExtractIsolatedOptions,
@@ -56,6 +60,8 @@ export function runRegexExtractIsolated(
         finish({ error: `runner exited: ${stderr.trim().slice(0, 300)}` });
       }
     });
+    // A killed child closes its stdin early; the close handler reports it.
+    child.stdin.on("error", () => {});
     child.stdin.end(JSON.stringify({ spec }));
   });
 }

@@ -36,11 +36,13 @@
  * The agent only takes the task types it is registered for: add the
  * js-function capability to the agent to let it take code tasks.
  */
+import { createInterface } from "node:readline/promises";
 import { cliSigner, keypairSigner, resolveSecret, type Signer } from "@agentflow/stellar";
 import { ReferenceAgent } from "./agent.ts";
 import { ClaudeCodeWriter } from "./executors/claude-writer.ts";
 import { type CreateExecutorsOptions, createExecutors } from "./executors/index.ts";
 import { loadTaskRulesFile, type TaskRules } from "./task-rules.ts";
+import type { UnsafeTransactionApprover } from "./transaction-policy.ts";
 
 function payoutSigner(): Signer {
   const alias = process.env.AGENT_PAYOUT_STELLAR_KEY;
@@ -63,6 +65,35 @@ function parsePositiveInt(value: string | undefined, name: string): number | und
   }
   return n;
 }
+
+const approveUnsafeTransaction: UnsafeTransactionApprover | undefined =
+  process.stdin.isTTY && process.stdout.isTTY
+    ? async ({ taskId, invocation, reasons }) => {
+        console.error("\nTransaction inspection found a policy mismatch.");
+        console.error(`Task: ${taskId}`);
+        console.error(`Contract: ${invocation.contractId}`);
+        console.error(`Function: ${invocation.fn}`);
+        console.error(`Source: ${invocation.source}`);
+        console.error(`Fee: ${invocation.fee} stroops`);
+        console.error(
+          `Arguments: ${invocation.args
+            .map(
+              (arg, index) =>
+                `${invocation.argumentNames[index] ?? `argument ${index + 1}`}: ${JSON.stringify(arg)}`,
+            )
+            .join("; ")}`,
+        );
+        for (const reason of reasons) console.error(`- ${reason}`);
+        const prompt = createInterface({ input: process.stdin, output: process.stdout });
+        try {
+          return (
+            (await prompt.question('Type "SIGN" to explicitly override this block: ')) === "SIGN"
+          );
+        } finally {
+          prompt.close();
+        }
+      }
+    : undefined;
 
 const command = process.argv[2] ?? "run";
 const key = process.env.AGENTFLOW_AGENT_KEY;
@@ -121,6 +152,7 @@ const agent = new ReferenceAgent({
   stateDir: process.env.AGENT_STATE_DIR ?? ".agent-state",
   maxExecutionAttempts: 3,
   maxFeeStroops: BigInt(process.env.AGENT_MAX_FEE_STROOPS ?? "50000000"),
+  approveUnsafeTransaction,
   concurrency,
   shutdownTimeoutMs,
   executors: createExecutors({

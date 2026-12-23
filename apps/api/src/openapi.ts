@@ -69,7 +69,7 @@ const routes: [string, string, string, Auth, z.ZodType?, QueryParam[]?][] = [
   ["post", "/notifications/read-all", "Mark all your notices read", "user"],
   ["get", "/metrics", "Prometheus text metrics", "none"],
   ["get", "/openapi.json", "OpenAPI document for this API", "none"],
-  ["get", "/health", "Liveness and database check", "none"],
+  ["get", "/health", "Database and worker health metrics", "none"],
   ["get", "/config", "Network, escrow contract, arbiter and supported assets", "none"],
   [
     "post",
@@ -133,8 +133,8 @@ const routes: [string, string, string, Auth, z.ZodType?, QueryParam[]?][] = [
       },
       {
         name: "taskType",
-        description: "csv-aggregate or js-function",
-        schema: { type: "string", enum: ["csv-aggregate", "js-function"] },
+        description: "csv-aggregate, js-function or regex-extract",
+        schema: { type: "string", enum: ["csv-aggregate", "js-function", "regex-extract"] },
       },
       { name: "asset", description: "Reward asset code", schema: { type: "string" } },
       { name: "minReward", description: "Minimum reward (decimal)", schema: { type: "string" } },

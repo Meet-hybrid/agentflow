@@ -77,6 +77,14 @@ Limits: deadline within 90 days of funding; extensions must stay within 90 days 
 
 `1 TaskExists · 2 TaskNotFound · 3 InvalidAmount · 4 TokenNotAllowed · 5 InvalidDeadline · 6 InvalidState · 7 DeadlinePassed · 8 DeadlineNotPassed · 9 ReviewWindowOpen · 10 InvalidBps · 11 NotParty · 12 InvalidPayee · 13 InvalidConfig · 14 ReviewWindowClosed · 15 DisputeTimeoutNotPassed · 16 TreasuryNotSet · 17 UnsupportedSchemaVersion · 18 InvalidTaskRecord`
 
+## Ledger lifetime and restoration
+
+At 17,280 ledgers per day, task writes and permissionless `bump(id)` extend the task to 120 days when at most 30 days remain. Above the threshold a bump leaves expiry unchanged. It also checks each existing version, fee, dispute timeout, dispute timestamp and payout entry independently. An unknown ID returns `TaskNotFound`.
+
+Config and the token allowlist share the contract instance lifetime. Reading `get_config` (including configuration access during funding) renews it under the same threshold rule. Token checks and task bumps do not renew it. An ordinary task read does not extend the task.
+
+TTL zero is the last live ledger. On the next ledger the SDK test host restores archived persistent and instance entries on access with the minimum persistent lifetime. Restoration preserves data. Network transactions may need restoration resources. For a day-90 submission followed by 30 days of review and 90 days of dispute, bump the task and read config at dispute time to keep snapshots and instance live through resolution.
+
 ## Events
 
 All events have the event name as the first topic and the task id as the second (except `tasks_migrated`, which is a batch summary): `funded`, `assigned`, `submitted`, `deadline_extended` (with the new deadline), `rejected`, `abandoned`, `released` (with net `amount`, `fee_amount`, `treasury` when set, `by_timeout`), `refunded` (with net `amount`, `fee_amount`, `treasury` when set), `disputed`, `resolved` (with net `payee_amount` and `client_amount`, `fee_amount`, `treasury` when set, `payee_bps`, and `by_timeout` — `true` with `payee_bps` 5000 for a timeout settlement, `false` for an arbiter ruling), `task_migrated` (`from_version`, `to_version`), and `tasks_migrated` (`batch_size`, `migrated`, `skipped`, `to_version`). In Soroban `#[contractevent]` encoding, `treasury` is omitted from the event data map when `None` (no fee snapshot). The API's worker indexes them.
@@ -87,7 +95,7 @@ All events have the event name as the first topic and the task id as the second 
 - **Protocol fee and treasury:** the admin controls the fee rate (hard-capped at 500 bps / 5%) and the treasury address for **future** tasks only. Because both are snapshotted at funding, the admin cannot retroactively increase the fee or redirect fees for tasks already in escrow. However, users still trust the admin not to set a 5% fee or change the treasury to an undesired address for new tasks (clients should inspect `get_fee_bps` and `get_treasury` before funding). The contract applies fees on every payout path, including refunds, so cancelling a funded task while fees are enabled still incurs the snapshotted fee.
 - **Client discretion:** a client can reject repeatedly within each review window until the deadline. The agent's remedy is a dispute; the reference agent disputes automatically when its output matches the platform's recomputation.
 - **Ledger time:** deadlines use ledger close time, which validators set within protocol bounds.
-- **Storage TTL:** task entries are extended on every write; long-idle tasks can be extended by anyone with `bump`.
+- **Storage TTL:** writes check the renewal threshold. Anyone can call `bump` on long-idle tasks.
 
 ## Build, test, deploy
 
@@ -104,3 +112,17 @@ bash ../scripts/deploy-testnet.sh # deploys with the native XLM SAC allowlisted
 - **P2–P6**: Differential model equivalence across random sequences, config isolation for funded tasks, exact time-limit boundaries, seeded deterministic runs, and storage migration equivalence.
 - **P7 (`p7_fee_and_payout_conservation_under_arbitrary_bps`)**: Across arbitrary positive rewards, protocol `fee_bps`, dispute `split_bps`, and terminal resolution paths (`approve`, `resolve`, `settle_dispute_after_timeout`), `held() == 0` and total token balances (`client + payee + treasury`) are strictly conserved.
 - **P8 (`p8_unauthorized_and_duplicate_ops_never_mutate_state`)**: Duplicate funding and unauthorized `refund`/`approve` calls fail cleanly without mutating balances, `held()`, or task state.
+
+## Required signatures
+
+The constructor runs once during deployment. Views require no signature.
+
+| Entrypoint | Required signer |
+| --- | --- |
+| `set_arbiter`, `set_review_window`, `set_dispute_timeout`, `set_token_allowed`, `set_treasury`, `set_fee_bps`, `migrate_tasks` | Current admin |
+| `fund` | Named client, including the nested token transfer |
+| `extend_deadline`, `assign`, `refund`, `approve`, `reject` | Stored client |
+| `submit`, `claim`, `abandon` | Assigned payee |
+| `dispute` | The named caller, who must be the client or assigned payee |
+| `resolve` | Arbiter recorded at funding |
+| `bump`, `settle_dispute_after_timeout` | Anyone. Settlement requires an expired dispute timeout. |

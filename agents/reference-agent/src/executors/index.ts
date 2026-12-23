@@ -11,10 +11,7 @@ import {
   hashJson,
   type RegexExtractSpec,
   regexExtractSpecSchema,
-  runRegexExtract,
 } from "@agentflow/shared";
-import { runSandboxed } from "../sandbox.ts";
-import { type CsvAggregateSpec, csvAggregateSpecSchema, hashJson } from "@agentflow/shared";
 import { type ContainerSandboxOptions, runSandboxed, type SandboxMode } from "../sandbox.ts";
 import { type CodeWriter, jsFunctionExecutor } from "./js-function.ts";
 
@@ -176,7 +173,6 @@ export const regexExtractExecutor: TaskExecutor = {
 export function createExecutors(opts: CreateExecutorsOptions = {}): Record<string, TaskExecutor> {
   const csvSandbox = normalizeSandbox(opts.sandbox?.["csv-aggregate"]);
   const executors: Record<string, TaskExecutor> = {
-    [csvAggregateExecutor.taskType]: csvAggregateExecutor,
     [regexExtractExecutor.taskType]: regexExtractExecutor,
     [csvAggregateExecutor.taskType]:
       Object.keys(csvSandbox).length > 0
