@@ -104,3 +104,17 @@ bash ../scripts/deploy-testnet.sh # deploys with the native XLM SAC allowlisted
 - **P2–P6**: Differential model equivalence across random sequences, config isolation for funded tasks, exact time-limit boundaries, seeded deterministic runs, and storage migration equivalence.
 - **P7 (`p7_fee_and_payout_conservation_under_arbitrary_bps`)**: Across arbitrary positive rewards, protocol `fee_bps`, dispute `split_bps`, and terminal resolution paths (`approve`, `resolve`, `settle_dispute_after_timeout`), `held() == 0` and total token balances (`client + payee + treasury`) are strictly conserved.
 - **P8 (`p8_unauthorized_and_duplicate_ops_never_mutate_state`)**: Duplicate funding and unauthorized `refund`/`approve` calls fail cleanly without mutating balances, `held()`, or task state.
+
+## Required signatures
+
+The constructor runs once during deployment. Views require no signature.
+
+| Entrypoint | Required signer |
+| --- | --- |
+| `set_arbiter`, `set_review_window`, `set_dispute_timeout`, `set_token_allowed`, `set_treasury`, `set_fee_bps`, `migrate_tasks` | Current admin |
+| `fund` | Named client, including the nested token transfer |
+| `extend_deadline`, `assign`, `refund`, `approve`, `reject` | Stored client |
+| `submit`, `claim`, `abandon` | Assigned payee |
+| `dispute` | The named caller, who must be the client or assigned payee |
+| `resolve` | Arbiter recorded at funding |
+| `bump`, `settle_dispute_after_timeout` | Anyone. Settlement requires an expired dispute timeout. |
