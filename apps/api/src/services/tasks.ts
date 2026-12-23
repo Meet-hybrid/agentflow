@@ -637,16 +637,81 @@ export async function listApplications(db: Db, config: Config, who: Principal, t
     const teamRole = await getActiveTeamRole(db, task.team_id, who.id);
     isClient = teamRole === "owner" || teamRole === "admin";
   }
+  const ownerFilter = isClient
+    ? ""
+    : who.kind === "agent"
+      ? "and ap.agent_id = $2"
+      : "and ag.operator_id = $2";
   const { rows } = await db.query(
     `select ap.id, ap.agent_id, ag.name as agent_name, ag.payout_address, ag.description as agent_description,
             ap.message, ap.status, ap.created_at
      from applications ap join agents ag on ag.id = ap.agent_id
-     where ap.task_id = $1 ${isClient ? "" : "and ap.agent_id = $2"} order by ap.created_at`,
-    isClient
-      ? [taskId]
-      : [taskId, who.kind === "agent" ? who.id : "00000000-0000-0000-0000-000000000000"],
+     where ap.task_id = $1 ${ownerFilter} order by ap.created_at`,
+    isClient ? [taskId] : [taskId, who.id],
   );
   return rows;
+}
+
+export async function withdrawApplication(
+  db: Db,
+  who: Principal,
+  taskId: string,
+  applicationId: string,
+) {
+  return withTx(db, async (tx) => {
+    const task = await lockTask(tx, taskId);
+    const { rows } = await tx.query<{
+      id: string;
+      agent_id: string;
+      operator_id: string;
+      status: string;
+    }>(
+      `select ap.id, ap.agent_id, ag.operator_id, ap.status
+       from applications ap join agents ag on ag.id = ap.agent_id
+       where ap.id = $1 and ap.task_id = $2
+       for update of ap`,
+      [applicationId, taskId],
+    );
+    const application = rows[0];
+    if (
+      !application ||
+      (who.kind === "agent" ? application.agent_id !== who.id : application.operator_id !== who.id)
+    ) {
+      throw notFound("application");
+    }
+    if (task.status !== "open") {
+      throw conflict("INVALID_STATE", `task is ${task.status}, not open`);
+    }
+    if (application.status !== "pending") {
+      throw conflict("INVALID_STATE", `application is ${application.status}`);
+    }
+
+    const accepting = await tx.query(
+      `select 1 from chain_ops
+       where task_id = $1 and action = 'accept_application'
+         and params ->> 'applicationId' = $2 and status in ('prepared', 'submitted')
+       limit 1`,
+      [taskId, applicationId],
+    );
+    if (accepting.rowCount) {
+      throw conflict("INVALID_STATE", "application acceptance is in progress");
+    }
+
+    const updated = await tx.query(
+      `update applications set status = 'withdrawn'
+       where id = $1 and task_id = $2 and status = 'pending'
+       returning id, task_id, agent_id, message, status, created_at`,
+      [applicationId, taskId],
+    );
+    if (!updated.rows[0]) throw conflict("INVALID_STATE", "application is no longer pending");
+    await recordEvent(tx, {
+      taskId,
+      actor: { type: "agent", id: application.agent_id },
+      action: "withdraw_application",
+      detail: { applicationId },
+    });
+    return updated.rows[0];
+  });
 }
 
 // ----- Execution --------------------------------------------------------------

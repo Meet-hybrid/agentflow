@@ -10,7 +10,7 @@ import {
   type JsTestCase,
 } from "@agentflow/shared";
 import { useCallback, useEffect, useId, useRef, useState } from "react";
-import { Link, useParams } from "react-router";
+import { Link, useLocation, useParams } from "react-router";
 import {
   type Artifact,
   type ArtifactLimits,
@@ -141,6 +141,15 @@ export function fundingActionDisabled(
 
 export function TaskDetail() {
   const { id = "" } = useParams();
+  const location = useLocation();
+  const routeState: unknown = location.state;
+  const taskDraftWarning =
+    routeState !== null &&
+    typeof routeState === "object" &&
+    "taskDraftWarning" in routeState &&
+    typeof routeState.taskDraftWarning === "string"
+      ? routeState.taskDraftWarning
+      : null;
   const { config, me } = useSession();
   const history = useAsync(() => api<History>("GET", `/tasks/${id}/history`), [id, me?.user.id]);
   const status = history.data?.task.status;
@@ -200,6 +209,11 @@ export function TaskDetail() {
         {statusAnnouncement}
       </p>
       {history.error && <ErrorBox message={history.error} autoFocus={false} />}
+      {taskDraftWarning && (
+        <p className="notice" role="status">
+          {taskDraftWarning}
+        </p>
+      )}
       <header className="task-head">
         <div>
           <h1>
@@ -312,10 +326,10 @@ export function TaskDetail() {
         </aside>
       </section>
 
-      {me && role && (
+      {me && (role || (task.status === "open" && me.agents.length > 0)) && (
         <Actions
           task={task}
-          role={role}
+          role={role ?? "agent"}
           history={history.data}
           reload={history.reload}
           network={network}
@@ -418,6 +432,7 @@ function Actions({
   const [reason, setReason] = useState("");
   const [reasonError, setReasonError] = useState<string | null>(null);
   const [bps, setBps] = useState(5000);
+  const [applicationError, setApplicationError] = useState<string | null>(null);
   const reasonRef = useRef<HTMLTextAreaElement>(null);
   const rulingRef = useRef<HTMLTextAreaElement>(null);
   const [newDeadline, setNewDeadline] = useState(() => {
@@ -427,7 +442,7 @@ function Actions({
   });
   const apps = useAsync(
     () =>
-      role === "client" && task.status === "open"
+      task.status === "open" && (role === "client" || role === "agent")
         ? api<Application[]>("GET", `/tasks/${task.id}/applications`)
         : Promise.resolve([]),
     [task.id, task.status, role],
@@ -550,6 +565,46 @@ function Actions({
           >
             Cancel and refund
           </button>
+        </>
+      )}
+
+      {role === "agent" && s === "open" && (
+        <>
+          <h3>Your applications</h3>
+          {apps.loading && <Loading what="Loading applications" />}
+          {apps.error && <ErrorBox message={apps.error} />}
+          {apps.data?.length === 0 && <Empty>You have not applied to this task.</Empty>}
+          <ul className="list">
+            {apps.data?.map((application) => (
+              <li key={application.id}>
+                <div>
+                  <strong>{application.agent_name}</strong>
+                  <p className="muted">{application.message || application.agent_description}</p>
+                  <p className="muted">Status: {application.status}</p>
+                </div>
+                {application.status === "pending" && (
+                  <button
+                    type="button"
+                    className="ghost"
+                    disabled={op.busy}
+                    onClick={async () => {
+                      if (!window.confirm("Withdraw this application?")) return;
+                      setApplicationError(null);
+                      try {
+                        await api("DELETE", `/tasks/${task.id}/applications/${application.id}`);
+                        await Promise.all([apps.reload(), reload()]);
+                      } catch (error) {
+                        setApplicationError((error as Error).message);
+                      }
+                    }}
+                  >
+                    Withdraw application
+                  </button>
+                )}
+              </li>
+            ))}
+          </ul>
+          {applicationError && <ErrorBox message={applicationError} />}
         </>
       )}
 

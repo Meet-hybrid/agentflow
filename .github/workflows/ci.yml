@@ -112,5 +112,21 @@ jobs:
       - run: pnpm install --frozen-lockfile --ignore-scripts
       - run: pnpm lint
       - run: pnpm typecheck
+      - run: pnpm --filter @agentflow/board exec playwright install --with-deps chromium
       - run: pnpm test
       - run: pnpm --filter @agentflow/web build
+
+  board:
+    name: Board
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+      - uses: pnpm/action-setup@v6
+      - uses: actions/setup-node@v7
+        with:
+          node-version: "22.23"
+          cache: pnpm
+      - run: pnpm install --frozen-lockfile --ignore-scripts
+      - run: pnpm --filter @agentflow/board exec playwright install --with-deps chromium
+      - run: pnpm --filter @agentflow/board build
+      - run: pnpm --filter @agentflow/board test

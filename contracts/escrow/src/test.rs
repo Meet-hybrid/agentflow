@@ -80,6 +80,27 @@ fn evidence(env: &Env) -> BytesN<32> {
 }
 
 impl Setup {
+    fn assert_event(&self, name: &str, id: &BytesN<32>, data: Map<Symbol, Val>) {
+        assert_eq!(
+            self.env
+                .events()
+                .all()
+                .filter_by_contract(&self.escrow.address),
+            vec![
+                &self.env,
+                (
+                    self.escrow.address.clone(),
+                    vec![
+                        &self.env,
+                        Symbol::new(&self.env, name).into_val(&self.env),
+                        id.clone().into_val(&self.env),
+                    ],
+                    data.into_val(&self.env),
+                ),
+            ]
+        );
+    }
+
     fn fund(&self, n: u8) -> BytesN<32> {
         let id = tid(&self.env, n);
         self.escrow
@@ -293,6 +314,177 @@ impl Setup {
                 sub_invokes: &[],
             },
         }]);
+    }
+}
+
+#[test]
+fn escrow_events_match_topics_and_payload_schema() {
+    let s = setup();
+
+    let funded = s.fund(1);
+    s.assert_event(
+        "funded",
+        &funded,
+        Map::from_array(
+            &s.env,
+            [
+                (
+                    Symbol::new(&s.env, "client"),
+                    s.client.clone().into_val(&s.env),
+                ),
+                (
+                    Symbol::new(&s.env, "token"),
+                    s.token.address.clone().into_val(&s.env),
+                ),
+                (Symbol::new(&s.env, "amount"), AMOUNT.into_val(&s.env)),
+                (Symbol::new(&s.env, "deadline"), DEADLINE.into_val(&s.env)),
+            ],
+        ),
+    );
+
+    s.escrow.extend_deadline(&funded, &(DEADLINE + 60));
+    s.assert_event(
+        "deadline_extended",
+        &funded,
+        Map::from_array(
+            &s.env,
+            [(
+                Symbol::new(&s.env, "new_deadline"),
+                (DEADLINE + 60).into_val(&s.env),
+            )],
+        ),
+    );
+
+    s.escrow.assign(&funded, &s.agent);
+    s.assert_event(
+        "assigned",
+        &funded,
+        Map::from_array(
+            &s.env,
+            [(
+                Symbol::new(&s.env, "payee"),
+                s.agent.clone().into_val(&s.env),
+            )],
+        ),
+    );
+    let first_evidence = evidence(&s.env);
+    s.escrow.submit(&funded, &first_evidence);
+    s.assert_event(
+        "submitted",
+        &funded,
+        Map::from_array(
+            &s.env,
+            [
+                (
+                    Symbol::new(&s.env, "evidence"),
+                    first_evidence.into_val(&s.env),
+                ),
+                (Symbol::new(&s.env, "submitted_at"), START.into_val(&s.env)),
+            ],
+        ),
+    );
+    s.escrow.reject(&funded);
+    s.assert_event(
+        "rejected",
+        &funded,
+        Map::from_array(
+            &s.env,
+            [(Symbol::new(&s.env, "rejections"), 1u32.into_val(&s.env))],
+        ),
+    );
+    let second_evidence = BytesN::from_array(&s.env, &[0xab; 32]);
+    s.escrow.submit(&funded, &second_evidence);
+    s.assert_event(
+        "submitted",
+        &funded,
+        Map::from_array(
+            &s.env,
+            [
+                (
+                    Symbol::new(&s.env, "evidence"),
+                    second_evidence.into_val(&s.env),
+                ),
+                (Symbol::new(&s.env, "submitted_at"), START.into_val(&s.env)),
+            ],
+        ),
+    );
+    s.escrow.approve(&funded);
+    s.assert_released_event(&funded, &s.agent, AMOUNT, 0, None, false);
+
+    let refunded = s.fund(2);
+    s.escrow.refund(&refunded);
+    s.assert_refunded_event(&refunded, &s.client, AMOUNT, 0, None);
+
+    let abandoned = s.assigned(3);
+    s.escrow.abandon(&abandoned);
+    s.assert_event(
+        "abandoned",
+        &abandoned,
+        Map::from_array(
+            &s.env,
+            [(
+                Symbol::new(&s.env, "payee"),
+                s.agent.clone().into_val(&s.env),
+            )],
+        ),
+    );
+
+    let disputed = s.assigned(4);
+    s.escrow.dispute(&disputed, &s.agent);
+    s.assert_event(
+        "disputed",
+        &disputed,
+        Map::from_array(
+            &s.env,
+            [(Symbol::new(&s.env, "by"), s.agent.clone().into_val(&s.env))],
+        ),
+    );
+    s.escrow.resolve(&disputed, &3_333);
+    s.assert_resolved_event(&disputed, (1_666_500, 3_333_500, 0), None, 3_333, false);
+
+    let claimed = s.submitted(5);
+    s.set_time(START + REVIEW);
+    s.escrow.claim(&claimed);
+    s.assert_released_event(&claimed, &s.agent, AMOUNT, 0, None, true);
+
+    let snapshot = include_str!("../event-schema.json");
+    for event in [
+        "funded",
+        "assigned",
+        "submitted",
+        "deadline_extended",
+        "rejected",
+        "abandoned",
+        "released",
+        "refunded",
+        "disputed",
+        "resolved",
+        "task_migrated",
+        "tasks_migrated",
+    ] {
+        assert!(snapshot.contains(&std::format!("\"name\": \"{event}\"")));
+    }
+    for field in [
+        "\"topics\": [\"event_name\", \"task_id\"]",
+        "\"client\": \"Address\"",
+        "\"token\": \"Address\"",
+        "\"amount\": \"i128\"",
+        "\"deadline\": \"u64\"",
+        "\"payee\": \"Address\"",
+        "\"evidence\": \"BytesN<32>\"",
+        "\"submitted_at\": \"u64\"",
+        "\"rejections\": \"u32\"",
+        "\"by_timeout\": \"bool\"",
+        "\"by\": \"Address\"",
+        "\"payee_amount\": \"i128\"",
+        "\"client_amount\": \"i128\"",
+        "\"payee_bps\": \"u32\"",
+        "\"fee_amount\": \"i128\"",
+        "\"treasury\": \"Option<Address>\"",
+        "\"new_deadline\": \"u64\"",
+        "\"to_version\": \"u32\"",
+    ] {
+        assert!(snapshot.contains(field), "schema snapshot missing {field}");
     }
 }
 
