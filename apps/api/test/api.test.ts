@@ -1,3 +1,4 @@
+import { createHash } from "node:crypto";
 import { encodeArgs } from "@agentflow/stellar";
 import { Account, BASE_FEE, Contract, Keypair, TransactionBuilder } from "@stellar/stellar-sdk";
 import { afterAll, beforeAll, describe, expect, it } from "vitest";
@@ -121,6 +122,15 @@ describe("auth", () => {
 
   it("rejects bad tokens and rotated agent keys", async () => {
     expect((await call(h, "GET", "/me", "afs_nope")).status).toBe(401);
+    const expired = await signIn(h);
+    await h.db.query(
+      "update sessions set expires_at=now()-interval '1 second' where token_hash=$1",
+      [createHash("sha256").update(expired.token).digest()],
+    );
+    const expiredResponse = await call(h, "GET", "/me", expired);
+    expect(expiredResponse.status).toBe(401);
+    expect(expiredResponse.body.error.code).toBe("UNAUTHORIZED");
+
     const agent = await registerAgent();
     expect((await call(h, "GET", "/me", agent.key)).body.kind).toBe("agent");
     const rotated = await call(h, "POST", `/agents/${agent.id}/keys/rotate`, agent.operator);

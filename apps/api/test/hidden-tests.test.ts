@@ -189,6 +189,15 @@ describe("hidden tests: redaction and verification", () => {
       detail: { hiddenTests: HIDDEN },
     });
     expect(run.status).toBe(201);
+    for (const who of [null, other, arbiter] as const) {
+      const history = await call(h, "GET", `/tasks/${id}/history`, who);
+      expect(history.body.agentRuns).toEqual([]);
+    }
+    for (const who of [client, agent.key, agent.operator] as const) {
+      const history = await call(h, "GET", `/tasks/${id}/history`, who);
+      expect(history.body.agentRuns).toHaveLength(1);
+      expect(history.body.agentRuns[0].message).toBe("working");
+    }
     await h.db.query(
       "insert into task_events (task_id, actor_type, action, detail) values ($1, 'system', 'note', $2)",
       [id, JSON.stringify({ hidden_tests: HIDDEN })],
@@ -230,9 +239,18 @@ describe("hidden tests: redaction and verification", () => {
 
     // History submissions carry the same redacted report for non-clients,
     // and even the client's copy holds only the pass/fail verdict.
-    for (const who of [null, other, agent.key, arbiter] as const) {
+    for (const who of [client, agent.key, agent.operator] as const) {
+      const history = await call(h, "GET", `/tasks/${id}/history`, who);
+      expect(history.body.submissions[0].output).toEqual(special.body.output);
+    }
+    for (const who of [null, other, arbiter] as const) {
       const history = await call(h, "GET", `/tasks/${id}/history`, who);
       expectNoHidden(history.body);
+      expect(history.body.submissions[0].verification.hiddenTestsPassed).toBe(false);
+      expect(history.body.submissions[0]).not.toHaveProperty("output");
+    }
+    for (const who of [client, agent.key, agent.operator] as const) {
+      const history = await call(h, "GET", `/tasks/${id}/history`, who);
       expect(history.body.submissions[0].verification.hiddenTestsPassed).toBe(false);
     }
     const clientSubs = await call(h, "GET", `/tasks/${id}/history`, client);
@@ -283,6 +301,12 @@ describe("hidden tests: redaction and verification", () => {
     const draft = await call(h, "POST", "/tasks", client, jsTaskBody());
     expect(draft.status).toBe(201);
     expect(draft.body.hiddenTests).toEqual(HIDDEN);
+    const ownDrafts = await call(h, "GET", "/tasks?limit=100", client);
+    expect(ownDrafts.body.some((task: { id: string }) => task.id === draft.body.id)).toBe(true);
+    for (const who of [null, other] as const) {
+      const list = await call(h, "GET", "/tasks?limit=100", who);
+      expect(list.body.some((task: { id: string }) => task.id === draft.body.id)).toBe(false);
+    }
     for (const who of [null, other] as const) {
       expect((await call(h, "GET", `/tasks/${draft.body.id}`, who)).status).toBe(404);
       expect((await call(h, "GET", `/tasks/${draft.body.id}/history`, who)).status).toBe(404);
