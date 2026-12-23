@@ -2245,3 +2245,91 @@ fn invalid_record_fails_batch_without_partial_migration() {
     // `good` was NOT migrated because pass 1 rejected the batch.
     assert_eq!(s.escrow.get_task_version(&good), LEGACY_SCHEMA_VERSION);
 }
+
+#[test]
+fn every_protected_call_rejects_each_wrong_role() {
+    let s = setup();
+    let e = &s.env;
+    let c = &s.escrow;
+    // After fixture creation each call supplies one exact
+    // invocation authorization through `only_signer`.
+    let funded = s.fund(1);
+    let assigned = s.assigned(2);
+    let submitted = s.submitted(3);
+    let disputed = s.disputed(4);
+    let fresh = tid(e, 5);
+    let proof = evidence(e);
+    let batch = vec![e, funded.clone()];
+    let token = &s.token.address;
+
+    e.mock_auths(&[]);
+    // Result-returning methods distinguish contract errors from host failures.
+    // Void setters expose host errors directly through the SDK.
+    // A contract error (e.g. InvalidState)
+    // must never count as a failed signature check.
+    macro_rules! deny {
+        ($required:expr, $name:literal, $method:ident, $($arg:expr),+) => {{
+            for signer in [&s.client,&s.agent,&s.arbiter,&s.admin,&s.stranger] {
+                if signer != $required {
+                    s.only_signer(signer, $name, ($((*$arg).clone(),)+).into_val(e));
+                    let result = c.$method($($arg),+);
+                    assert!(result.is_err(), "{}", $name);
+                    if !matches!($name, "set_arbiter" | "set_token_allowed") {
+                        assert!(matches!(result, Err(Err(_))), "{}: {:?}", $name, result);
+                    }
+                }
+            }
+        }};
+    }
+    deny!(&s.admin, "set_arbiter", try_set_arbiter, &s.stranger);
+    deny!(&s.admin, "set_treasury", try_set_treasury, &s.stranger);
+    deny!(&s.admin, "set_fee_bps", try_set_fee_bps, &0u32);
+    deny!(&s.admin, "set_review_window", try_set_review_window, &DAY);
+    deny!(
+        &s.admin,
+        "set_dispute_timeout",
+        try_set_dispute_timeout,
+        &DAY
+    );
+    deny!(
+        &s.admin,
+        "set_token_allowed",
+        try_set_token_allowed,
+        token,
+        &false
+    );
+    deny!(&s.admin, "migrate_tasks", try_migrate_tasks, &batch);
+    deny!(&s.client, "fund", try_fund, &fresh, &s.client, token, &AMOUNT, &DEADLINE);
+    deny!(
+        &s.client,
+        "extend_deadline",
+        try_extend_deadline,
+        &funded,
+        &(DEADLINE + 1)
+    );
+    deny!(&s.client, "assign", try_assign, &funded, &s.agent);
+    deny!(&s.client, "refund", try_refund, &funded);
+    deny!(&s.agent, "submit", try_submit, &assigned, &proof);
+    deny!(&s.agent, "abandon", try_abandon, &assigned);
+    deny!(&s.client, "approve", try_approve, &submitted);
+    deny!(&s.client, "reject", try_reject, &submitted);
+    deny!(&s.arbiter, "resolve", try_resolve, &disputed, &5000u32);
+    for party in [&s.client, &s.agent] {
+        deny!(party, "dispute", try_dispute, &assigned, party);
+    }
+    for outsider in [&s.admin, &s.arbiter, &s.stranger] {
+        s.only_signer(
+            outsider,
+            "dispute",
+            (assigned.clone(), outsider.clone()).into_val(e),
+        );
+        assert_eq!(c.try_dispute(&assigned, outsider), Err(Ok(Error::NotParty)));
+    }
+    e.ledger().set_timestamp(START + REVIEW);
+    deny!(&s.agent, "claim", try_claim, &submitted);
+    e.mock_auths(&[]);
+    c.bump(&assigned);
+    e.ledger()
+        .set_timestamp(START + DEFAULT_DISPUTE_TIMEOUT_SECS);
+    c.settle_dispute_after_timeout(&disputed);
+}
