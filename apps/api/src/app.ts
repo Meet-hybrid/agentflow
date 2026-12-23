@@ -275,8 +275,7 @@ export function buildApp({ config, db, chain }: AppDeps) {
   app.register(rateLimit, {
     max: config.API_RATE_LIMITS.default.ip.max,
     timeWindow: config.API_RATE_LIMITS.default.ip.windowMs,
-    keyGenerator: (req) =>
-      `${req.ip}:${req.method}:${req.routeOptions.url ?? "__unmatched__"}`,
+    keyGenerator: (req) => `${req.ip}:${req.method}:${req.routeOptions.url ?? "__unmatched__"}`,
   });
 
   app.decorateRequest("principal", null);

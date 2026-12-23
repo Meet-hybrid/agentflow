@@ -125,24 +125,27 @@ const envSchema = z.object({
   /** Optional admin key for querying audit logs (GET /admin/audit-logs). */
   ADMIN_API_KEY: z.string().min(16).optional(),
   /** Per-IP and per-user request limits; endpoint keys are "METHOD /route/:param". */
-  API_RATE_LIMITS: z.string().default(DEFAULT_RATE_LIMITS).transform((value, ctx) => {
-    let parsedJson: unknown;
-    try {
-      parsedJson = JSON.parse(value);
-    } catch (e) {
-      ctx.addIssue({ code: "custom", message: `must be valid JSON: ${String(e)}` });
-      return z.NEVER;
-    }
-    const parsed = rateLimitsSchema.safeParse(parsedJson);
-    if (!parsed.success) {
-      ctx.addIssue({
-        code: "custom",
-        message: parsed.error.issues.map((issue) => issue.message).join("; "),
-      });
-      return z.NEVER;
-    }
-    return parsed.data;
-  }),
+  API_RATE_LIMITS: z
+    .string()
+    .default(DEFAULT_RATE_LIMITS)
+    .transform((value, ctx) => {
+      let parsedJson: unknown;
+      try {
+        parsedJson = JSON.parse(value);
+      } catch (e) {
+        ctx.addIssue({ code: "custom", message: `must be valid JSON: ${String(e)}` });
+        return z.NEVER;
+      }
+      const parsed = rateLimitsSchema.safeParse(parsedJson);
+      if (!parsed.success) {
+        ctx.addIssue({
+          code: "custom",
+          message: parsed.error.issues.map((issue) => issue.message).join("; "),
+        });
+        return z.NEVER;
+      }
+      return parsed.data;
+    }),
 });
 
 export type Config = z.infer<typeof envSchema> & RuntimeKeys;
