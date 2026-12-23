@@ -66,14 +66,19 @@ export function parseCsv(text: string): string[][] {
   let row: string[] = [];
   let field = "";
   let quoted = false;
+  let rowHasContent = false;
   let i = 0;
   const pushRow = () => {
     row.push(field);
     field = "";
-    // Skip blank lines (a single empty field).
-    if (!(row.length === 1 && row[0] === "")) rows.push(row);
+    if (row.length > MAX_COLUMNS) throw new TaskInputError(`more than ${MAX_COLUMNS} columns`);
+    // Skip blank lines (a single empty field with no quoting/content).
+    if (!(row.length === 1 && row[0] === "" && !rowHasContent)) {
+      rows.push(row);
+      if (rows.length > MAX_ROWS + 1) throw new TaskInputError(`more than ${MAX_ROWS} data rows`);
+    }
     row = [];
-    if (rows.length > MAX_ROWS + 1) throw new TaskInputError(`more than ${MAX_ROWS} data rows`);
+    rowHasContent = false;
   };
   while (i < text.length) {
     const c = text[i];
@@ -98,14 +103,16 @@ export function parseCsv(text: string): string[][] {
     if (c === '"') {
       if (field !== "") throw new TaskInputError("quote inside an unquoted field");
       quoted = true;
+      rowHasContent = true;
       i++;
     } else if (c === ",") {
       row.push(field);
       field = "";
-      if (row.length > MAX_COLUMNS) throw new TaskInputError(`more than ${MAX_COLUMNS} columns`);
+      rowHasContent = true;
+      if (row.length >= MAX_COLUMNS) throw new TaskInputError(`more than ${MAX_COLUMNS} columns`);
       i++;
     } else if (c === "\r" || c === "\n") {
-      pushRow();
+      if (rowHasContent || field !== "" || row.length > 0) pushRow();
       i += c === "\r" && text[i + 1] === "\n" ? 2 : 1;
     } else {
       field += c;
@@ -113,7 +120,7 @@ export function parseCsv(text: string): string[][] {
     }
   }
   if (quoted) throw new TaskInputError("unterminated quoted field");
-  if (field !== "" || row.length > 0) pushRow();
+  if (rowHasContent || field !== "" || row.length > 0) pushRow();
   return rows;
 }
 

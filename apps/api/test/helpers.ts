@@ -1,3 +1,6 @@
+import { mkdtemp, rm } from "node:fs/promises";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
 import { type CsvAggregateSpec, hashJson, runCsvAggregate } from "@agentflow/shared";
 import { Keypair, Networks, StrKey, TransactionBuilder } from "@stellar/stellar-sdk";
 import type { FastifyInstance } from "fastify";
@@ -13,17 +16,38 @@ const DB_URL =
   "postgres://agentflow:agentflow-dev@127.0.0.1:55432/agentflow_test";
 
 export interface Harness {
+  config: ReturnType<typeof loadConfig>;
   app: FastifyInstance;
   db: Db;
   chain: FakeChain;
   arbiter: Keypair;
+  /** Temporary artifact store for this harness; removed by close(). */
+  artifactDir: string;
   close(): Promise<void>;
 }
 
-export async function setup(): Promise<Harness> {
+export interface SetupOptions {
+  artifactMaxBytes?: number;
+  artifactMaxPerTask?: number;
+  artifactContentTypes?: string;
+  adminApiKey?: string;
+  /** API_RATE_LIMITS value; null uses the production defaults (tests get high limits). */
+  rateLimits?: string | null;
+}
+
+const TEST_RATE_LIMITS = JSON.stringify({
+  default: {
+    ip: { max: 100_000, windowMs: 60_000 },
+    user: { max: 100_000, windowMs: 60_000 },
+  },
+  routes: {},
+});
+
+export async function setup(options: SetupOptions = {}): Promise<Harness> {
   const db = createPool(DB_URL);
   await db.query("drop schema public cascade; create schema public;");
   await migrate(db);
+  const artifactDir = await mkdtemp(join(tmpdir(), "agentflow-artifacts-"));
   const arbiter = Keypair.random();
   const contractId = StrKey.encodeContract(Buffer.alloc(32, 9));
   const config = loadConfig({
@@ -35,18 +59,33 @@ export async function setup(): Promise<Harness> {
     ]),
     SEP10_SERVER_SECRET: Keypair.random().secret(),
     LOG_LEVEL: "silent",
+    ARTIFACT_DIR: artifactDir,
+    ...(options.adminApiKey ? { ADMIN_API_KEY: options.adminApiKey } : {}),
+    ...(options.artifactMaxBytes ? { ARTIFACT_MAX_BYTES: String(options.artifactMaxBytes) } : {}),
+    ...(options.artifactMaxPerTask
+      ? { ARTIFACT_MAX_PER_TASK: String(options.artifactMaxPerTask) }
+      : {}),
+    ...(options.artifactContentTypes
+      ? { ARTIFACT_ALLOWED_CONTENT_TYPES: options.artifactContentTypes }
+      : {}),
+    ...(options.rateLimits === null
+      ? {}
+      : { API_RATE_LIMITS: options.rateLimits ?? TEST_RATE_LIMITS }),
   });
   const chain = new FakeChain(contractId, PASS);
   const app = buildApp({ config, db, chain });
   await app.ready();
   return {
+    config,
     app,
     db,
     chain,
     arbiter,
+    artifactDir,
     async close() {
       await app.close();
       await db.end();
+      await rm(artifactDir, { recursive: true, force: true });
     },
   };
 }

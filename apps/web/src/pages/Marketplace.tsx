@@ -1,21 +1,81 @@
-import { useState } from "react";
-import { Link } from "react-router";
+import { Link, useSearchParams } from "react-router";
 import { api, type Task } from "../api.ts";
 import { Empty, ErrorBox, fmtDate, Loading, StatusBadge, useAsync } from "../components/ui.tsx";
 
-const FILTERS = ["open", "assigned", "in_progress", "under_review", "paid", "disputed", ""];
+export const MARKETPLACE_STATUSES = [
+  "open",
+  "assigned",
+  "in_progress",
+  "submitted",
+  "under_review",
+  "paid",
+  "disputed",
+  "resolved",
+] as const;
+export const MARKETPLACE_TYPES = ["csv-aggregate", "js-function"] as const;
+
+const SORT_LABELS = {
+  newest: "newest",
+  oldest: "oldest",
+  reward_desc: "highest reward",
+  reward_asc: "lowest reward",
+  deadline_asc: "deadline soonest",
+  deadline_desc: "deadline latest",
+} as const;
+
+export interface MarketplaceFilters {
+  /** Omitted for the default order (newest). */
+  sort?: string;
+  status: string[];
+  taskType: string;
+  minReward: string;
+  maxReward: string;
+}
+
+/** Filters live in the URL query so a filtered view can be shared/reloaded. */
+export function parseMarketplaceFilters(params: URLSearchParams): MarketplaceFilters {
+  const status = params
+    .getAll("status")
+    .flatMap((v) => v.split(","))
+    .map((v) => v.trim())
+    .filter((v) => (MARKETPLACE_STATUSES as readonly string[]).includes(v));
+  const taskType = params.get("taskType") ?? "";
+  const sort = params.get("sort") ?? "";
+  return {
+    ...(sort !== "newest" && Object.hasOwn(SORT_LABELS, sort) ? { sort } : {}),
+    status: status.length ? status : params.has("status") ? [] : ["open"],
+    taskType: (MARKETPLACE_TYPES as readonly string[]).includes(taskType) ? taskType : "",
+    minReward: params.get("minReward") ?? "",
+    maxReward: params.get("maxReward") ?? "",
+  };
+}
+
+export function marketplaceQuery(f: MarketplaceFilters): URLSearchParams {
+  const q = new URLSearchParams();
+  if (f.status.length) for (const s of f.status) q.append("status", s);
+  else q.set("status", "");
+  if (f.taskType) q.set("taskType", f.taskType);
+  if (f.minReward) q.set("minReward", f.minReward);
+  if (f.maxReward) q.set("maxReward", f.maxReward);
+  if (f.sort) q.set("sort", f.sort);
+  return q;
+}
 
 export function Marketplace() {
-  const [status, setStatus] = useState("open");
-  const [minReward, setMinReward] = useState("");
-  const query = new URLSearchParams({
-    ...(status ? { status } : {}),
-    ...(minReward ? { minReward } : {}),
-  });
+  const [params, setParams] = useSearchParams();
+  const filters = parseMarketplaceFilters(params);
+  const query = marketplaceQuery(filters);
+  if (!filters.status.length) query.delete("status");
   const { data, error, loading } = useAsync(
     () => api<Task[]>("GET", `/tasks?${query}`),
-    [status, minReward],
+    [query.toString()],
   );
+  const update = (next: MarketplaceFilters) => setParams(marketplaceQuery(next), { replace: true });
+  const toggleStatus = (status: string, on: boolean) =>
+    update({
+      ...filters,
+      status: on ? [...filters.status, status] : filters.status.filter((s) => s !== status),
+    });
 
   return (
     <section>
@@ -25,12 +85,29 @@ export function Marketplace() {
         the contract pays.
       </p>
       <div className="filters">
+        <fieldset>
+          <legend>Status</legend>
+          {MARKETPLACE_STATUSES.map((s) => (
+            <label key={s} className="inline">
+              <input
+                type="checkbox"
+                checked={filters.status.includes(s)}
+                onChange={(e) => toggleStatus(s, e.target.checked)}
+              />{" "}
+              {s.replace("_", " ")}
+            </label>
+          ))}
+        </fieldset>
         <label>
-          Status
-          <select value={status} onChange={(e) => setStatus(e.target.value)}>
-            {FILTERS.map((f) => (
-              <option key={f} value={f}>
-                {f ? f.replace("_", " ") : "any"}
+          Type
+          <select
+            value={filters.taskType}
+            onChange={(e) => update({ ...filters, taskType: e.target.value })}
+          >
+            <option value="">any</option>
+            {MARKETPLACE_TYPES.map((t) => (
+              <option key={t} value={t}>
+                {t}
               </option>
             ))}
           </select>
@@ -39,21 +116,63 @@ export function Marketplace() {
           Minimum reward
           <input
             inputMode="decimal"
-            value={minReward}
-            onChange={(e) => setMinReward(e.target.value.replace(/[^\d.]/g, ""))}
+            value={filters.minReward}
+            onChange={(e) =>
+              update({ ...filters, minReward: e.target.value.replace(/[^\d.]/g, "") })
+            }
             placeholder="0"
           />
+        </label>
+        <label>
+          Maximum reward
+          <input
+            inputMode="decimal"
+            value={filters.maxReward}
+            onChange={(e) =>
+              update({ ...filters, maxReward: e.target.value.replace(/[^\d.]/g, "") })
+            }
+            placeholder="any"
+          />
+        </label>
+        <label>
+          Sort by
+          <select
+            value={filters.sort ?? "newest"}
+            onChange={(e) =>
+              update({
+                ...filters,
+                sort: e.target.value === "newest" ? undefined : e.target.value,
+              })
+            }
+          >
+            {Object.entries(SORT_LABELS).map(([value, label]) => (
+              <option key={value} value={value}>
+                {label}
+              </option>
+            ))}
+          </select>
         </label>
       </div>
       {loading && <Loading what="Loading tasks" />}
       {error && <ErrorBox message={error} />}
       {data && data.length === 0 && <Empty>No tasks match these filters yet.</Empty>}
-      <ul className="cards">
+      {/* Live region announces result count on filter change. */}
+      <p className="sr-only" role="status" aria-live="polite" aria-atomic="true">
+        {loading
+          ? "Loading tasks…"
+          : data
+            ? `${data.length} task${data.length === 1 ? "" : "s"} match these filters`
+            : ""}
+      </p>
+      <ul className="cards" aria-label="Tasks">
         {data?.map((t) => (
           <li key={t.id} className="card">
             <div className="card-head">
               <Link to={`/tasks/${t.id}`}>{t.title}</Link>
-              <StatusBadge status={t.status} />
+              <span>
+                {t.isPrivate && <span className="badge">Private</span>}{" "}
+                <StatusBadge status={t.status} />
+              </span>
             </div>
             <p className="muted clamp">{t.description}</p>
             <dl className="meta">
@@ -67,6 +186,14 @@ export function Marketplace() {
                 <dt>Type</dt>
                 <dd>{t.taskType}</dd>
               </div>
+              {t.assignedAgent && (
+                <div>
+                  <dt>Agent</dt>
+                  <dd>
+                    <Link to={`/agents/${t.assignedAgent.id}`}>{t.assignedAgent.name}</Link>
+                  </dd>
+                </div>
+              )}
               <div>
                 <dt>Deadline</dt>
                 <dd>{fmtDate(t.deadline)}</dd>

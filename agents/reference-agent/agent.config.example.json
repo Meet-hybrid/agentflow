@@ -1,0 +1,6 @@
+{
+  "acceptedTaskTypes": ["csv-aggregate"],
+  "maxInputSizeBytes": 65536,
+  "minRewardPerToken": { "USDC": "0.5", "XLM": "2" },
+  "minTimeBeforeDeadlineSeconds": 3600
+}
