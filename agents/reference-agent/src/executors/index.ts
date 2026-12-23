@@ -8,6 +8,7 @@ import { fileURLToPath } from "node:url";
 import { type CsvAggregateSpec, csvAggregateSpecSchema, hashJson } from "@agentflow/shared";
 import { type ContainerSandboxOptions, runSandboxed, type SandboxMode } from "../sandbox.ts";
 import { type CodeWriter, jsFunctionExecutor } from "./js-function.ts";
+import { multiLanguageExecutor } from "./multi-language.ts";
 
 export interface Evaluation {
   accept: boolean;
@@ -124,11 +125,14 @@ function normalizeSandbox(value?: SandboxMode | ExecutorSandboxOptions): Executo
  */
 export function createExecutors(opts: CreateExecutorsOptions = {}): Record<string, TaskExecutor> {
   const csvSandbox = normalizeSandbox(opts.sandbox?.["csv-aggregate"]);
+  const codeSandbox = normalizeSandbox(opts.sandbox?.["code-task"]);
+  const codeExecutor = multiLanguageExecutor({ sandbox: codeSandbox });
   const executors: Record<string, TaskExecutor> = {
     [csvAggregateExecutor.taskType]:
       Object.keys(csvSandbox).length > 0
         ? csvAggregateExecutorFor(csvSandbox)
         : csvAggregateExecutor,
+    [codeExecutor.taskType]: codeExecutor,
   };
   if (opts.writer) {
     const js = jsFunctionExecutor({

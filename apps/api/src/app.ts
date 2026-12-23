@@ -21,7 +21,9 @@ import {
   reputationReviewsQuery,
   runEventRequest,
   signedTxRequest,
+  stellarAddress,
   submissionRequest,
+  submitRubricScoresRequest,
   taskListQuery,
   taskMessageRequest,
   taskMessagesQuery,
@@ -110,7 +112,16 @@ import {
   updateTaskPrivacy,
 } from "./services/invites.ts";
 import { metrics, withSpan } from "./services/metrics.ts";
+import { assignRubricReviewer, getRubricSummary, submitRubricScores } from "./services/rubrics.ts";
 import { previousKeys } from "./services/secretsManager.ts";
+import {
+  createFeeSponsor,
+  createFeeSponsorRequest,
+  listFeeSponsors,
+  listSponsorLedger,
+  sponsorFeeBumpRequest,
+  sponsorTransaction,
+} from "./services/sponsors.ts";
 import {
   agentReputation,
   apply,
@@ -1218,6 +1229,49 @@ export function buildApp({ config, db, chain }: AppDeps) {
   app.addHook("onClose", async () => {
     listenerStopped = true;
     if (listenerReconnect) clearTimeout(listenerReconnect);
+  });
+
+  // ----- Rubric review endpoints ----------------------------------------------
+  app.get("/tasks/:id/rubric", async (req) => {
+    const taskId = parse(idParams, req.params).id;
+    const viewer = anyone(req);
+    await requireTaskView(db, config, viewer, taskId);
+    return getRubricSummary(db, taskId, viewer);
+  });
+
+  app.post("/tasks/:id/rubric/reviewers", async (req, reply) => {
+    const taskId = parse(idParams, req.params).id;
+    const body = parse(z.object({ reviewerAddress: stellarAddress }), req.body);
+    const created = await assignRubricReviewer(db, config, taskId, user(req), body.reviewerAddress);
+    return reply.code(201).send(created);
+  });
+
+  app.post("/tasks/:id/rubric/scores", async (req, reply) => {
+    const taskId = parse(idParams, req.params).id;
+    const body = parse(submitRubricScoresRequest, req.body);
+    const result = await submitRubricScores(db, taskId, user(req), body);
+    return reply.code(201).send(result);
+  });
+
+  // ----- Fee sponsorship endpoints --------------------------------------------
+  app.get("/sponsors", async (req) => ({
+    sponsors: await listFeeSponsors(db, user(req)),
+  }));
+
+  app.post("/sponsors", async (req, reply) => {
+    const body = parse(createFeeSponsorRequest, req.body);
+    const sponsor = await createFeeSponsor(db, user(req), body);
+    return reply.code(201).send(sponsor);
+  });
+
+  app.get("/sponsors/:id/ledger", async (req) => ({
+    entries: await listSponsorLedger(db, user(req), parse(idParams, req.params).id),
+  }));
+
+  app.post("/sponsors/:id/fee-bump", async (req) => {
+    anyone(req);
+    const body = parse(sponsorFeeBumpRequest, req.body);
+    return sponsorTransaction(db, config, parse(idParams, req.params).id, body);
   });
 
   return app;

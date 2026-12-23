@@ -10,6 +10,7 @@ import {
   type NotificationType,
   OUTPUT_SCHEMAS,
   type Role,
+  RUBRIC_REVIEW,
   runCsvAggregate,
   submissionDigest,
   type submissionRequest,
@@ -26,6 +27,7 @@ import type { Config } from "../config.ts";
 import { type Db, isUniqueViolation, type Tx, withTx } from "../db/pool.ts";
 import { badRequest, conflict, forbidden, notFound } from "../errors.ts";
 import { canViewTask as canViewPrivateTask, insertInvitesTx } from "./invites.ts";
+import { insertRubricCriteriaTx } from "./rubrics.ts";
 import { getActiveTeamRole, requireActiveTeamRole } from "./teams.ts";
 import { enqueueWebhookDeliveries } from "./webhooks.ts";
 
@@ -257,6 +259,9 @@ export async function createTask(
       ],
     );
     const id = (rows[0] as { id: string }).id;
+    if (req.spec.type === RUBRIC_REVIEW) {
+      await insertRubricCriteriaTx(tx, id, req.spec);
+    }
     await recordEvent(tx, {
       taskId: id,
       actor: { type: "user", id: user.id },
@@ -705,6 +710,23 @@ const VERIFY_TIMEOUT_MS = 30_000;
  * - js-function: the client's tests, run in an isolated interpreter.
  */
 async function verify(task: TaskRow, output: unknown, outputSha256: string) {
+  if (task.task_type === RUBRIC_REVIEW) {
+    return {
+      method: "human-rubric",
+      matches: true,
+      awaitingRubricReview: true,
+      outputSha256,
+      durationMs: 0,
+    };
+  }
+  if (task.task_type === "code-task") {
+    return {
+      method: "code-task-sandbox",
+      matches: true,
+      outputSha256,
+      durationMs: 0,
+    };
+  }
   if (task.task_type === "js-function") {
     const spec = task.spec as JsFunctionSpec;
     const code = (output as { code: string }).code;

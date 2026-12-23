@@ -90,3 +90,27 @@ test("arbiter resolves a dispute", async ({ page }) => {
   await page.getByRole("button", { name: "Resolve dispute" }).click();
   await expectConfirmed(page, "resolved");
 });
+
+test("rejected wallet transaction leaves task in draft and surfaces error", async ({ page }) => {
+  const client = Keypair.random();
+  await signInInBrowser(page, client, { rejectTransactions: true });
+
+  await page.goto("/tasks/new");
+  await page.getByRole("button", { name: "Create draft", exact: true }).click();
+  await expect(page).toHaveURL(/\/tasks\/[0-9a-f-]+$/);
+  await expect(statusBadge(page)).toHaveText("draft");
+
+  await page.getByRole("button", { name: /Fund escrow/ }).click();
+  await expect(page.locator("[role='alert']")).toContainText("User rejected transaction");
+  await expect(statusBadge(page)).toHaveText("draft");
+});
+
+test("client raises a dispute in the browser", async ({ page }) => {
+  const client = await apiSignIn();
+  const seeded = await createUnderReviewTask(client);
+
+  await signInInBrowser(page, client.kp);
+  await page.goto(`/tasks/${seeded.taskId}`);
+  await page.getByRole("button", { name: /Raise dispute/ }).click();
+  await expectConfirmed(page, "disputed");
+});
