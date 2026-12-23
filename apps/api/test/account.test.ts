@@ -19,7 +19,7 @@ async function registerTestAgent(h: Harness, token: string, name: string) {
     capabilities: [{ taskType: "csv-aggregate", maxRows: 1000 }],
   });
   assert.equal(res.status, 201);
-  return { agentId: res.body.id as string, apiKey: res.body.apiKey as string };
+  return { agentId: res.body.agent.id as string, apiKey: res.body.apiKey as string };
 }
 
 describe("account export and deletion (#139)", () => {
@@ -78,7 +78,7 @@ describe("account export and deletion (#139)", () => {
 
     // Agent API key cannot call user-only export.
     const agentExport = await call(harness, "GET", "/me/export", aliceAgent.apiKey);
-    assert.equal(agentExport.status, 403);
+    assert.equal(agentExport.status, 401);
   });
 
   it("blocks deletion for active agents, open tasks, pending chain ops, disputes, unpaid rewards, and arbiter", async () => {
@@ -221,6 +221,10 @@ describe("account export and deletion (#139)", () => {
     // Unused agent was deleted; retained task & agent are anonymized.
     const unusedCheck = await db.query("select 1 from agents where id = $1", [unusedAgent.agentId]);
     assert.equal(unusedCheck.rows.length, 0);
+    const retainedCheck = await db.query("select name, status from agents where id = $1", [
+      retainedAgent.agentId,
+    ]);
+    assert.deepEqual(retainedCheck.rows, [{ name: "Deleted Agent", status: "suspended" }]);
 
     const taskAfter = await call(harness, "GET", `/tasks/${taskId}`);
     assert.equal(taskAfter.status, 200);
