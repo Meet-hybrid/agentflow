@@ -8,6 +8,7 @@
     "start": "node --env-file-if-exists=../../.env src/main.ts",
     "worker": "node --env-file-if-exists=../../.env src/worker-main.ts",
     "migrate": "node --env-file-if-exists=../../.env src/db/migrate-cli.ts",
+    "reconcile": "node --env-file-if-exists=../../.env src/reconcile-cmd.ts",
     "typecheck": "tsc -p tsconfig.json",
     "test": "vitest run"
   },

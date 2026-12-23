@@ -7,8 +7,9 @@
  *   SHA-256 is stored; the key itself is shown once.
  */
 import { createHash, randomBytes } from "node:crypto";
+import { type AgentScope, agentScopes } from "@agentflow/shared";
 import type { FastifyRequest } from "fastify";
-import type { Db } from "./db/pool.ts";
+import type { Db, Tx } from "./db/pool.ts";
 import { unauthorized } from "./errors.ts";
 
 export interface UserPrincipal {
@@ -19,6 +20,7 @@ export interface UserPrincipal {
 export interface AgentPrincipal {
   kind: "agent";
   id: string;
+  scopes: AgentScope[];
   operatorId: string;
   payoutAddress: string;
   capabilities: { taskType: string; maxRows?: number }[];
@@ -47,13 +49,17 @@ export async function createSession(db: Db, userId: string, ttlHours: number) {
   return { token, expiresAt };
 }
 
-export async function storeAgentKey(db: Db, agentId: string): Promise<string> {
+export async function storeAgentKey(
+  db: Db | Tx,
+  agentId: string,
+  label = "Default",
+  scopes: readonly AgentScope[] = agentScopes,
+): Promise<string> {
   const { key, prefix } = newAgentKey();
-  await db.query("insert into agent_keys (agent_id, key_hash, prefix) values ($1, $2, $3)", [
-    agentId,
-    sha256(key),
-    prefix,
-  ]);
+  await db.query(
+    "insert into agent_keys (agent_id, key_hash, prefix,label,scopes) values ($1, $2, $3,$4,$5)",
+    [agentId, sha256(key), prefix, label, scopes],
+  );
   return key;
 }
 
@@ -80,6 +86,7 @@ export async function authenticate(db: Db, req: FastifyRequest): Promise<Princip
   if (token.startsWith("afk_")) {
     const { rows } = await db.query<{
       id: string;
+      scopes: AgentScope[];
       operator_id: string;
       payout_address: string;
       capabilities: AgentPrincipal["capabilities"];
@@ -87,7 +94,7 @@ export async function authenticate(db: Db, req: FastifyRequest): Promise<Princip
       `update agent_keys k set last_used_at = now()
        from agents a
        where k.key_hash = $1 and k.revoked_at is null and a.id = k.agent_id and a.status = 'active'
-       returning a.id, a.operator_id, a.payout_address, a.capabilities`,
+       returning k.scopes,a.id, a.operator_id, a.payout_address, a.capabilities`,
       [sha256(token)],
     );
     const row = rows[0];
@@ -95,6 +102,7 @@ export async function authenticate(db: Db, req: FastifyRequest): Promise<Princip
     return {
       kind: "agent",
       id: row.id,
+      scopes: row.scopes,
       operatorId: row.operator_id,
       payoutAddress: row.payout_address,
       capabilities: row.capabilities,
@@ -108,4 +116,14 @@ export async function revokeSession(db: Db, req: FastifyRequest) {
   if (token?.startsWith("afs_")) {
     await db.query("delete from sessions where token_hash = $1", [sha256(token)]);
   }
+}
+
+// Shared by the request hook and the OpenAPI operation descriptions.
+export function requiredScope(method: string, path: string): AgentScope | undefined {
+  if (!path.startsWith("/tasks") && !path.startsWith("/chain-ops")) return;
+  if (method === "GET" || method === "HEAD") return "tasks:read";
+  if (path.endsWith("/applications")) return "tasks:apply";
+  if (path.endsWith("/chain-ops") || path.endsWith("/signed") || path.endsWith("/sync"))
+    return "chain_ops:write";
+  return "tasks:work";
 }

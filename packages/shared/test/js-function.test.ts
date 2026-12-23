@@ -1,5 +1,12 @@
 import { describe, expect, it } from "vitest";
-import { type JsFunctionSpec, jsFunctionOutputSchema, jsFunctionSpecSchema } from "../src/index.ts";
+import {
+  createTaskRequest,
+  type JsFunctionSpec,
+  jsFunctionOutputSchema,
+  jsFunctionSpecSchema,
+  jsHiddenTestsSchema,
+  MAX_JS_HIDDEN_TESTS,
+} from "../src/index.ts";
 import { runJsFunctionTests, runJsFunctionTestsIsolated } from "../src/js-function-runner.ts";
 
 const spec = (tests: JsFunctionSpec["tests"], functionName = "solve"): JsFunctionSpec => ({
@@ -191,5 +198,68 @@ describe("runJsFunctionTestsIsolated", () => {
     expect(Date.now() - started).toBeLessThan(4_000);
     expect(r.matches).toBe(false);
     expect(r.failures[0]?.error).toMatch(/time limit exceeded/);
+  });
+});
+
+describe("hidden tests", () => {
+  const taskBody = (overrides: Record<string, unknown> = {}) => ({
+    title: "Write a sum function",
+    description: "Sum the array.",
+    acceptanceCriteria: "Passes the public and hidden tests.",
+    spec: spec(sumTests),
+    reward: { asset: "XLM", amount: "10" },
+    deadline: new Date(Date.now() + 86_400_000).toISOString(),
+    ...overrides,
+  });
+
+  it("accepts hidden tests in the same shape as public tests, and none at all", () => {
+    expect(jsHiddenTestsSchema.safeParse(sumTests).success).toBe(true);
+    expect(jsHiddenTestsSchema.safeParse([]).success).toBe(true);
+    expect(createTaskRequest.safeParse(taskBody()).success).toBe(true);
+    expect(createTaskRequest.safeParse(taskBody({ hiddenTests: sumTests })).success).toBe(true);
+    // Same per-test limits: at most 10 arguments, JSON values only.
+    expect(jsHiddenTestsSchema.safeParse([{ args: Array(11).fill(1), expected: 1 }]).success).toBe(
+      false,
+    );
+    expect(jsHiddenTestsSchema.safeParse([{ args: [], expected: undefined }]).success).toBe(false);
+    expect(jsHiddenTestsSchema.safeParse([{ args: "nope", expected: 1 }]).success).toBe(false);
+  });
+
+  it("caps the hidden count and total bytes separately from the public spec", () => {
+    const atCap = Array.from({ length: MAX_JS_HIDDEN_TESTS }, () => ({
+      args: [[1]],
+      expected: 1,
+    }));
+    expect(jsHiddenTestsSchema.safeParse(atCap).success).toBe(true);
+    expect(jsHiddenTestsSchema.safeParse([...atCap, { args: [[1]], expected: 1 }]).success).toBe(
+      false,
+    );
+    const big = [{ args: ["x".repeat(70 * 1024)], expected: 1 }];
+    expect(jsHiddenTestsSchema.safeParse(big).success).toBe(false);
+    // Each set fits its own 64 KiB budget even though together they exceed it.
+    const chunk = "y".repeat(40 * 1024);
+    const body = taskBody({
+      spec: spec([{ args: [chunk], expected: 1 }]),
+      hiddenTests: [{ args: [chunk], expected: 1 }],
+    });
+    expect(createTaskRequest.safeParse(body).success).toBe(true);
+  });
+
+  it("still requires at least one public test, and hidden tests are js-function only", () => {
+    expect(
+      createTaskRequest.safeParse(taskBody({ spec: spec([]), hiddenTests: sumTests })).success,
+    ).toBe(false);
+    const csv = taskBody({
+      spec: {
+        type: "csv-aggregate",
+        version: 1,
+        csv: "a,b\n1,2\n",
+        groupBy: "a",
+        metrics: [{ column: "b", op: "sum" }],
+        decimals: 2,
+      },
+      hiddenTests: sumTests,
+    });
+    expect(createTaskRequest.safeParse(csv).success).toBe(false);
   });
 });

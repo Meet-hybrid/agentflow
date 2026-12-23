@@ -9,12 +9,24 @@
 # Writes deployments/testnet.json and prints the API configuration to use.
 #
 # Usage: bash scripts/deploy-testnet.sh            (REVIEW_WINDOW defaults to 600s)
+#        WITH_USDC=1 bash scripts/deploy-testnet.sh  (also allow Circle's testnet USDC)
 set -euo pipefail
+
+for tool in stellar node sha256sum; do
+  command -v "$tool" >/dev/null || { echo "missing required tool: $tool" >&2; exit 2; }
+done
 
 ROOT="$(cd "$(dirname "$0")/.." && pwd)"
 cd "$ROOT"
 NETWORK=testnet
 REVIEW_WINDOW="${REVIEW_WINDOW:-600}"
+WITH_USDC="${WITH_USDC:-0}"
+if ! [[ "$REVIEW_WINDOW" =~ ^[1-9][0-9]*$ ]]; then
+  echo "REVIEW_WINDOW must be a positive integer" >&2
+  exit 2
+fi
+# Circle's USDC issuer on Stellar testnet.
+USDC_ISSUER="${USDC_ISSUER:-GBBD47IF6LWK7P7MDEVSCWR7DPUWV3NY3DTQEVFL4NAT4AQH3ZLLFLA5}"
 # Build with a fixed Rust version so the deployed hash can be reproduced (CI
 # rebuilds with this version and compares against deployments/testnet.json).
 export RUSTUP_TOOLCHAIN="${RUSTUP_TOOLCHAIN:-1.96.0}"
@@ -43,12 +55,21 @@ stellar keys fund agentflow-arbiter --network "$NETWORK" >/dev/null
 XLM_SAC=$(stellar contract id asset --asset native --network "$NETWORK")
 echo "native XLM asset contract: $XLM_SAC"
 
+TOKENS="[\"$XLM_SAC\"]"
+ASSETS_JSON="{\"code\":\"XLM\",\"contractId\":\"$XLM_SAC\",\"decimals\":7}"
+if [ "$WITH_USDC" = "1" ]; then
+  USDC_SAC=$(stellar contract id asset --asset "USDC:$USDC_ISSUER" --network "$NETWORK")
+  echo "USDC asset contract: $USDC_SAC"
+  TOKENS="[\"$XLM_SAC\",\"$USDC_SAC\"]"
+  ASSETS_JSON="$ASSETS_JSON,{\"code\":\"USDC\",\"contractId\":\"$USDC_SAC\",\"decimals\":7}"
+fi
+
 (cd contracts && stellar contract build >/dev/null)
 WASM=contracts/target/wasm32v1-none/release/agentflow_escrow.wasm
 WASM_HASH=$(sha256sum "$WASM" | cut -d' ' -f1)
 
 CONTRACT=$(stellar contract deploy --wasm "$WASM" --source agentflow-deployer --network "$NETWORK" \
-  -- --admin "$DEPLOYER" --arbiter "$ARBITER" --review_window "$REVIEW_WINDOW" --tokens "[\"$XLM_SAC\"]")
+  -- --admin "$DEPLOYER" --arbiter "$ARBITER" --review_window "$REVIEW_WINDOW" --tokens "$TOKENS")
 echo "escrow contract: $CONTRACT"
 
 # Read the configuration back from the chain to confirm the deployment.
@@ -62,7 +83,7 @@ cat > deployments/testnet.json <<JSON
   "admin": "$DEPLOYER",
   "arbiter": "$ARBITER",
   "reviewWindowSeconds": $REVIEW_WINDOW,
-  "assets": [{ "code": "XLM", "contractId": "$XLM_SAC", "decimals": 7 }],
+  "assets": [$ASSETS_JSON],
   "deployedAt": "$(date -u +%Y-%m-%dT%H:%M:%SZ)"
 }
 JSON
@@ -72,6 +93,6 @@ cat <<ENV
 Add to .env:
 ESCROW_CONTRACT_ID=$CONTRACT
 ARBITER_ADDRESS=$ARBITER
-ASSETS=[{"code":"XLM","contractId":"$XLM_SAC","decimals":7}]
+ASSETS=[$ASSETS_JSON]
 SEP10_SERVER_SECRET_FILE=$SEP10_FILE
 ENV
