@@ -8,7 +8,7 @@
  *     policy, and applies to the ones it can safely do.
  *
  * Every escrow transaction the API prepares is decoded and checked before the
- * agent signs it with its payout key (see assertEscrowTx).
+ * agent signs it with its payout key (see transaction-policy.ts).
  *
  * Concurrency
  * -----------
@@ -22,12 +22,16 @@ import { mkdir, readFile, rename, writeFile } from "node:fs/promises";
 import { join } from "node:path";
 import { setTimeout as delay } from "node:timers/promises";
 import { jsFunctionSpecSchema } from "@agentflow/shared";
-import { assertEscrowTx, inspectEscrowTx, type Signer } from "@agentflow/stellar";
+import { inspectEscrowTx, type Signer } from "@agentflow/stellar";
 import { ApiClient, ApiRequestError } from "./api-client.ts";
 import { createExecutors, type TaskExecutor } from "./executors/index.ts";
 import { guardTaskInput, type PromptWarning } from "./prompt-guard.ts";
 import { SandboxError } from "./sandbox.ts";
 import { evaluateTaskRules, parseTaskRules, type TaskRules } from "./task-rules.ts";
+import {
+  authorizeEscrowTransaction,
+  type UnsafeTransactionApprover,
+} from "./transaction-policy.ts";
 
 export interface AgentConfig {
   wait?: (ms: number, signal?: AbortSignal) => Promise<void>;
@@ -47,6 +51,8 @@ export interface AgentConfig {
   maxExecutionAttempts: number;
   /** Highest network fee the agent will sign, in stroops. */
   maxFeeStroops: bigint;
+  /** Optional explicit approval for decoded but policy-violating transactions. */
+  approveUnsafeTransaction?: UnsafeTransactionApprover;
   /** Task executors by task type (default: csv-aggregate only). */
   executors?: Record<string, TaskExecutor>;
   log?: (entry: Record<string, unknown>) => void;
@@ -88,6 +94,7 @@ interface ChainOp {
 
 interface Submission {
   id: string;
+  digest: string;
   status: string;
   verification: { matches: boolean };
 }
@@ -499,11 +506,7 @@ export class ReferenceAgent {
 
     // The idempotency key is stable per (task, rejection round), so a retry
     // after a crash returns the same submission instead of creating another.
-    const submission = await this.api.post<{
-      id: string;
-      status: string;
-      verification: { matches: boolean };
-    }>(`/tasks/${task.id}/submissions`, {
+    const submission = await this.api.post<Submission>(`/tasks/${task.id}/submissions`, {
       idempotencyKey: key,
       output: result.output,
       evidence: result.evidence,
@@ -532,6 +535,7 @@ export class ReferenceAgent {
       task,
       { action: "submit", submissionId: submission.id },
       "submit",
+      [task.onchainId, submission.digest],
     );
     if (op?.status === "confirmed") {
       await this.run(task.id, "submitted", "submission recorded on-chain", { txHash: op.txHash });
@@ -557,6 +561,7 @@ export class ReferenceAgent {
           reason: `Rejected with "${reason.slice(0, 300)}", but the output ${this.executors[task.taskType]?.verifiedClaim ?? "passed the platform's verification"}.`,
         },
         "dispute",
+        [task.onchainId, this.cfg.signer.publicKey],
       );
       if (op?.status === "confirmed") {
         this.state.disputed[task.id] = op.txHash;
@@ -587,6 +592,7 @@ export class ReferenceAgent {
     task: Task,
     request: Record<string, unknown>,
     fn: string,
+    expectedArgs: readonly unknown[] = [task.onchainId],
   ): Promise<ChainOp | null> {
     let op: ChainOp;
     try {
@@ -605,13 +611,28 @@ export class ReferenceAgent {
       throw e;
     }
     if (!op.xdr) return op;
-    assertEscrowTx(inspectEscrowTx(op.xdr, this.network), {
-      contractId: this.escrowContract,
-      fn,
-      taskId: task.onchainId,
-      source: this.cfg.signer.publicKey,
-      maxFee: this.cfg.maxFeeStroops,
-    });
+    const invocation = inspectEscrowTx(op.xdr, this.network);
+    const overrideReasons = await authorizeEscrowTransaction(
+      invocation,
+      {
+        contractId: this.escrowContract,
+        fn,
+        taskId: task.onchainId,
+        source: this.cfg.signer.publicKey,
+        maxFee: this.cfg.maxFeeStroops,
+        args: expectedArgs,
+      },
+      this.cfg.approveUnsafeTransaction,
+    );
+    if (overrideReasons.length) {
+      this.log({
+        level: "warn",
+        event: "transaction_override_approved",
+        taskId: task.id,
+        fn,
+        reasons: overrideReasons,
+      });
+    }
     const signedXdr = this.cfg.signer.sign(op.xdr, this.network);
     let current = await this.api.post<ChainOp>(`/chain-ops/${op.id}/signed`, { signedXdr });
     const until = Date.now() + 120_000;

@@ -1045,6 +1045,128 @@ fn review_window_bounds_are_enforced() {
     );
 }
 
+fn ttl_pair(s: &Setup, id: &BytesN<32>) -> (u32, u32) {
+    use soroban_sdk::testutils::storage::{Instance, Persistent};
+    s.env.as_contract(&s.escrow.address, || {
+        (
+            s.env
+                .storage()
+                .persistent()
+                .get_ttl(&DataKey::Task(id.clone())),
+            s.env.storage().instance().get_ttl(),
+        )
+    })
+}
+
+#[test]
+fn ttl_last_live_ledger_and_restoration() {
+    let s = setup();
+    let id = s.fund(1);
+    let ledger = s.env.ledger();
+    let end = ledger.sequence() + TTL_EXTEND_TO;
+    let expected = s.escrow.get_task(&id);
+    let config = s.escrow.get_config();
+    assert_eq!(ttl_pair(&s, &id), (TTL_EXTEND_TO, TTL_EXTEND_TO));
+    for remaining in [1, 0] {
+        ledger.set_sequence_number(end - remaining);
+        assert_eq!(s.escrow.get_task(&id), expected);
+        assert!(s.escrow.is_token_allowed(&s.token.address));
+        // get_config would renew the instance.
+        s.env.as_contract(&s.escrow.address, || {
+            assert_eq!(
+                s.env.storage().instance().get(&DataKey::Config),
+                Some(config.clone())
+            );
+        });
+        assert_eq!(ttl_pair(&s, &id), (remaining, remaining));
+    }
+    ledger.set_sequence_number(end + 1);
+    assert!(s.escrow.is_token_allowed(&s.token.address));
+    assert!(!s.escrow.is_token_allowed(&s.other_token));
+    assert_eq!(s.escrow.get_task(&id), expected);
+    let restored = ledger.get().min_persistent_entry_ttl - 1;
+    assert_eq!(ttl_pair(&s, &id), (restored, restored));
+    assert_eq!(s.escrow.get_config(), config);
+    assert_eq!(ttl_pair(&s, &id), (restored, TTL_EXTEND_TO));
+}
+
+#[test]
+fn ttl_bump_renews_at_threshold_and_requires_a_task() {
+    let s = setup();
+    let id = s.disputed(1);
+    let paid = s.submitted(3);
+    s.escrow.approve(&paid);
+    let ledger = s.env.ledger();
+    assert_eq!(
+        s.escrow.try_bump(&tid(&s.env, 2)),
+        Err(Ok(Error::TaskNotFound))
+    );
+    let threshold = ledger.sequence() + TTL_EXTEND_TO - TTL_THRESHOLD;
+    ledger.set_sequence_number(threshold - 1);
+    s.escrow.bump(&id);
+    assert_eq!(ttl_pair(&s, &id).0, TTL_THRESHOLD + 1);
+    ledger.set_sequence_number(threshold);
+    s.env.mock_auths(&[]);
+    s.escrow.bump(&id);
+    s.escrow.bump(&paid);
+    assert_eq!(ttl_pair(&s, &id), (TTL_EXTEND_TO, TTL_THRESHOLD));
+    s.env.as_contract(&s.escrow.address, || {
+        use soroban_sdk::testutils::storage::Persistent;
+        for key in [
+            DataKey::TaskPayout(paid.clone()),
+            DataKey::TaskFee(id.clone()),
+            DataKey::TaskVersion(id.clone()),
+            DataKey::TaskDisputedAt(id.clone()),
+            DataKey::TaskDisputeTimeout(id.clone()),
+        ] {
+            assert_eq!(s.env.storage().persistent().get_ttl(&key), TTL_EXTEND_TO);
+        }
+    });
+    ledger.set_sequence_number(threshold + TTL_THRESHOLD + 1);
+    assert_eq!(s.escrow.get_task(&id).state, TaskState::Disputed);
+    assert_eq!(ttl_pair(&s, &id).0, TTL_EXTEND_TO - TTL_THRESHOLD - 1);
+}
+
+#[test]
+fn ttl_maximum_deadline_review_and_dispute() {
+    let s = setup();
+    let id = tid(&s.env, 1);
+    let ledger = s.env.ledger();
+    let start = ledger.sequence();
+    let advance = |days| {
+        ledger.set_sequence_number(start + days * DAY_IN_LEDGERS);
+        ledger.set_timestamp(START + u64::from(days) * DAY);
+    };
+    s.escrow.set_review_window(&MAX_REVIEW_WINDOW_SECS);
+    s.escrow.set_dispute_timeout(&MAX_DISPUTE_TIMEOUT_SECS);
+    s.escrow.fund(
+        &id,
+        &s.client,
+        &s.token.address,
+        &AMOUNT,
+        &(START + MAX_DEADLINE_SECS),
+    );
+    s.escrow.assign(&id, &s.agent);
+    advance(90);
+    s.escrow.submit(&id, &evidence(&s.env));
+    assert_eq!(ttl_pair(&s, &id).0, TTL_EXTEND_TO);
+    advance(120);
+    assert_eq!(s.escrow.get_task(&id).state, TaskState::Submitted);
+    s.escrow.dispute(&id, &s.agent);
+    s.escrow.bump(&id);
+    s.escrow.get_config();
+    advance(210);
+    assert_eq!(ttl_pair(&s, &id).0, 0);
+    assert_eq!(s.escrow.get_task(&id).state, TaskState::Disputed);
+    assert_eq!(
+        s.escrow.get_task_dispute_timeout(&id),
+        MAX_DISPUTE_TIMEOUT_SECS
+    );
+    s.escrow.resolve(&id, &5000);
+    assert_eq!(s.escrow.get_task(&id).state, TaskState::Resolved);
+    assert_eq!(s.balance(&s.agent), AMOUNT / 2);
+}
+
 #[test]
 fn bump_extends_existing_tasks_only() {
     let s = setup();

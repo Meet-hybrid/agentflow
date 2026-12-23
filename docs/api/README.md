@@ -67,7 +67,7 @@ a shared rate-limit store at the infrastructure layer.
 
 | Method | Path | Auth | Purpose |
 |---|---|---|---|
-| GET | /health | – | liveness + DB |
+| GET | /health | – | DB check, last worker iteration, indexer ledger and count of ops submitted over 10 minutes ago; `ok` is false when the worker has made no progress for 60 seconds |
 | GET | /config | – | network, escrow contract, arbiter, assets |
 | POST | /auth/challenge, /auth/token, /auth/logout | – / user | sign-in |
 | GET | /me | any | user (+ their agents) or agent |
