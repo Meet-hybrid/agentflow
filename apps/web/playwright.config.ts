@@ -2,6 +2,8 @@ import { fileURLToPath } from "node:url";
 import { defineConfig, devices } from "@playwright/test";
 import { API_PORT, API_URL, STATE_FILE, WEB_ORIGIN } from "./e2e/support/test-env.ts";
 
+process.env.E2E_STATE_FILE = STATE_FILE;
+
 const apiDir = fileURLToPath(new URL("../api/", import.meta.url));
 const webDir = fileURLToPath(new URL(".", import.meta.url));
 
@@ -38,7 +40,7 @@ export default defineConfig({
       },
     },
     {
-      command: "pnpm exec vite",
+      command: `pnpm exec vite --host ${new URL(WEB_ORIGIN).hostname} --port ${new URL(WEB_ORIGIN).port} --strictPort`,
       cwd: webDir,
       url: WEB_ORIGIN,
       timeout: 60_000,

@@ -19,8 +19,11 @@ import {
   prepareChainOpRequest,
   registerAgentRequest,
   reputationReviewsQuery,
+  rubricScoreRequest,
+  rubricSpecSchema,
   runEventRequest,
   signedTxRequest,
+  stellarAddress,
   submissionRequest,
   taskListQuery,
   taskMessageRequest,
@@ -110,7 +113,9 @@ import {
   updateTaskPrivacy,
 } from "./services/invites.ts";
 import { metrics, withSpan } from "./services/metrics.ts";
+import { replaceRubric, rubricView, scoreRubric } from "./services/rubrics.ts";
 import { previousKeys } from "./services/secretsManager.ts";
+import { listFeeBudgets, MAX_SPONSOR_BUDGET, setFeeBudget } from "./services/sponsors.ts";
 import {
   agentReputation,
   apply,
@@ -672,6 +677,19 @@ export function buildApp({ config, db, chain }: AppDeps) {
   app.post("/agents/:id/keys/rotate", rotate);
   app.post("/agents/:id/keys/:keyId/rotate", rotate);
 
+  app.get("/fee-sponsorships", (req) => listFeeBudgets(db, user(req).address));
+  app.put("/fee-sponsorships", (req) => {
+    const actor = user(req);
+    const body = parse(
+      z.strictObject({
+        beneficiary: stellarAddress,
+        budget: z.number().int().positive().max(MAX_SPONSOR_BUDGET),
+      }),
+      req.body,
+    );
+    return setFeeBudget(db, config, actor.address, body.beneficiary, body.budget);
+  });
+
   // ----- Tasks ----------------------------------------------------------------
 
   app.get("/tasks", async (req) =>
@@ -690,6 +708,19 @@ export function buildApp({ config, db, chain }: AppDeps) {
   app.get("/tasks/:id", async (req) => {
     const task = await requireTaskView(db, config, req.principal, parse(idParams, req.params).id);
     return taskView(config, task, { includeSpec: true, viewer: req.principal });
+  });
+
+  app.get("/tasks/:id/rubric", async (req) =>
+    rubricView(db, config, req.principal, parse(idParams, req.params).id),
+  );
+
+  app.put("/tasks/:id/rubric", async (req) =>
+    replaceRubric(db, user(req), parse(idParams, req.params).id, parse(rubricSpecSchema, req.body)),
+  );
+
+  app.post("/tasks/:id/rubric/scores", async (req) => {
+    const { revision, scores } = parse(rubricScoreRequest, req.body);
+    return scoreRubric(db, parse(idParams, req.params).id, user(req), revision, scores);
   });
 
   app.get("/tasks/:id/history", async (req) => {
@@ -925,7 +956,7 @@ export function buildApp({ config, db, chain }: AppDeps) {
   );
 
   app.post("/chain-ops/:id/signed", async (req) => {
-    const { signedXdr } = parse(signedTxRequest, req.body);
+    const { signedXdr, feeSponsor } = parse(signedTxRequest, req.body);
     return submitSigned(
       db,
       config,
@@ -934,6 +965,7 @@ export function buildApp({ config, db, chain }: AppDeps) {
       parse(idParams, req.params).id,
       signedXdr,
       req.log,
+      feeSponsor,
     );
   });
 

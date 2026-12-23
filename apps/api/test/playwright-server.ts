@@ -3,10 +3,11 @@
  * chain, for the Playwright browser suite in apps/web. Test-only: never used
  * in production.
  */
-import { writeFile } from "node:fs/promises";
+import { randomUUID } from "node:crypto";
+import { rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { Keypair, Networks, StrKey } from "@stellar/stellar-sdk";
+import { Keypair, StrKey } from "@stellar/stellar-sdk";
 import { buildApp } from "../src/app.ts";
 import { loadConfig } from "../src/config.ts";
 import { migrate } from "../src/db/migrate.ts";
@@ -18,18 +19,38 @@ const DB_URL =
   process.env.AGENTFLOW_TEST_DATABASE_URL ??
   "postgres://agentflow:agentflow-dev@127.0.0.1:55432/agentflow_test";
 const PORT = Number(process.env.E2E_API_PORT ?? 8790);
-const PASS = Networks.TESTNET;
+const PASS = "AgentFlow Browser E2E ; local fixtures only";
 const STATE_FILE = process.env.E2E_STATE_FILE ?? join(tmpdir(), "agentflow-browser-e2e-state.json");
 
-const db = createPool(DB_URL);
-await db.query("drop schema public cascade; create schema public;");
-await migrate(db);
+const admin = createPool(DB_URL);
+const schema = `browser_e2e_${randomUUID().replaceAll("-", "")}`;
+const dbUrl = new URL(DB_URL);
+dbUrl.searchParams.set("options", `-c search_path=${schema}`);
+const db = createPool(dbUrl.href);
+await admin.query(`create schema "${schema}"`);
+
+async function cleanup() {
+  await db.end();
+  try {
+    await admin.query(`drop schema "${schema}" cascade`);
+  } finally {
+    await admin.end();
+    await rm(STATE_FILE, { force: true });
+  }
+}
+try {
+  await migrate(db);
+} catch (error) {
+  await cleanup();
+  throw error;
+}
 
 const arbiter = Keypair.random();
 const contractId = StrKey.encodeContract(Buffer.alloc(32, 9));
 const xlm = StrKey.encodeContract(Buffer.alloc(32, 1));
 const config = loadConfig({
   DATABASE_URL: DB_URL,
+  STELLAR_NETWORK_PASSPHRASE: PASS,
   ESCROW_CONTRACT_ID: contractId,
   ARBITER_ADDRESS: arbiter.publicKey(),
   ASSETS: JSON.stringify([{ code: "XLM", contractId: xlm, decimals: 7 }]),
@@ -52,12 +73,18 @@ const stopWorker = startWorker({ db, chain, log }, 100);
 // The arbiter key is generated for this run only and shared with the tests
 // through a temporary file outside the repository.
 await writeFile(STATE_FILE, JSON.stringify({ arbiterSecret: arbiter.secret() }), { mode: 0o600 });
-await app.listen({ port: PORT, host: "127.0.0.1" });
+try {
+  await app.listen({ port: PORT, host: "127.0.0.1" });
+} catch (error) {
+  stopWorker();
+  await cleanup();
+  throw error;
+}
 
 const shutdown = async () => {
   stopWorker();
   await app.close();
-  await db.end();
+  await cleanup();
   process.exit(0);
 };
 process.on("SIGINT", shutdown);

@@ -1,3 +1,4 @@
+import type { FeeBumpTransaction } from "@stellar/stellar-sdk";
 /**
  * Thin, typed access to the AgentFlow escrow contract over Stellar RPC.
  *
@@ -180,7 +181,7 @@ export class EscrowClient {
     return sim.result?.retval ?? null;
   }
 
-  async send(tx: Transaction): Promise<rpc.Api.SendTransactionResponse> {
+  async send(tx: Transaction | FeeBumpTransaction): Promise<rpc.Api.SendTransactionResponse> {
     return this.server.sendTransaction(tx);
   }
 
@@ -188,9 +189,18 @@ export class EscrowClient {
     const res = await this.server.getTransaction(hash);
     switch (res.status) {
       case rpc.Api.GetTransactionStatus.SUCCESS:
-        return { status: "success", ledger: res.ledger };
+        return {
+          status: "success",
+          ledger: res.ledger,
+          feeCharged: res.resultXdr.feeCharged.toString(),
+        };
       case rpc.Api.GetTransactionStatus.FAILED:
-        return { status: "failed", ledger: res.ledger, detail: res.resultXdr.result.type };
+        return {
+          status: "failed",
+          ledger: res.ledger,
+          detail: res.resultXdr.result.type,
+          feeCharged: res.resultXdr.feeCharged.toString(),
+        };
       default:
         return { status: "not_found", latestLedgerCloseTime: Number(res.latestLedgerCloseTime) };
     }
@@ -228,8 +238,8 @@ export class EscrowClient {
 }
 
 export type TxOutcome =
-  | { status: "success"; ledger: number }
-  | { status: "failed"; ledger: number; detail: string }
+  | { status: "success"; ledger: number; feeCharged?: string }
+  | { status: "failed"; ledger: number; feeCharged?: string; detail: string }
   | { status: "not_found"; latestLedgerCloseTime: number };
 
 export function decodeTask(raw: xdr.ScVal): OnchainTask {

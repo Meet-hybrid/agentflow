@@ -30,6 +30,7 @@ import {
   useAsync,
 } from "../components/ui.tsx";
 import { useSession } from "../session.tsx";
+import { FeeSponsorships } from "./FeeSponsorships.tsx";
 
 export function TeamSwitcher({
   teams,
@@ -296,6 +297,7 @@ export function Dashboard() {
   return (
     <section>
       <h1>Dashboard</h1>
+      <FeeSponsorships key={me.user.id} />
 
       <TeamSwitcher
         teams={teams.data ?? []}

@@ -30,6 +30,10 @@ const envSchema = z.object({
   }),
   /** Signs SEP-10 challenges only. Never holds funds. */
   SEP10_SERVER_SECRET: z.string().regex(/^S[A-Z2-7]{55}$/),
+  FEE_SPONSOR_SECRET: z
+    .string()
+    .regex(/^S[A-Z2-7]{55}$/)
+    .optional(),
   SEP10_HOME_DOMAIN: z.string().default("localhost"),
   SESSION_TTL_HOURS: z.coerce.number().int().min(1).max(720).default(24),
   /** Local directory holding content-addressed artifact files (named by SHA-256). */
@@ -79,6 +83,7 @@ export function loadConfig(env: NodeJS.ProcessEnv = process.env): Config {
   const parsed = envSchema.safeParse({
     ...env,
     SEP10_SERVER_SECRET: resolveSecret("SEP10_SERVER_SECRET", env),
+    FEE_SPONSOR_SECRET: resolveSecret("FEE_SPONSOR_SECRET", env),
   });
   if (!parsed.success) {
     const problems = parsed.error.issues.map((i) => `  ${i.path.join(".")}: ${i.message}`);

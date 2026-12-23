@@ -17,6 +17,11 @@ import {
   MAX_JS_TESTS,
 } from "./js-function.ts";
 import { TASK_STATUSES } from "./lifecycle.ts";
+import {
+  goProgramSpecSchema,
+  nativeProgramOutputSchema,
+  rustProgramSpecSchema,
+} from "./native-program.ts";
 import { MAX_TEMPLATE_VARIABLES, taskTemplateVariableNames } from "./task-templates.ts";
 
 export const stellarAddress = z
@@ -38,7 +43,13 @@ export const tokenRequest = z.object({ transaction: z.string().min(1).max(10_000
 
 // ----- Agents -----------------------------------------------------------------
 
-export const TASK_TYPES = ["csv-aggregate", "js-function"] as const;
+export const TASK_TYPES = [
+  "csv-aggregate",
+  "js-function",
+  "rubric",
+  "go-program",
+  "rust-program",
+] as const;
 export type TaskType = (typeof TASK_TYPES)[number];
 
 export const capabilitySchema = z.discriminatedUnion("taskType", [
@@ -47,12 +58,44 @@ export const capabilitySchema = z.discriminatedUnion("taskType", [
     maxRows: z.number().int().positive().max(10_000).optional(),
   }),
   z.object({ taskType: z.literal("js-function") }),
+  z.object({ taskType: z.literal("rubric") }),
+  z.object({ taskType: z.literal("go-program") }),
+  z.object({ taskType: z.literal("rust-program") }),
 ]);
+
+export const rubricSpecSchema = z.strictObject({
+  type: z.literal("rubric"),
+  version: z.literal(1),
+  criteria: z
+    .array(z.string().trim().min(1).max(500))
+    .min(1)
+    .max(12)
+    .refine(
+      (criteria) => new Set(criteria.map((text) => text.toLowerCase())).size === criteria.length,
+      "criteria must be distinct",
+    ),
+  reviewers: z
+    .array(stellarAddress)
+    .min(1)
+    .max(10)
+    .refine(
+      (reviewers) => new Set(reviewers).size === reviewers.length,
+      "reviewers must be distinct",
+    ),
+});
+export type RubricSpec = z.infer<typeof rubricSpecSchema>;
+export const rubricScoreRequest = z.strictObject({
+  revision: z.number().int().positive(),
+  scores: z.array(z.number().int().min(0).max(5)).min(1).max(12),
+});
 
 /** A task's input, by task type. */
 export const taskSpecSchema = z.discriminatedUnion("type", [
   csvAggregateSpecSchema,
   jsFunctionSpecSchema,
+  rubricSpecSchema,
+  goProgramSpecSchema,
+  rustProgramSpecSchema,
 ]);
 export type TaskSpec = z.infer<typeof taskSpecSchema>;
 
@@ -66,6 +109,9 @@ const csvAggregateSubmissionOutput = csvAggregateOutputSchema.extend({
 export const OUTPUT_SCHEMAS = {
   "csv-aggregate": csvAggregateSubmissionOutput,
   "js-function": jsFunctionOutputSchema,
+  rubric: z.strictObject({ text: z.string().trim().min(1).max(16_000) }),
+  "go-program": nativeProgramOutputSchema,
+  "rust-program": nativeProgramOutputSchema,
 } as const;
 
 export const registerAgentRequest = z.object({
@@ -421,7 +467,10 @@ export const prepareChainOpRequest = z.discriminatedUnion("action", [
 ]);
 export type PrepareChainOpRequest = z.infer<typeof prepareChainOpRequest>;
 
-export const signedTxRequest = z.object({ signedXdr: z.string().min(1).max(20_000) });
+export const signedTxRequest = z.object({
+  signedXdr: z.string().min(1).max(20_000),
+  feeSponsor: stellarAddress.optional(),
+});
 
 export const CHAIN_OP_STATUSES = [
   "prepared",

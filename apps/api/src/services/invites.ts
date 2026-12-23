@@ -51,6 +51,16 @@ export async function canViewTask(
     ) {
       return true;
     }
+    if (
+      task.task_type === "rubric" &&
+      ["submitted", "under_review", "paid"].includes(task.status)
+    ) {
+      const reviewer = await db.query(
+        "select 1 from task_rubrics where task_id = $1 and $2 = any(reviewers)",
+        [task.id, who.address],
+      );
+      if (reviewer.rowCount) return true;
+    }
     const { rowCount } = await db.query(
       `select 1 from task_invitations ti
        where ti.task_id = $1 and ti.status <> 'revoked'

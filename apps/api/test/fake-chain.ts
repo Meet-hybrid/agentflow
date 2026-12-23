@@ -13,13 +13,7 @@ import {
   type PreparedTx,
   type TxOutcome,
 } from "@agentflow/stellar";
-import {
-  Account,
-  BASE_FEE,
-  Contract,
-  type Transaction,
-  TransactionBuilder,
-} from "@stellar/stellar-sdk";
+import { Account, BASE_FEE, Contract, TransactionBuilder } from "@stellar/stellar-sdk";
 import type { ChainGateway } from "../src/services/chain.ts";
 
 /** Minimal event record emitted by the fake chain. */
@@ -152,8 +146,12 @@ export class FakeChain implements ChainGateway {
   }
 
   async send(signedXdr: string) {
-    const tx = TransactionBuilder.fromXDR(signedXdr, this.passphrase) as Transaction;
+    const tx = TransactionBuilder.fromXDR(signedXdr, this.passphrase);
     const hash = Buffer.from(tx.hash()).toString("hex");
+    if ("innerTransaction" in tx) {
+      const entry = this.pending.get(Buffer.from(tx.innerTransaction.hash()).toString("hex"));
+      if (entry) this.pending.set(hash, entry);
+    }
     this.sent.push(hash);
     const mode = this.next;
     this.next = "include";

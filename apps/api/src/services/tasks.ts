@@ -8,6 +8,7 @@ import {
   type JsFunctionSpec,
   jsHiddenTestsSchema,
   type NotificationType,
+  nativeTaskSpecSchema,
   OUTPUT_SCHEMAS,
   type Role,
   runCsvAggregate,
@@ -26,6 +27,7 @@ import type { Config } from "../config.ts";
 import { type Db, isUniqueViolation, type Tx, withTx } from "../db/pool.ts";
 import { badRequest, conflict, forbidden, notFound } from "../errors.ts";
 import { canViewTask as canViewPrivateTask, insertInvitesTx } from "./invites.ts";
+import { saveRubric } from "./rubrics.ts";
 import { getActiveTeamRole, requireActiveTeamRole } from "./teams.ts";
 import { enqueueWebhookDeliveries } from "./webhooks.ts";
 
@@ -257,6 +259,7 @@ export async function createTask(
       ],
     );
     const id = (rows[0] as { id: string }).id;
+    if (req.spec.type === "rubric") await saveRubric(tx, id, req.spec);
     await recordEvent(tx, {
       taskId: id,
       actor: { type: "user", id: user.id },
@@ -705,6 +708,15 @@ const VERIFY_TIMEOUT_MS = 30_000;
  * - js-function: the client's tests, run in an isolated interpreter.
  */
 async function verify(task: TaskRow, output: unknown, outputSha256: string) {
+  if (task.task_type === "go-program" || task.task_type === "rust-program") {
+    const spec = nativeTaskSpecSchema.safeParse(task.spec);
+    return {
+      method: "expected-stdout",
+      matches: spec.success && (output as { stdout: string }).stdout === spec.data.expectedStdout,
+      outputSha256,
+    };
+  }
+  if (task.task_type === "rubric") return { method: "human-rubric", matches: false, outputSha256 };
   if (task.task_type === "js-function") {
     const spec = task.spec as JsFunctionSpec;
     const code = (output as { code: string }).code;

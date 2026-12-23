@@ -35,6 +35,8 @@ import type { Config } from "../config.ts";
 import { type Db, isUniqueViolation, type Tx, withTx } from "../db/pool.ts";
 import { ApiError, badRequest, conflict, forbidden, notFound, unavailable } from "../errors.ts";
 import { metrics, withSpan } from "./metrics.ts";
+import { requireCompletedRubric } from "./rubrics.ts";
+import { reserveFee, settleFee } from "./sponsors.ts";
 import { getTask, lockTask, notify, recordEvent, roleOn, type TaskRow } from "./tasks.ts";
 
 /** What the API needs from the network; implemented by EscrowClient. */
@@ -58,6 +60,11 @@ export interface ChainOpRow {
   tx_hash: string;
   unsigned_xdr: string;
   signed_xdr: string | null;
+  fee_sponsor?: string | null;
+  fee_beneficiary?: string | null;
+  fee_reserved?: string | null;
+  broadcast_hash?: string | null;
+  broadcast_xdr?: string | null;
   max_time: Date;
   from_status: TaskStatus;
   pending_status: TaskStatus | null;
@@ -74,7 +81,8 @@ export function opView(op: ChainOpRow) {
     contractFn: op.contract_fn,
     signer: op.signer,
     status: op.status,
-    txHash: op.tx_hash,
+    txHash: op.broadcast_hash ?? op.tx_hash,
+    ...(op.fee_sponsor ? { feeSponsor: op.fee_sponsor } : {}),
     xdr: op.status === "prepared" ? op.unsigned_xdr : undefined,
     expiresAt: op.max_time.toISOString(),
     error: op.error,
@@ -148,6 +156,15 @@ async function plan(
       const app = rows[0];
       if (!app) throw notFound("application");
       if (app.status !== "pending") throw conflict("INVALID_STATE", `application is ${app.status}`);
+      if (task.task_type === "rubric") {
+        const reviewer = await tx.query(
+          "select 1 from task_rubrics r join agents a on a.id = $2 join users u on u.id = a.operator_id " +
+            "where r.task_id = $1 and (a.payout_address = any(r.reviewers) or u.stellar_address = any(r.reviewers))",
+          [task.id, app.agent_id],
+        );
+        if (reviewer.rowCount)
+          throw badRequest("an assigned reviewer cannot also deliver the task");
+      }
       if (app.payout_address === clientAddress)
         throw badRequest("the agent's payout address is the client's own");
       return {
@@ -175,6 +192,7 @@ async function plan(
       });
     }
     case "approve": {
+      await requireCompletedRubric(tx, task);
       const { rows: latest } = await tx.query<{ id: string }>(
         "select id from submissions where task_id = $1 order by revision desc limit 1",
         [task.id],
@@ -200,6 +218,8 @@ async function plan(
         call: { fn: req.action, taskId },
       };
     case "claim":
+      await requireCompletedRubric(tx, task);
+      return requirePayee(payee, { action, role, params: {}, call: { fn: req.action, taskId } });
     case "abandon":
       return requirePayee(payee, { action, role, params: {}, call: { fn: req.action, taskId } });
     case "dispute": {
@@ -382,6 +402,7 @@ export async function submitSigned(
   opId: string,
   signedXdr: string,
   log?: Parameters<typeof withSpan>[0],
+  feeSponsor?: string,
 ) {
   const op = await withTx(db, async (tx) => {
     const { rows } = await tx.query<ChainOpRow>(
@@ -393,7 +414,7 @@ export async function submitSigned(
       throw notFound("chain operation");
     if (op.status !== "prepared") {
       // Re-sending the same signed tx is harmless; report current state.
-      if (op.signed_xdr === signedXdr) return op;
+      if (op.signed_xdr === signedXdr && (op.fee_sponsor ?? undefined) === feeSponsor) return op;
       throw conflict("INVALID_STATE", `operation is already ${op.status}`);
     }
     if (op.max_time.getTime() <= Date.now()) {
@@ -404,8 +425,9 @@ export async function submitSigned(
       await notifyOperation(tx, op, "expired");
       return null;
     }
+    let inner: ReturnType<typeof verifySigned>;
     try {
-      verifySigned(
+      inner = verifySigned(
         signedXdr,
         { hash: op.tx_hash, signer: op.signer },
         config.STELLAR_NETWORK_PASSPHRASE,
@@ -421,11 +443,22 @@ export async function submitSigned(
         `task changed from ${op.from_status} to ${task.status}; prepare again`,
       );
     }
+    if (op.action === "approve" || op.action === "claim") await requireCompletedRubric(tx, task);
+    const envelope = feeSponsor ? await reserveFee(tx, config, feeSponsor, op.signer, inner) : null;
     try {
       const { rows: updated } = await tx.query<ChainOpRow>(
-        `update chain_ops set status = 'submitted', signed_xdr = $2, submitted_at = now(), updated_at = now()
+        `update chain_ops set status = 'submitted', signed_xdr = $2, submitted_at = now(), updated_at = now(),
+         fee_sponsor = $3, fee_beneficiary = $4, fee_reserved = $5, broadcast_hash = $6, broadcast_xdr = $7
          where id = $1 returning *`,
-        [op.id, signedXdr],
+        [
+          op.id,
+          signedXdr,
+          feeSponsor ?? null,
+          envelope ? op.signer : null,
+          envelope?.fee ?? null,
+          envelope?.hash ?? null,
+          envelope?.xdr ?? null,
+        ],
       );
       if (op.pending_status) {
         await tx.query("update tasks set status = $2, updated_at = now() where id = $1", [
@@ -453,7 +486,9 @@ export async function submitSigned(
   if (!op) throw conflict("TX_EXPIRED", "the prepared transaction expired; prepare it again");
   if (op.status === "submitted") {
     const send = () =>
-      chain.send(signedXdr).catch((e: unknown) => ({ status: "UNKNOWN", error: String(e) }));
+      chain
+        .send(op.broadcast_xdr ?? signedXdr)
+        .catch((e: unknown) => ({ status: "UNKNOWN", error: String(e) }));
     const sent = await (log ? withSpan(log, "task.broadcast", send, op.task_id) : send());
     metrics.txSubmissions.inc({ outcome: sent.status.toLowerCase() });
     if (sent.status === "ERROR") {
@@ -493,7 +528,7 @@ export async function pollOp(
 ): Promise<boolean> {
   let outcome: TxOutcome;
   try {
-    outcome = await chain.outcome(op.tx_hash);
+    outcome = await chain.outcome(op.broadcast_hash ?? op.tx_hash);
   } catch (e) {
     // Network trouble: try again later; never guess a final state.
     log?.warn(
@@ -503,12 +538,17 @@ export async function pollOp(
     return false;
   }
   if (outcome.status === "success") {
-    return finishOp(db, chain, op.id, { status: "confirmed", ledger: outcome.ledger });
+    return finishOp(db, chain, op.id, {
+      status: "confirmed",
+      ledger: outcome.ledger,
+      feeCharged: outcome.feeCharged,
+    });
   }
   if (outcome.status === "failed") {
     return finishOp(db, chain, op.id, {
       status: "failed",
       ledger: outcome.ledger,
+      feeCharged: outcome.feeCharged,
       error: outcome.detail,
     });
   }
@@ -522,7 +562,7 @@ export async function pollOp(
   }
   if (op.signed_xdr) {
     await chain
-      .send(op.signed_xdr)
+      .send(op.broadcast_xdr ?? op.signed_xdr)
       .catch((e: unknown) =>
         log?.warn(
           { traceId: op.task_id, opId: op.id, txHash: op.tx_hash, err: String(e) },
@@ -538,7 +578,12 @@ async function finishOp(
   db: Db,
   chain: ChainGateway,
   opId: string,
-  result: { status: "confirmed" | "failed" | "expired"; ledger?: number; error?: string },
+  result: {
+    status: "confirmed" | "failed" | "expired";
+    ledger?: number;
+    feeCharged?: string;
+    error?: string;
+  },
 ): Promise<boolean> {
   const taskId = await withTx(db, async (tx) => {
     const { rows } = await tx.query<ChainOpRow>(
@@ -547,6 +592,7 @@ async function finishOp(
     );
     const op = rows[0];
     if (op?.status !== "submitted") return null; // already handled
+    await settleFee(tx, op, result.ledger !== undefined, result.feeCharged);
     await tx.query(
       `update chain_ops set status = $2, ledger = $3, error = $4, finished_at = now(), updated_at = now()
        where id = $1`,
