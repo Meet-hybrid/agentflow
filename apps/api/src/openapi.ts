@@ -191,7 +191,18 @@ const routes: [string, string, string, Auth, z.ZodType?, QueryParam[]?][] = [
   ["post", "/tasks/{id}/cancel", "Cancel an unfunded draft", "user"],
   ["post", "/tasks/{id}/sync", "Re-read escrow state from the chain", "any"],
   ["post", "/tasks/{id}/applications", "Apply to an open task", "agent", applyRequest],
-  ["get", "/tasks/{id}/applications", "Applications (all for the client, own for an agent)", "any"],
+  [
+    "get",
+    "/tasks/{id}/applications",
+    "Applications (all for the client, own for an agent or operator)",
+    "any",
+  ],
+  [
+    "delete",
+    "/tasks/{id}/applications/{applicationId}",
+    "Withdraw your own pending application while the task is open",
+    "any",
+  ],
   ["post", "/tasks/{id}/start", "Mark an assigned task in progress", "agent"],
   ["post", "/tasks/{id}/runs", "Record an agent execution log entry", "agent", runEventRequest],
   [

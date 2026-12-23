@@ -89,6 +89,10 @@ TTL zero is the last live ledger. On the next ledger the SDK test host restores 
 
 All events have the event name as the first topic and the task id as the second (except `tasks_migrated`, which is a batch summary): `funded`, `assigned`, `submitted`, `deadline_extended` (with the new deadline), `rejected`, `abandoned`, `released` (with net `amount`, `fee_amount`, `treasury` when set, `by_timeout`), `refunded` (with net `amount`, `fee_amount`, `treasury` when set), `disputed`, `resolved` (with net `payee_amount` and `client_amount`, `fee_amount`, `treasury` when set, `payee_bps`, and `by_timeout` — `true` with `payee_bps` 5000 for a timeout settlement, `false` for an arbiter ruling), `task_migrated` (`from_version`, `to_version`), and `tasks_migrated` (`batch_size`, `migrated`, `skipped`, `to_version`). In Soroban `#[contractevent]` encoding, `treasury` is omitted from the event data map when `None` (no fee snapshot). The API's worker indexes them.
 
+The checked-in [event schema snapshot](../../contracts/escrow/event-schema.json) records each
+event's topics and payload fields; contract tests compare emitted events against exact expected
+topics and payload maps.
+
 ## Trust assumptions and known limitations
 
 - **Arbiter:** a single address chosen by the deployment. It can split disputed funds arbitrarily within a dispute; it cannot touch undisputed tasks. If it never rules, anyone can settle the dispute 50/50 once the task's dispute timeout (default 30 days from the dispute) has passed, so funds no longer stay locked forever. The fallback is deliberately blunt: it ignores who was right, so a party who expects to lose arbitration gains by disputing and stalling until the timeout, and a short configured timeout may not give the arbiter time to rule. A multisig arbiter is on the roadmap.

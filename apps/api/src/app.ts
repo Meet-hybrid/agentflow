@@ -130,6 +130,7 @@ import {
   startTask,
   taskHistory,
   taskView,
+  withdrawApplication,
 } from "./services/tasks.ts";
 import {
   acceptTeamMembership,
@@ -188,6 +189,7 @@ function parse<S extends z.ZodType>(schema: S, value: unknown): z.infer<S> {
 }
 
 const idParams = z.object({ id: uuid });
+const applicationParams = z.object({ id: uuid, applicationId: uuid });
 
 export function buildApp({ config, db, chain }: AppDeps) {
   const rateLimitsFor = (method: string, route: string) => {
@@ -890,6 +892,11 @@ export function buildApp({ config, db, chain }: AppDeps) {
   app.get("/tasks/:id/applications", async (req) =>
     listApplications(db, config, anyone(req), parse(idParams, req.params).id),
   );
+
+  app.delete("/tasks/:id/applications/:applicationId", async (req) => {
+    const { id, applicationId } = parse(applicationParams, req.params);
+    return withdrawApplication(db, anyone(req), id, applicationId);
+  });
 
   app.post("/tasks/:id/start", async (req) => {
     const who = agent(req);

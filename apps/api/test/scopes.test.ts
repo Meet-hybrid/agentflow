@@ -65,6 +65,18 @@ it("enforces the scope matrix before body parsing and resource checks", async ()
       }
   }
 });
+it("requires tasks:apply to withdraw an application", async () => {
+  const { create } = await fixture();
+  const id = crypto.randomUUID();
+  const path = `/tasks/${id}/applications/${crypto.randomUUID()}`;
+  const applyKey = (await create(["tasks:apply"])).body.apiKey;
+  const readKey = (await create(["tasks:read"])).body.apiKey;
+
+  expect((await call(h, "DELETE", path, applyKey)).status).not.toBe(403);
+  const denied = await call(h, "DELETE", path, readKey);
+  expect(denied.status).toBe(403);
+  expect(denied.body.error.code).toBe("FORBIDDEN");
+});
 it("preserves legacy keys, protects metadata and rotates only one key", async () => {
   const { create, operator, path, legacy, list, id } = await fixture();
   await h.db.query("update agent_keys set scopes=default,label=default where agent_id=$1", [id]);
