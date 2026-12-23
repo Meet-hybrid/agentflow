@@ -1,17 +1,23 @@
 import { type FormEvent, useId, useRef, useState } from "react";
 import { Link } from "react-router";
 import {
+  type AccountDeletionBlocker,
+  type AccountExport,
+  ApiError,
   acceptTeamMembership,
   addTeamMember,
   api,
+  confirmAccountDeletion,
   createTeam,
   deleteTeam,
+  exportAccount,
   getTeam,
   leaveTeam,
   listTeamAgents,
   listTeams,
   listTeamTasks,
   removeTeamMember,
+  requestAccountDeletion,
   type SpendingCapEntry,
   type Task,
   type TeamAgent,
@@ -469,6 +475,170 @@ export function Dashboard() {
             bump();
           }}
         />
+      )}
+      <AccountPrivacyPanel
+        onExport={exportAccount}
+        onRequestDeletion={requestAccountDeletion}
+        onConfirmDeletion={async (code) => {
+          const res = await confirmAccountDeletion(code);
+          await refreshMe();
+          return res;
+        }}
+      />
+    </section>
+  );
+}
+
+export function AccountPrivacyPanel({
+  onExport,
+  onRequestDeletion,
+  onConfirmDeletion,
+}: {
+  onExport: () => Promise<AccountExport>;
+  onRequestDeletion: () => Promise<{ code: string; expiresAt: string }>;
+  onConfirmDeletion: (code: string) => Promise<{ deleted: true; anonymizedRecords: boolean }>;
+}) {
+  const [exporting, setExporting] = useState(false);
+  const [exportedData, setExportedData] = useState<AccountExport | null>(null);
+  const [exportError, setExportError] = useState<string | null>(null);
+
+  const [requesting, setRequesting] = useState(false);
+  const [confirming, setConfirming] = useState(false);
+  const [pendingCode, setPendingCode] = useState<{ code: string; expiresAt: string } | null>(null);
+  const [confirmInput, setConfirmInput] = useState("");
+  const [blockers, setBlockers] = useState<AccountDeletionBlocker[]>([]);
+  const [deleteError, setDeleteError] = useState<string | null>(null);
+  const [deletedSuccess, setDeletedSuccess] = useState(false);
+
+  const handleExport = async () => {
+    setExporting(true);
+    setExportError(null);
+    try {
+      const data = await onExport();
+      setExportedData(data);
+    } catch (err) {
+      setExportError((err as Error).message);
+    } finally {
+      setExporting(false);
+    }
+  };
+
+  const handleRequestDeletion = async () => {
+    setRequesting(true);
+    setDeleteError(null);
+    setBlockers([]);
+    try {
+      const res = await onRequestDeletion();
+      setPendingCode(res);
+      setConfirmInput("");
+    } catch (err) {
+      if (err instanceof ApiError && err.details && typeof err.details === "object") {
+        const d = err.details as { blockers?: AccountDeletionBlocker[] };
+        if (Array.isArray(d.blockers)) {
+          setBlockers(d.blockers);
+        }
+      }
+      setDeleteError((err as Error).message);
+    } finally {
+      setRequesting(false);
+    }
+  };
+
+  const handleConfirmDeletion = async (e: FormEvent) => {
+    e.preventDefault();
+    setConfirming(true);
+    setDeleteError(null);
+    setBlockers([]);
+    try {
+      await onConfirmDeletion(confirmInput);
+      setDeletedSuccess(true);
+      setPendingCode(null);
+    } catch (err) {
+      if (err instanceof ApiError && err.details && typeof err.details === "object") {
+        const d = err.details as { blockers?: AccountDeletionBlocker[] };
+        if (Array.isArray(d.blockers)) {
+          setBlockers(d.blockers);
+        }
+      }
+      setDeleteError((err as Error).message);
+    } finally {
+      setConfirming(false);
+    }
+  };
+
+  return (
+    <section className="panel" aria-label="Account data and deletion">
+      <h3>Account data &amp; deletion</h3>
+      <p className="muted">
+        Export your personal account data as JSON, or request account deletion. Financial and audit
+        records are retained as anonymized entries.
+      </p>
+      <div className="row">
+        <button type="button" onClick={handleExport} disabled={exporting || deletedSuccess}>
+          {exporting ? "Exporting..." : "Export account data"}
+        </button>
+        <button
+          type="button"
+          onClick={handleRequestDeletion}
+          disabled={requesting || deletedSuccess}
+        >
+          {requesting ? "Checking blockers..." : "Request account deletion"}
+        </button>
+      </div>
+
+      {exportError && <ErrorBox message={exportError} />}
+      {exportedData && (
+        <div className="alert success" role="status">
+          <p>
+            Export ready ({exportedData.tasks.length} tasks, {exportedData.agents.length} agents,{" "}
+            {exportedData.templates.length} templates).
+          </p>
+          <pre className="mono">{JSON.stringify(exportedData, null, 2)}</pre>
+        </div>
+      )}
+
+      {deleteError && <ErrorBox message={deleteError} />}
+      {blockers.length > 0 && (
+        <div className="panel" role="alert" aria-label="Deletion blockers">
+          <strong>Resolve these blockers before deleting your account:</strong>
+          <ul className="list">
+            {blockers.map((b) => (
+              <li key={`${b.type}-${b.resourceId}`}>
+                <span className="mono">{b.type}</span>: {b.reason}
+              </li>
+            ))}
+          </ul>
+        </div>
+      )}
+
+      {pendingCode && !deletedSuccess && (
+        <form className="form" onSubmit={handleConfirmDeletion}>
+          <p className="muted">
+            Confirmation code (expires {pendingCode.expiresAt}):{" "}
+            <code className="mono">{pendingCode.code}</code>
+          </p>
+          <div className="row">
+            <label>
+              Enter confirmation code
+              <input
+                value={confirmInput}
+                onChange={(e) => setConfirmInput(e.target.value)}
+                required
+                placeholder="Enter code"
+              />
+            </label>
+            <button type="submit" disabled={confirming}>
+              {confirming ? "Deleting..." : "Confirm account deletion"}
+            </button>
+          </div>
+        </form>
+      )}
+
+      {deletedSuccess && (
+        <div className="alert success" role="status">
+          Account deleted. Your sessions and API keys have been revoked and audit records
+          anonymized.
+        </div>
       )}
     </section>
   );

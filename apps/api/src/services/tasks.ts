@@ -72,7 +72,7 @@ export interface TaskRow {
   updated_at_token?: string;
 }
 
-const TASK_COLUMNS = `t.*, u.stellar_address as client_address, a.name as assigned_agent_name,
+const TASK_COLUMNS = `t.*, case when u.deleted_at is not null then 'deleted-account' else u.stellar_address end as client_address, a.name as assigned_agent_name,
          a.operator_id as assigned_agent_operator_id,
          to_char(t.updated_at at time zone 'UTC', 'YYYY-MM-DD"T"HH24:MI:SS.US"Z"') as updated_at_token,
          ${timeText("t.created_at")} as created_at_text,

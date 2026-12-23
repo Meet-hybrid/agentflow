@@ -468,6 +468,8 @@ fn escrow_events_match_topics_and_payload_schema() {
         "admin_cancelled",
         "admin_accepted",
         "milestone_changed",
+        "batch_funded",
+        "mutually_cancelled",
     ] {
         assert!(snapshot.contains(&std::format!("\"name\": \"{event}\"")));
     }
@@ -3375,4 +3377,574 @@ fn milestone_tasks_reject_top_ups_and_respect_pause() {
     s.set_time(DEADLINE + 1);
     c.refund(&id);
     assert_eq!(s.balance(&c.address), 0);
+}
+
+// ----- Batch funding (#137) ------------------------------------------------
+
+#[test]
+fn batch_fund_single_and_full_batch_succeed_with_events_and_snapshots() {
+    let s = setup();
+    let treasury = Address::generate(&s.env);
+    s.escrow.set_treasury(&treasury);
+    s.escrow.set_fee_bps(&250);
+
+    // Single-item batch.
+    let single_id = tid(&s.env, 100);
+    let single_inputs = vec![
+        &s.env,
+        BatchFundInput {
+            task_id: single_id.clone(),
+            amount: 500,
+            deadline: DEADLINE,
+        },
+    ];
+    let ret_single = s
+        .escrow
+        .batch_fund(&s.client, &s.token.address, &single_inputs);
+    assert_eq!(ret_single, vec![&s.env, single_id.clone()]);
+    assert_eq!(s.state(&single_id), TaskState::Funded);
+    assert_eq!(s.balance(&s.escrow.address), 500);
+    assert_eq!(
+        s.escrow.get_task_fee(&single_id),
+        FeeSnapshot {
+            fee_bps: 250,
+            treasury: Some(treasury.clone()),
+        }
+    );
+
+    // Full 10-task batch.
+    let mut full_inputs = soroban_sdk::Vec::new(&s.env);
+    let mut expected_ids = soroban_sdk::Vec::new(&s.env);
+    let mut expected_sum: i128 = 0;
+    for i in 1..=MAX_FUND_BATCH {
+        let id = tid(&s.env, 100 + i as u8);
+        let amt = (i as i128) * 1_000;
+        expected_sum += amt;
+        expected_ids.push_back(id.clone());
+        full_inputs.push_back(BatchFundInput {
+            task_id: id,
+            amount: amt,
+            deadline: DEADLINE + i as u64,
+        });
+    }
+    let before_client = s.balance(&s.client);
+    let ret_full = s
+        .escrow
+        .batch_fund(&s.client, &s.token.address, &full_inputs);
+    let events = s.env.events().all().filter_by_contract(&s.escrow.address);
+    assert_eq!(ret_full, expected_ids);
+    assert_eq!(s.balance(&s.client), before_client - expected_sum);
+    assert_eq!(s.balance(&s.escrow.address), 500 + expected_sum);
+
+    // Events emitted for each funded task with batch_index and batch_size.
+    let mut expected_events = soroban_sdk::Vec::new(&s.env);
+    for i in 1..=MAX_FUND_BATCH {
+        let mut data: Map<Symbol, Val> = Map::new(&s.env);
+        data.set(Symbol::new(&s.env, "client"), s.client.into_val(&s.env));
+        data.set(
+            Symbol::new(&s.env, "token"),
+            s.token.address.into_val(&s.env),
+        );
+        data.set(
+            Symbol::new(&s.env, "amount"),
+            ((i as i128) * 1_000).into_val(&s.env),
+        );
+        data.set(
+            Symbol::new(&s.env, "deadline"),
+            (DEADLINE + i as u64).into_val(&s.env),
+        );
+        data.set(Symbol::new(&s.env, "batch_index"), (i - 1).into_val(&s.env));
+        data.set(
+            Symbol::new(&s.env, "batch_size"),
+            MAX_FUND_BATCH.into_val(&s.env),
+        );
+        expected_events.push_back((
+            s.escrow.address.clone(),
+            vec![
+                &s.env,
+                Symbol::new(&s.env, "batch_funded").into_val(&s.env),
+                tid(&s.env, 100 + i as u8).into_val(&s.env),
+            ],
+            data.into_val(&s.env),
+        ));
+    }
+    assert_eq!(events, expected_events);
+
+    // Approving one task from the batch applies the snapshotted fee.
+    let first_batch_id = tid(&s.env, 101);
+    s.escrow.assign(&first_batch_id, &s.agent);
+    s.escrow.submit(&first_batch_id, &evidence(&s.env));
+    s.escrow.approve(&first_batch_id);
+    assert_eq!(s.balance(&s.agent), 1_000 - (1_000 * 250 / 10_000));
+    assert_eq!(s.balance(&treasury), 1_000 * 250 / 10_000);
+}
+
+#[test]
+fn batch_fund_rejects_invalid_batch_atomically() {
+    let s = setup();
+    let client_before = s.balance(&s.client);
+
+    // Empty batch.
+    let empty: soroban_sdk::Vec<BatchFundInput> = soroban_sdk::Vec::new(&s.env);
+    assert_eq!(
+        s.escrow.try_batch_fund(&s.client, &s.token.address, &empty),
+        Err(Ok(Error::InvalidConfig))
+    );
+
+    // More than 10 inputs.
+    let mut too_many = soroban_sdk::Vec::new(&s.env);
+    for i in 0..=MAX_FUND_BATCH {
+        too_many.push_back(BatchFundInput {
+            task_id: tid(&s.env, 10 + i as u8),
+            amount: 100,
+            deadline: DEADLINE,
+        });
+    }
+    assert_eq!(
+        s.escrow
+            .try_batch_fund(&s.client, &s.token.address, &too_many),
+        Err(Ok(Error::InvalidConfig))
+    );
+
+    // Duplicate task_id inside the batch leaves no task funded.
+    let dup = vec![
+        &s.env,
+        BatchFundInput {
+            task_id: tid(&s.env, 21),
+            amount: 100,
+            deadline: DEADLINE,
+        },
+        BatchFundInput {
+            task_id: tid(&s.env, 21),
+            amount: 200,
+            deadline: DEADLINE,
+        },
+    ];
+    assert_eq!(
+        s.escrow.try_batch_fund(&s.client, &s.token.address, &dup),
+        Err(Ok(Error::TaskExists))
+    );
+    assert_eq!(
+        s.escrow.try_get_task(&tid(&s.env, 21)),
+        Err(Ok(Error::TaskNotFound))
+    );
+
+    // One bad reward fails the whole batch.
+    let bad_reward = vec![
+        &s.env,
+        BatchFundInput {
+            task_id: tid(&s.env, 22),
+            amount: 100,
+            deadline: DEADLINE,
+        },
+        BatchFundInput {
+            task_id: tid(&s.env, 23),
+            amount: 0,
+            deadline: DEADLINE,
+        },
+    ];
+    assert_eq!(
+        s.escrow
+            .try_batch_fund(&s.client, &s.token.address, &bad_reward),
+        Err(Ok(Error::InvalidAmount))
+    );
+    assert_eq!(
+        s.escrow.try_get_task(&tid(&s.env, 22)),
+        Err(Ok(Error::TaskNotFound))
+    );
+
+    // One bad deadline fails the whole batch.
+    let bad_deadline = vec![
+        &s.env,
+        BatchFundInput {
+            task_id: tid(&s.env, 24),
+            amount: 100,
+            deadline: DEADLINE,
+        },
+        BatchFundInput {
+            task_id: tid(&s.env, 25),
+            amount: 100,
+            deadline: START + MAX_DEADLINE_SECS + 1,
+        },
+    ];
+    assert_eq!(
+        s.escrow
+            .try_batch_fund(&s.client, &s.token.address, &bad_deadline),
+        Err(Ok(Error::InvalidDeadline))
+    );
+    assert_eq!(
+        s.escrow.try_get_task(&tid(&s.env, 24)),
+        Err(Ok(Error::TaskNotFound))
+    );
+
+    // Disallowed token fails the whole batch.
+    let bad_token = Address::generate(&s.env);
+    let one = vec![
+        &s.env,
+        BatchFundInput {
+            task_id: tid(&s.env, 26),
+            amount: 100,
+            deadline: DEADLINE,
+        },
+    ];
+    assert_eq!(
+        s.escrow.try_batch_fund(&s.client, &bad_token, &one),
+        Err(Ok(Error::TokenNotAllowed))
+    );
+
+    // Already-existing task id fails repeated batch call.
+    let existing = s.fund(27);
+    let repeat_batch = vec![
+        &s.env,
+        BatchFundInput {
+            task_id: tid(&s.env, 28),
+            amount: 100,
+            deadline: DEADLINE,
+        },
+        BatchFundInput {
+            task_id: existing,
+            amount: 100,
+            deadline: DEADLINE,
+        },
+    ];
+    assert_eq!(
+        s.escrow
+            .try_batch_fund(&s.client, &s.token.address, &repeat_batch),
+        Err(Ok(Error::TaskExists))
+    );
+    assert_eq!(
+        s.escrow.try_get_task(&tid(&s.env, 28)),
+        Err(Ok(Error::TaskNotFound))
+    );
+    assert_eq!(s.balance(&s.client), client_before - AMOUNT);
+}
+
+#[test]
+fn batch_fund_transfer_failure_leaves_no_funded_task() {
+    let s = setup();
+    let fail_token_id = s.env.register(FailingToken, ());
+    let fail_token = FailingTokenClient::new(&s.env, &fail_token_id);
+    s.escrow.set_token_allowed(&fail_token_id, &true);
+    fail_token.mint(&s.client, &1_000);
+    fail_token.set_fail_to(&Some(s.escrow.address.clone()));
+
+    let a = tid(&s.env, 31);
+    let b = tid(&s.env, 32);
+    let inputs = vec![
+        &s.env,
+        BatchFundInput {
+            task_id: a.clone(),
+            amount: 400,
+            deadline: DEADLINE,
+        },
+        BatchFundInput {
+            task_id: b.clone(),
+            amount: 600,
+            deadline: DEADLINE,
+        },
+    ];
+    assert!(s
+        .escrow
+        .try_batch_fund(&s.client, &fail_token_id, &inputs)
+        .is_err());
+    assert_eq!(s.escrow.try_get_task(&a), Err(Ok(Error::TaskNotFound)));
+    assert_eq!(s.escrow.try_get_task(&b), Err(Ok(Error::TaskNotFound)));
+    assert_eq!(fail_token.balance(&s.client), 1_000);
+    assert_eq!(fail_token.balance(&s.escrow.address), 0);
+}
+
+// ----- Mutual cancel (#138) ------------------------------------------------
+
+#[test]
+fn mutual_cancel_requires_both_client_and_payee_signatures() {
+    // Reset auths by creating a fresh non-mocked setup.
+    let env = Env::default();
+    env.mock_all_auths();
+    env.ledger().set_timestamp(START);
+    let issuer = Address::generate(&env);
+    let sac = env.register_stellar_asset_contract_v2(issuer);
+    let admin = Address::generate(&env);
+    let arbiter = Address::generate(&env);
+    let escrow_id = env.register(
+        TaskEscrow,
+        (admin, arbiter, REVIEW, vec![&env, sac.address()]),
+    );
+    let escrow = TaskEscrowClient::new(&env, &escrow_id);
+    let client = Address::generate(&env);
+    let payee = Address::generate(&env);
+    let stranger = Address::generate(&env);
+    StellarAssetClient::new(&env, &sac.address()).mint(&client, &AMOUNT);
+
+    let task_id = tid(&env, 1);
+    escrow.fund(&task_id, &client, &sac.address(), &AMOUNT, &DEADLINE);
+    escrow.assign(&task_id, &payee);
+
+    // Clear mocked auths: test only client signing.
+    env.set_auths(&[]);
+    env.mock_auths(&[soroban_sdk::testutils::MockAuth {
+        address: &client,
+        invoke: &soroban_sdk::testutils::MockAuthInvoke {
+            contract: &escrow_id,
+            fn_name: "mutual_cancel",
+            args: (&task_id, 5_000u32).into_val(&env),
+            sub_invokes: &[],
+        },
+    }]);
+    assert!(escrow.try_mutual_cancel(&task_id, &5_000).is_err());
+
+    // Only payee signing.
+    env.mock_auths(&[soroban_sdk::testutils::MockAuth {
+        address: &payee,
+        invoke: &soroban_sdk::testutils::MockAuthInvoke {
+            contract: &escrow_id,
+            fn_name: "mutual_cancel",
+            args: (&task_id, 5_000u32).into_val(&env),
+            sub_invokes: &[],
+        },
+    }]);
+    assert!(escrow.try_mutual_cancel(&task_id, &5_000).is_err());
+
+    // Wrong signer (stranger + client).
+    env.mock_auths(&[
+        soroban_sdk::testutils::MockAuth {
+            address: &client,
+            invoke: &soroban_sdk::testutils::MockAuthInvoke {
+                contract: &escrow_id,
+                fn_name: "mutual_cancel",
+                args: (&task_id, 5_000u32).into_val(&env),
+                sub_invokes: &[],
+            },
+        },
+        soroban_sdk::testutils::MockAuth {
+            address: &stranger,
+            invoke: &soroban_sdk::testutils::MockAuthInvoke {
+                contract: &escrow_id,
+                fn_name: "mutual_cancel",
+                args: (&task_id, 5_000u32).into_val(&env),
+                sub_invokes: &[],
+            },
+        },
+    ]);
+    assert!(escrow.try_mutual_cancel(&task_id, &5_000).is_err());
+
+    // Both client and payee signing succeeds.
+    env.mock_auths(&[
+        soroban_sdk::testutils::MockAuth {
+            address: &client,
+            invoke: &soroban_sdk::testutils::MockAuthInvoke {
+                contract: &escrow_id,
+                fn_name: "mutual_cancel",
+                args: (&task_id, 5_000u32).into_val(&env),
+                sub_invokes: &[],
+            },
+        },
+        soroban_sdk::testutils::MockAuth {
+            address: &payee,
+            invoke: &soroban_sdk::testutils::MockAuthInvoke {
+                contract: &escrow_id,
+                fn_name: "mutual_cancel",
+                args: (&task_id, 5_000u32).into_val(&env),
+                sub_invokes: &[],
+            },
+        },
+    ]);
+    escrow.mutual_cancel(&task_id, &5_000);
+    assert_eq!(escrow.get_task(&task_id).state, TaskState::Cancelled);
+}
+
+#[test]
+fn mutual_cancel_allowed_and_blocked_states_and_terminal_locks() {
+    let s = setup();
+
+    // Allowed in Assigned.
+    let assigned_id = s.assigned(1);
+    s.escrow.mutual_cancel(&assigned_id, &2_500);
+    assert_eq!(s.state(&assigned_id), TaskState::Cancelled);
+    assert_eq!(
+        s.escrow.try_mutual_cancel(&assigned_id, &2_500),
+        Err(Ok(Error::InvalidState))
+    );
+    assert_eq!(
+        s.escrow.try_approve(&assigned_id),
+        Err(Ok(Error::InvalidState))
+    );
+    assert_eq!(
+        s.escrow.try_claim(&assigned_id),
+        Err(Ok(Error::InvalidState))
+    );
+    assert_eq!(
+        s.escrow.try_refund(&assigned_id),
+        Err(Ok(Error::InvalidState))
+    );
+    assert_eq!(
+        s.escrow.try_dispute(&assigned_id, &s.client),
+        Err(Ok(Error::InvalidState))
+    );
+
+    // Allowed in Submitted.
+    let submitted_id = s.submitted(2);
+    s.escrow.mutual_cancel(&submitted_id, &7_500);
+    assert_eq!(s.state(&submitted_id), TaskState::Cancelled);
+
+    // Blocked in Funded (no payee).
+    let funded_id = s.fund(3);
+    assert_eq!(
+        s.escrow.try_mutual_cancel(&funded_id, &5_000),
+        Err(Ok(Error::InvalidState))
+    );
+
+    // Blocked after abandon (back to Funded).
+    let abandoned_id = s.assigned(4);
+    s.escrow.abandon(&abandoned_id);
+    assert_eq!(
+        s.escrow.try_mutual_cancel(&abandoned_id, &5_000),
+        Err(Ok(Error::InvalidState))
+    );
+
+    // Blocked in Disputed.
+    let disputed_id = s.assigned(5);
+    s.escrow.dispute(&disputed_id, &s.client);
+    assert_eq!(
+        s.escrow.try_mutual_cancel(&disputed_id, &5_000),
+        Err(Ok(Error::InvalidState))
+    );
+
+    // Blocked in Released (approved).
+    let approved_id = s.submitted(6);
+    s.escrow.approve(&approved_id);
+    assert_eq!(
+        s.escrow.try_mutual_cancel(&approved_id, &5_000),
+        Err(Ok(Error::InvalidState))
+    );
+
+    // Blocked in Released (claimed).
+    let claimed_id = s.submitted(7);
+    s.env.ledger().set_timestamp(START + REVIEW + 1);
+    s.escrow.claim(&claimed_id);
+    assert_eq!(
+        s.escrow.try_mutual_cancel(&claimed_id, &5_000),
+        Err(Ok(Error::InvalidState))
+    );
+
+    // Blocked in Refunded.
+    let refunded_id = s.fund(8);
+    s.escrow.refund(&refunded_id);
+    assert_eq!(
+        s.escrow.try_mutual_cancel(&refunded_id, &5_000),
+        Err(Ok(Error::InvalidState))
+    );
+}
+
+#[test]
+fn mutual_cancel_split_bounds_rounding_zero_and_fee_conservation() {
+    let s = setup();
+    let treasury = Address::generate(&s.env);
+
+    // Out-of-bounds bps (> 10000).
+    let oob_id = s.assigned(1);
+    assert_eq!(
+        s.escrow.try_mutual_cancel(&oob_id, &10_001),
+        Err(Ok(Error::InvalidBps))
+    );
+
+    // 0 bps: pays client all funds.
+    let zero_bps_id = s.assigned(2);
+    let client_before = s.balance(&s.client);
+    let agent_before = s.balance(&s.agent);
+    s.escrow.mutual_cancel(&zero_bps_id, &0);
+    assert_eq!(s.balance(&s.client), client_before + AMOUNT);
+    assert_eq!(s.balance(&s.agent), agent_before);
+
+    // 10000 bps: pays payee all funds.
+    let full_bps_id = s.assigned(3);
+    let client_before = s.balance(&s.client);
+    let agent_before = s.balance(&s.agent);
+    s.escrow.mutual_cancel(&full_bps_id, &10_000);
+    assert_eq!(s.balance(&s.client), client_before);
+    assert_eq!(s.balance(&s.agent), agent_before + AMOUNT);
+
+    // Odd amount (1 stroop) at 5000 bps: payee gets 0, client gets 1 (no zero-amount transfer failure).
+    let one_stroop = tid(&s.env, 4);
+    s.escrow
+        .fund(&one_stroop, &s.client, &s.token.address, &1, &DEADLINE);
+    s.escrow.assign(&one_stroop, &s.agent);
+    let client_before = s.balance(&s.client);
+    let agent_before = s.balance(&s.agent);
+    s.escrow.mutual_cancel(&one_stroop, &5_000);
+    assert_eq!(s.balance(&s.agent), agent_before);
+    assert_eq!(s.balance(&s.client), client_before + 1);
+
+    // Odd amount (1_000_003) at 3_333 bps with 5% protocol fee.
+    s.escrow.set_treasury(&treasury);
+    s.escrow.set_fee_bps(&500);
+    let odd_id = tid(&s.env, 5);
+    let odd_amt = 1_000_003;
+    s.escrow
+        .fund(&odd_id, &s.client, &s.token.address, &odd_amt, &DEADLINE);
+    s.escrow.assign(&odd_id, &s.agent);
+    let client_before = s.balance(&s.client);
+    let agent_before = s.balance(&s.agent);
+    s.escrow.mutual_cancel(&odd_id, &3_333);
+
+    let gross_payee = odd_amt * 3_333 / 10_000;
+    let gross_client = odd_amt - gross_payee;
+    let payee_fee = gross_payee * 500 / 10_000;
+    let client_fee = gross_client * 500 / 10_000;
+    let expected_payee = gross_payee - payee_fee;
+    let expected_client = gross_client - client_fee;
+    let expected_fee = payee_fee + client_fee;
+
+    assert_eq!(s.balance(&s.agent), agent_before + expected_payee);
+    assert_eq!(s.balance(&s.client), client_before + expected_client);
+    assert_eq!(s.balance(&treasury), expected_fee);
+    assert_eq!(expected_payee + expected_client + expected_fee, odd_amt);
+    // Only the first task, never cancelled, still holds its reward.
+    assert_eq!(s.balance(&s.escrow.address), AMOUNT);
+}
+
+#[test]
+fn mutual_cancel_splits_only_the_unpaid_milestone_balance() {
+    let s = setup();
+    // Another task's money sits in the same contract and must not move.
+    let other = s.fund(2);
+    let id = s.staged();
+    let e = &s.env;
+    let c = &s.escrow;
+    c.submit_milestone(&id, &0, &evidence(e));
+    c.approve_milestone(&id, &0);
+    assert_eq!(s.balance(&s.agent), 40);
+    let client_before = s.balance(&s.client);
+
+    c.mutual_cancel(&id, &5_000);
+
+    // 60 was left: 30 each, on top of the 40 already paid.
+    assert_eq!(s.balance(&s.agent), 70);
+    assert_eq!(s.balance(&s.client), client_before + 30);
+    assert_eq!(s.balance(&c.address), AMOUNT);
+    assert_eq!(s.state(&other), TaskState::Funded);
+    let book = c.get_schedule(&id);
+    assert_eq!(book.stages.get_unchecked(0).state, TaskState::Released);
+    assert_eq!(book.stages.get_unchecked(1).state, TaskState::Cancelled);
+    assert!(c.try_mutual_cancel(&id, &5_000).is_err());
+}
+
+#[test]
+fn pause_blocks_batch_funding_but_not_mutual_cancel() {
+    let s = setup();
+    let assigned = s.assigned(1);
+    s.escrow.pause();
+    let tasks = vec![
+        &s.env,
+        BatchFundInput {
+            task_id: tid(&s.env, 2),
+            amount: AMOUNT,
+            deadline: DEADLINE,
+        },
+    ];
+    assert_eq!(
+        s.escrow.try_batch_fund(&s.client, &s.token.address, &tasks),
+        Err(Ok(Error::Paused))
+    );
+    s.escrow.mutual_cancel(&assigned, &0);
+    assert_eq!(s.balance(&s.escrow.address), 0);
 }

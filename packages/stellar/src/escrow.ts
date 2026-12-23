@@ -50,6 +50,16 @@ export const ESCROW_ERRORS: Record<number, string> = {
   12: "InvalidPayee",
   13: "InvalidConfig",
   14: "ReviewWindowClosed",
+  15: "DisputeTimeoutNotPassed",
+  16: "TreasuryNotSet",
+  17: "UnsupportedSchemaVersion",
+  18: "InvalidTaskRecord",
+  19: "NoPendingAdmin",
+  20: "InvalidAdmin",
+  21: "InvalidSchedule",
+  22: "InvalidMilestoneState",
+  23: "InvalidMilestoneIndex",
+  24: "Paused",
 };
 
 export class EscrowError extends Error {

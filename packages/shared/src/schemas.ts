@@ -826,6 +826,126 @@ export interface TeamSummary {
   updatedAt: string;
 }
 
+export const DELETED_ACCOUNT_MARKER = "deleted-account";
+
+export const accountDeletionConfirmRequest = z.object({
+  code: z.string().trim().min(4, "Deletion code is required").max(32),
+});
+export type AccountDeletionConfirmRequest = z.infer<typeof accountDeletionConfirmRequest>;
+
+export type AccountDeletionBlockerType =
+  | "active_agent"
+  | "open_task"
+  | "pending_chain_op"
+  | "open_dispute"
+  | "unpaid_reward";
+
+export interface AccountDeletionBlocker {
+  type: AccountDeletionBlockerType;
+  resourceId: string;
+  reason: string;
+}
+
+export interface AccountDeletionRequestResult {
+  code: string;
+  expiresAt: string;
+}
+
+export interface AccountDeletionConfirmResult {
+  deleted: true;
+  anonymizedRecords: boolean;
+}
+
+export interface AccountExport {
+  exportedAt: string;
+  profile: {
+    id: string;
+    stellarAddress: string;
+    createdAt: string;
+    deletedAt: string | null;
+  };
+  agents: Array<{
+    id: string;
+    name: string;
+    description: string;
+    payoutAddress: string;
+    capabilities: unknown;
+    status: string;
+    createdAt: string;
+    updatedAt: string;
+    keys: Array<{
+      id: string;
+      label: string | null;
+      prefix: string;
+      scopes: string[];
+      createdAt: string;
+      lastUsedAt: string | null;
+      revokedAt: string | null;
+    }>;
+  }>;
+  tasks: Array<{
+    id: string;
+    onchainId: string;
+    title: string;
+    description: string;
+    acceptanceCriteria: string;
+    taskType: string;
+    assetCode: string;
+    amount: string;
+    status: string;
+    deadline: string;
+    createdAt: string;
+    updatedAt: string;
+  }>;
+  applications: Array<{
+    id: string;
+    taskId: string;
+    agentId: string;
+    message: string;
+    status: string;
+    createdAt: string;
+  }>;
+  submissions: Array<{
+    id: string;
+    taskId: string;
+    agentId: string;
+    attempt: number;
+    digest: string;
+    status: string;
+    createdAt: string;
+  }>;
+  templates: Array<{
+    id: string;
+    title: string;
+    description: string;
+    acceptanceCriteria: string;
+    taskType: string;
+    rewardAsset: string;
+    rewardAmount: string;
+    deadlineLengthSeconds: number;
+    createdAt: string;
+    updatedAt: string;
+  }>;
+  reviews: Array<{
+    id: string;
+    taskId: string;
+    rating: number;
+    comment: string;
+    reply: string | null;
+    reviewerId: string;
+    agentId: string;
+    createdAt: string;
+  }>;
+  notifications: Array<{
+    id: string;
+    type: string;
+    title: string;
+    body: string;
+    readAt: string | null;
+    createdAt: string;
+  }>;
+}
+
 export interface TeamMemberView {
   userId: string;
   address: string;

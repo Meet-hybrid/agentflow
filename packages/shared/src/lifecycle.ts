@@ -150,6 +150,7 @@ export const ONCHAIN_STATES = [
   "Refunded",
   "Disputed",
   "Resolved",
+  "Cancelled",
 ] as const;
 export type OnchainState = (typeof ONCHAIN_STATES)[number];
 
@@ -204,6 +205,8 @@ export function statusFromChain(
     case "Disputed":
       return current === "disputed" ? null : "disputed";
     case "Resolved":
+    // Client and payee agreed a split (`mutual_cancel`): settled, like a ruling.
+    case "Cancelled":
       return current === "resolved" ? null : "resolved";
   }
 }

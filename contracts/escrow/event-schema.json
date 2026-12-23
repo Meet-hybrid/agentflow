@@ -157,6 +157,30 @@
       "payload": {
         "stage": "Milestone"
       }
+    },
+    {
+      "name": "batch_funded",
+      "topics": ["event_name", "task_id"],
+      "payload": {
+        "client": "Address",
+        "token": "Address",
+        "amount": "i128",
+        "deadline": "u64",
+        "batch_index": "u32",
+        "batch_size": "u32"
+      }
+    },
+    {
+      "name": "mutually_cancelled",
+      "topics": ["event_name", "task_id"],
+      "payload": {
+        "payee_amount": "i128",
+        "client_amount": "i128",
+        "fee_amount": "i128",
+        "treasury": "Option<Address>",
+        "payee_bps": "u32",
+        "state": "TaskState"
+      }
     }
   ]
 }

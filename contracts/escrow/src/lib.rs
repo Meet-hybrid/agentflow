@@ -24,6 +24,8 @@
 //!   Disputed ──settle_dispute_after_timeout (anyone, after the
 //!              dispute timeout, fixed 50/50 split)────▶ Resolved
 //!
+//!   Assigned | Submitted ──mutual_cancel(payee_bps) (client and payee)──▶ Cancelled
+//!
 //!   * and, after a rejection, only once the payee has had one full review
 //!     window to dispute it.
 //! ```
@@ -38,10 +40,10 @@
 //! for future tasks; it can never move escrowed funds directly.
 //!
 //! Pause: the admin can pause the contract during an incident. While
-//! paused, `fund`, `top_up`, `assign` and `submit` (and their milestone
-//! versions) fail with `Paused`, so no new work starts; every path that pays
+//! paused, `fund`, `top_up`, `assign` and `submit` (and their batch and
+//! milestone versions) fail with `Paused`, so no new work starts; every path that pays
 //! out or freezes money (refund, approve, claim, reject, abandon, dispute,
-//! resolve, the timeout settlement) keeps working, so a pause never traps
+//! resolve, mutual cancel, the timeout settlement) keeps working, so a pause never traps
 //! funds.
 //!
 //! Safety: each task id can be funded once (no replay), every payout moves
@@ -66,6 +68,8 @@ pub const LEGACY_SCHEMA_VERSION: u32 = 1;
 pub const CURRENT_SCHEMA_VERSION: u32 = 2;
 /// Maximum number of task ids accepted by a single `migrate_tasks` call.
 pub const MAX_MIGRATION_BATCH: u32 = 50;
+/// Maximum number of tasks accepted by a single `batch_fund` call.
+pub const MAX_FUND_BATCH: u32 = 10;
 /// Longest allowed time between funding and the submission deadline.
 pub const MAX_DEADLINE_SECS: u64 = 90 * 24 * 60 * 60;
 /// Review window bounds (seconds).
@@ -125,6 +129,8 @@ pub enum TaskState {
     Refunded = 4,
     Disputed = 5,
     Resolved = 6,
+    /// Closed by the client and payee together (`mutual_cancel`).
+    Cancelled = 7,
 }
 
 /// Configuration as `get_config` reports it.
@@ -186,6 +192,14 @@ pub struct PayoutRecord {
     pub client_amount: i128,
     pub fee_amount: i128,
     pub treasury: Option<Address>,
+}
+
+#[contracttype]
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct BatchFundInput {
+    pub task_id: BytesN<32>,
+    pub amount: i128,
+    pub deadline: u64,
 }
 
 #[contracttype]
@@ -279,6 +293,18 @@ pub struct RewardIncreased {
 }
 
 #[contractevent]
+pub struct BatchFunded {
+    #[topic]
+    pub task_id: BytesN<32>,
+    pub client: Address,
+    pub token: Address,
+    pub amount: i128,
+    pub deadline: u64,
+    pub batch_index: u32,
+    pub batch_size: u32,
+}
+
+#[contractevent]
 pub struct Assigned {
     #[topic]
     pub task_id: BytesN<32>,
@@ -354,6 +380,18 @@ pub struct Resolved {
     /// True when the dispute timeout, not the arbiter, settled the task;
     /// `payee_bps` is then always the default 50/50 split.
     pub by_timeout: bool,
+}
+
+#[contractevent]
+pub struct MutuallyCancelled {
+    #[topic]
+    pub task_id: BytesN<32>,
+    pub payee_amount: i128,
+    pub client_amount: i128,
+    pub fee_amount: i128,
+    pub treasury: Option<Address>,
+    pub payee_bps: u32,
+    pub state: TaskState,
 }
 
 #[contractevent]
@@ -877,6 +915,109 @@ impl TaskEscrow {
         release_stage(&env, &task_id, index, true)
     }
 
+    /// Atomically escrows 1 to `MAX_FUND_BATCH` (10) tasks from `client` in
+    /// `token` with a single authorization and a single total token transfer.
+    /// Validates every input before writing any task record or transferring
+    /// tokens; all task records are written before the transfer.
+    pub fn batch_fund(
+        env: Env,
+        client: Address,
+        token: Address,
+        tasks: soroban_sdk::Vec<BatchFundInput>,
+    ) -> Result<soroban_sdk::Vec<BytesN<32>>, Error> {
+        client.require_auth();
+        not_paused(&env)?;
+        storage::check_schema_version(&env)?;
+        let batch_size = tasks.len();
+        if batch_size == 0 || batch_size > MAX_FUND_BATCH {
+            return Err(Error::InvalidConfig);
+        }
+        if !env.storage().instance().has(&DataKey::Token(token.clone())) {
+            return Err(Error::TokenNotAllowed);
+        }
+        let config = config(&env);
+        check_review_window(config.review_window)?;
+        let dispute_timeout_snap = dispute_timeout(&env);
+        let fee_snap = current_fee_snapshot(&env);
+        let now = env.ledger().timestamp();
+
+        let mut total_amount: i128 = 0;
+        for i in 0..batch_size {
+            let input = tasks.get(i).unwrap();
+            if input.amount <= 0 {
+                return Err(Error::InvalidAmount);
+            }
+            if input.deadline <= now || input.deadline - now > MAX_DEADLINE_SECS {
+                return Err(Error::InvalidDeadline);
+            }
+            for j in 0..i {
+                if tasks.get(j).unwrap().task_id == input.task_id {
+                    return Err(Error::TaskExists);
+                }
+            }
+            if env
+                .storage()
+                .persistent()
+                .has(&DataKey::Task(input.task_id.clone()))
+            {
+                storage::task_version(&env, &input.task_id)?;
+                return Err(Error::TaskExists);
+            }
+            total_amount = total_amount
+                .checked_add(input.amount)
+                .ok_or(Error::InvalidAmount)?;
+        }
+
+        let mut funded_ids = soroban_sdk::Vec::new(&env);
+        for i in 0..batch_size {
+            let input = tasks.get(i).unwrap();
+            let task = Task {
+                client: client.clone(),
+                token: token.clone(),
+                amount: input.amount,
+                deadline: input.deadline,
+                arbiter: config.arbiter.clone(),
+                review_window: config.review_window,
+                payee: None,
+                evidence: None,
+                submitted_at: 0,
+                rejections: 0,
+                rejected_at: 0,
+                state: TaskState::Funded,
+            };
+            save(&env, &input.task_id, &task);
+            save_persistent(
+                &env,
+                &DataKey::TaskDisputeTimeout(input.task_id.clone()),
+                &dispute_timeout_snap,
+            );
+            save_persistent(&env, &DataKey::TaskFee(input.task_id.clone()), &fee_snap);
+            funded_ids.push_back(input.task_id);
+        }
+
+        token::Client::new(&env, &token).transfer(
+            &client,
+            env.current_contract_address(),
+            &total_amount,
+        );
+
+        for i in 0..batch_size {
+            let input = tasks.get(i).unwrap();
+            BatchFunded {
+                task_id: input.task_id,
+                client: client.clone(),
+                token: token.clone(),
+                amount: input.amount,
+                deadline: input.deadline,
+                batch_index: i,
+                batch_size,
+            }
+            .publish(&env);
+        }
+
+        Ok(funded_ids)
+    }
+
     /// Client names the account that will be paid for this task.
     pub fn assign(env: Env, task_id: BytesN<32>, payee: Address) -> Result<(), Error> {
         let mut task = load(&env, &task_id)?;
@@ -948,7 +1089,8 @@ impl TaskEscrow {
             TaskState::Released
             | TaskState::Refunded
             | TaskState::Disputed
-            | TaskState::Resolved => return Err(Error::InvalidState),
+            | TaskState::Resolved
+            | TaskState::Cancelled => return Err(Error::InvalidState),
         }
         let now = env.ledger().timestamp();
         if new_deadline <= task.deadline || new_deadline <= now {
@@ -1166,6 +1308,43 @@ impl TaskEscrow {
             return Err(Error::DisputeTimeoutNotPassed);
         }
         settle_dispute(&env, task_id, task, TIMEOUT_PAYEE_BPS, true)
+    }
+
+    /// Closes an `Assigned` or `Submitted` task by mutual agreement between
+    /// the client and the payee, splitting the escrow by `payee_bps` (0..=10000)
+    /// with the exact remainder to the client and any snapshotted protocol fee
+    /// deducted per side. Both parties must authorize the call. For milestone
+    /// tasks only the unpaid balance is split; paid stages stay paid.
+    pub fn mutual_cancel(env: Env, task_id: BytesN<32>, payee_bps: u32) -> Result<(), Error> {
+        let mut task = load(&env, &task_id)?;
+        let payee = payee(&task)?;
+        task.client.require_auth();
+        payee.require_auth();
+        if task.state != TaskState::Assigned && task.state != TaskState::Submitted {
+            return Err(Error::InvalidState);
+        }
+        if payee_bps > BPS_DENOMINATOR {
+            return Err(Error::InvalidBps);
+        }
+        let (payee_amount, client_amount, fee_amount, treasury) = split_and_payout(
+            &env,
+            &task_id,
+            &mut task,
+            &payee,
+            payee_bps,
+            TaskState::Cancelled,
+        );
+        MutuallyCancelled {
+            task_id,
+            payee_amount,
+            client_amount,
+            fee_amount,
+            treasury,
+            payee_bps,
+            state: TaskState::Cancelled,
+        }
+        .publish(&env);
+        Ok(())
     }
 
     // ----- Views ---------------------------------------------------------------
@@ -1409,7 +1588,7 @@ fn validate_task_record(env: &Env, task_id: &BytesN<32>, task: &Task) -> Result<
                 return Err(Error::InvalidTaskRecord);
             }
         }
-        TaskState::Disputed | TaskState::Released | TaskState::Resolved => {
+        TaskState::Disputed | TaskState::Released | TaskState::Resolved | TaskState::Cancelled => {
             if task.payee.is_none() {
                 return Err(Error::InvalidTaskRecord);
             }
@@ -1665,44 +1844,14 @@ fn settle_dispute(
     by_timeout: bool,
 ) -> Result<(), Error> {
     let payee = payee(&task)?;
-    let mut remaining = task.amount;
-    if let Some(mut book) = schedule(env, &task_id) {
-        remaining -= book.paid_total;
-        book.transition(env, &task_id, TaskState::Resolved);
-    }
-    let gross_payee = bps_of(remaining, payee_bps);
-    let gross_client = remaining - gross_payee;
-    let fee = task_fee(env, &task_id);
-    let (fee_bps, treasury) = effective_fee(&fee);
-    let (payee_amount, payee_fee) = split_fee(gross_payee, fee_bps);
-    let (client_amount, client_fee) = split_fee(gross_client, fee_bps);
-    let fee_amount = payee_fee + client_fee;
-
-    task.state = TaskState::Resolved;
-    save(env, &task_id, &task);
-    save_persistent(
+    let (payee_amount, client_amount, fee_amount, treasury) = split_and_payout(
         env,
-        &DataKey::TaskPayout(task_id.clone()),
-        &PayoutRecord {
-            payee_amount,
-            client_amount,
-            fee_amount,
-            treasury: treasury.clone(),
-        },
+        &task_id,
+        &mut task,
+        &payee,
+        payee_bps,
+        TaskState::Resolved,
     );
-    let token = token::Client::new(env, &task.token);
-    let this = env.current_contract_address();
-    if payee_amount > 0 {
-        token.transfer(&this, &payee, &payee_amount);
-    }
-    if client_amount > 0 {
-        token.transfer(&this, &task.client, &client_amount);
-    }
-    if fee_amount > 0 {
-        if let Some(ref treasury_addr) = treasury {
-            token.transfer(&this, treasury_addr, &fee_amount);
-        }
-    }
     Resolved {
         task_id,
         payee_amount,
@@ -1716,8 +1865,63 @@ fn settle_dispute(
     Ok(())
 }
 
+/// Shared split, state-transition, payout-record, and transfer helper for
+/// `resolve`, `settle_dispute_after_timeout`, and `mutual_cancel`.
+fn split_and_payout(
+    env: &Env,
+    task_id: &BytesN<32>,
+    task: &mut Task,
+    payee: &Address,
+    payee_bps: u32,
+    final_state: TaskState,
+) -> (i128, i128, i128, Option<Address>) {
+    // Milestones already paid stay paid: split only what is still escrowed.
+    let mut remaining = task.amount;
+    if let Some(mut book) = schedule(env, task_id) {
+        remaining -= book.paid_total;
+        book.transition(env, task_id, final_state);
+    }
+    let gross_payee = bps_of(remaining, payee_bps);
+    let gross_client = remaining - gross_payee;
+    let fee = task_fee(env, task_id);
+    let (fee_bps, treasury) = effective_fee(&fee);
+    let (payee_amount, payee_fee) = split_fee(gross_payee, fee_bps);
+    let (client_amount, client_fee) = split_fee(gross_client, fee_bps);
+    let fee_amount = payee_fee + client_fee;
+
+    task.state = final_state;
+    save(env, task_id, task);
+    save_persistent(
+        env,
+        &DataKey::TaskPayout(task_id.clone()),
+        &PayoutRecord {
+            payee_amount,
+            client_amount,
+            fee_amount,
+            treasury: treasury.clone(),
+        },
+    );
+    let token = token::Client::new(env, &task.token);
+    let this = env.current_contract_address();
+    if payee_amount > 0 {
+        token.transfer(&this, payee, &payee_amount);
+    }
+    if client_amount > 0 {
+        token.transfer(&this, &task.client, &client_amount);
+    }
+    if fee_amount > 0 {
+        if let Some(ref treasury_addr) = treasury {
+            token.transfer(&this, treasury_addr, &fee_amount);
+        }
+    }
+    (payee_amount, client_amount, fee_amount, treasury)
+}
+
 #[cfg(test)]
 mod test;
 
 #[cfg(test)]
 mod props;
+
+#[cfg(test)]
+mod budget_test;

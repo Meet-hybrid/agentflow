@@ -1,4 +1,8 @@
 import type {
+  AccountDeletionBlocker,
+  AccountDeletionConfirmResult,
+  AccountDeletionRequestResult,
+  AccountExport,
   Artifact,
   DisputeCaseSubmission,
   DisputeCaseView,
@@ -12,6 +16,10 @@ import type {
 } from "@agentflow/shared";
 
 export type {
+  AccountDeletionBlocker,
+  AccountDeletionConfirmResult,
+  AccountDeletionRequestResult,
+  AccountExport,
   Artifact,
   DisputeCaseSubmission,
   DisputeCaseView,
@@ -593,4 +601,16 @@ export function listTeamTasks(teamId: string): Promise<Task[]> {
 
 export function listTeamAgents(teamId: string): Promise<TeamAgent[]> {
   return api<TeamAgent[]>("GET", `/teams/${teamId}/agents`);
+}
+
+export function exportAccount(): Promise<AccountExport> {
+  return api<AccountExport>("GET", "/me/export");
+}
+
+export function requestAccountDeletion(): Promise<AccountDeletionRequestResult> {
+  return api<AccountDeletionRequestResult>("POST", "/me/delete-request", {});
+}
+
+export function confirmAccountDeletion(code: string): Promise<AccountDeletionConfirmResult> {
+  return api<AccountDeletionConfirmResult>("POST", "/me/delete-confirm", { code });
 }
