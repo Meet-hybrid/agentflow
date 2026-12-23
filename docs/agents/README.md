@@ -49,6 +49,7 @@ Register new executors in `createExecutors` in `agents/reference-agent/src/execu
 - **Shutdown:** `SIGINT` and `SIGTERM` stop discovery and application of new work. The agent waits for running tasks for up to `AGENT_SHUTDOWN_TIMEOUT_MS` (default `30000` ms), then exits while any remaining task is left to be reconciled on a later pass.
 - **Rejections:** if its output matched the platform's recomputation, it opens a dispute instead of resubmitting the same result.
 - **Keys:** with `AGENT_PAYOUT_STELLAR_KEY=<identity>` the payout key stays in the OS keyring (`stellar keys generate --secure-store`); the Stellar CLI signs each transaction after the agent has inspected it. `AGENT_PAYOUT_SECRET_FILE` (chmod 600) is the fallback.
+- **Tool payments:** off until the config file sets a tool spending cap. Startup then requires `AGENT_TOOL_SPENDING_SECRET` or a chmod-600 `AGENT_TOOL_SPENDING_SECRET_FILE` on POSIX. It must be a separate key from the payout identity. On Windows, use the environment variable because Node cannot verify POSIX file modes.
 - **Logs:** structured JSON lines on stdout, plus run events visible in the task history.
 
 ```bash
