@@ -122,7 +122,9 @@ it("blocks altered funding destinations and amounts by default", () => {
   const invocation = inspectEscrowTx(tx.toXdr(), network);
   expect(() =>
     assertEscrowTx(invocation, { ...expected, fn: "fund", args: expectedArgs(call) }),
-  ).toThrow(/argument 2 does not match; argument 3 does not match; argument 4 does not match/);
+  ).toThrow(
+    "refusing to sign: argument 2 does not match the expected value; argument 3 does not match the expected value; argument 4 does not match the expected value",
+  );
 });
 
 it("blocks invalid funding amounts and resolution splits during decoding", () => {
