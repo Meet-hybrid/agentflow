@@ -22,6 +22,7 @@ import {
   runEventRequest,
   signedTxRequest,
   submissionRequest,
+  submitRubricScoresSchema,
   taskListQuery,
   taskMessageRequest,
   taskMessagesQuery,
@@ -71,6 +72,15 @@ import {
   unsupportedMediaType,
 } from "./errors.ts";
 import { openApiDocument } from "./openapi.ts";
+import { getRubricSummary, submitRubricReview } from "./services/rubric.ts";
+import {
+  createSponsorSchema,
+  getSponsorAccounting,
+  listSponsors,
+  registerSponsor,
+  sponsorTransaction,
+  sponsorTransactionSchema,
+} from "./services/sponsorship.ts";
 import { agentStats } from "./services/agents.ts";
 import {
   getDisputeCase,
@@ -1159,6 +1169,53 @@ export function buildApp({ config, db, chain }: AppDeps) {
       clearInterval(heartbeat);
       taskSubscribers.delete(subscriber);
     });
+  });
+
+  // ----- Rubric-reviewed tasks (#225) --------------------------------------
+  app.get("/tasks/:id/rubric", async (req) => {
+    const taskId = parse(uuid, (req.params as { id: string }).id);
+    return getRubricSummary(db, taskId);
+  });
+
+  app.post("/tasks/:id/rubric/scores", async (req) => {
+    const who = await authenticate(db, req);
+    if (!who) throw unauthorized();
+    if (who.kind !== "user") throw forbidden("only human reviewers may submit rubric scores");
+    const taskId = parse(uuid, (req.params as { id: string }).id);
+    const body = parse(submitRubricScoresSchema, req.body);
+    return submitRubricReview(db, taskId, who.address, body);
+  });
+
+  // ----- Fee sponsorship (#232) --------------------------------------------
+  app.get("/sponsors", async (req) => {
+    const who = await authenticate(db, req);
+    if (!who) throw unauthorized();
+    return { sponsors: await listSponsors(db) };
+  });
+
+  app.post("/sponsors", async (req, reply) => {
+    const who = await authenticate(db, req);
+    if (!who) throw unauthorized();
+    if (who.kind !== "user") throw forbidden("only users may register fee sponsors");
+    const body = parse(createSponsorSchema, req.body);
+    const sponsor = await registerSponsor(db, who.address, body);
+    return reply.code(201).send(sponsor);
+  });
+
+  app.get("/sponsors/:id", async (req) => {
+    const who = await authenticate(db, req);
+    if (!who) throw unauthorized();
+    const sponsorId = parse(uuid, (req.params as { id: string }).id);
+    return getSponsorAccounting(db, sponsorId);
+  });
+
+  app.post("/sponsors/:id/sponsor-tx", async (req) => {
+    const who = await authenticate(db, req);
+    if (!who) throw unauthorized();
+    const sponsorId = parse(uuid, (req.params as { id: string }).id);
+    const body = parse(sponsorTransactionSchema, req.body);
+    const actorAddress = who.kind === "user" ? who.address : who.payoutAddress;
+    return sponsorTransaction(db, sponsorId, actorAddress, body);
   });
 
   let listenerStopped = false;

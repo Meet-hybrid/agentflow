@@ -1,6 +1,11 @@
 /** Request/response schemas shared by the API, web app and agents. */
 import { z } from "zod";
 import {
+  CODE_EXEC,
+  codeExecOutputSchema,
+  codeExecSpecSchema,
+} from "./code-exec.ts";
+import {
   CSV_AGGREGATE,
   csvAggregateOutputSchema,
   csvAggregateSpecSchema,
@@ -17,6 +22,11 @@ import {
   MAX_JS_TESTS,
 } from "./js-function.ts";
 import { TASK_STATUSES } from "./lifecycle.ts";
+import {
+  RUBRIC_REVIEWED,
+  rubricReviewedOutputSchema,
+  rubricReviewedSpecSchema,
+} from "./rubric-reviewed.ts";
 import { MAX_TEMPLATE_VARIABLES, taskTemplateVariableNames } from "./task-templates.ts";
 
 export const stellarAddress = z
@@ -38,7 +48,7 @@ export const tokenRequest = z.object({ transaction: z.string().min(1).max(10_000
 
 // ----- Agents -----------------------------------------------------------------
 
-export const TASK_TYPES = ["csv-aggregate", "js-function"] as const;
+export const TASK_TYPES = ["csv-aggregate", "js-function", "rubric-reviewed", "code-exec"] as const;
 export type TaskType = (typeof TASK_TYPES)[number];
 
 export const capabilitySchema = z.discriminatedUnion("taskType", [
@@ -47,12 +57,19 @@ export const capabilitySchema = z.discriminatedUnion("taskType", [
     maxRows: z.number().int().positive().max(10_000).optional(),
   }),
   z.object({ taskType: z.literal("js-function") }),
+  z.object({ taskType: z.literal("rubric-reviewed") }),
+  z.object({
+    taskType: z.literal("code-exec"),
+    languages: z.array(z.enum(["javascript", "python", "go", "rust"])).optional(),
+  }),
 ]);
 
 /** A task's input, by task type. */
 export const taskSpecSchema = z.discriminatedUnion("type", [
   csvAggregateSpecSchema,
   jsFunctionSpecSchema,
+  rubricReviewedSpecSchema,
+  codeExecSpecSchema,
 ]);
 export type TaskSpec = z.infer<typeof taskSpecSchema>;
 
@@ -66,6 +83,8 @@ const csvAggregateSubmissionOutput = csvAggregateOutputSchema.extend({
 export const OUTPUT_SCHEMAS = {
   "csv-aggregate": csvAggregateSubmissionOutput,
   "js-function": jsFunctionOutputSchema,
+  "rubric-reviewed": rubricReviewedOutputSchema,
+  "code-exec": codeExecOutputSchema,
 } as const;
 
 export const registerAgentRequest = z.object({

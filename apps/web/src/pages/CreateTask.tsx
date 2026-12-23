@@ -265,6 +265,7 @@ export function templateToForm(
   if (resolved.spec.type === "csv-aggregate") {
     return {
       ...common,
+      taskType: "csv-aggregate" as const,
       csv: resolved.spec.csv,
       groupBy: resolved.spec.groupBy,
       metrics: resolved.spec.metrics.map((m, i) => ({
@@ -275,16 +276,20 @@ export function templateToForm(
       decimals: resolved.spec.decimals,
     };
   }
-  return {
-    ...common,
-    functionName: resolved.spec.functionName,
-    prompt: resolved.spec.prompt,
-    publicTests: resolved.spec.tests.map((test, i) => ({
-      id: `p${i + 1}`,
-      args: JSON.stringify(test.args),
-      expected: JSON.stringify(test.expected),
-    })),
-  };
+  if (resolved.spec.type === "js-function") {
+    return {
+      ...common,
+      taskType: "js-function" as const,
+      functionName: resolved.spec.functionName,
+      prompt: resolved.spec.prompt,
+      publicTests: resolved.spec.tests.map((test, i) => ({
+        id: `p${i + 1}`,
+        args: JSON.stringify(test.args),
+        expected: JSON.stringify(test.expected),
+      })),
+    };
+  }
+  throw new Error(`Template spec type ${resolved.spec.type} is not supported in templateToForm`);
 }
 
 export function CreateTask() {
