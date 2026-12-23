@@ -15,6 +15,8 @@ jobs:
     steps:
       - uses: actions/checkout@v7
       - run: bash scripts/check-repo-hygiene.sh
+      - name: Operational script regression tests
+        run: bash scripts/test-ops.sh
       - name: FlowGuard scanner regression tests
         run: bash scripts/flowguard/test-scan.sh
       - name: FlowReview regression tests
@@ -28,6 +30,9 @@ jobs:
         working-directory: contracts
     steps:
       - uses: actions/checkout@v7
+        with:
+          # Full history: the deployed contract is rebuilt from its own commit.
+          fetch-depth: 0
       - uses: dtolnay/rust-toolchain@stable
         with:
           targets: wasm32v1-none
@@ -49,15 +54,50 @@ jobs:
           echo "$HOME/.local/bin" >> "$GITHUB_PATH"
       - run: stellar contract build --locked
       - name: Reproduce the deployed testnet WASM
-        # The deployed contract was built with rustc 1.96.0 (recorded in its
-        # WASM metadata). Rebuilding with it must give the hash recorded in
-        # deployments/testnet.json. If you change the contract, redeploy and
-        # update deployments/testnet.json in the same pull request.
+        # deployments/testnet.json records the commit the deployed contract was
+        # built from and its WASM hash. Rebuilding that commit with rustc 1.96.0
+        # (recorded in the WASM metadata) must give the same hash. The contract
+        # on main may be ahead of the deployed one until the next redeploy;
+        # scripts/deploy-testnet.sh updates both fields.
         run: |
           rustup toolchain install 1.96.0 --profile minimal --target wasm32v1-none
-          RUSTUP_TOOLCHAIN=1.96.0 stellar contract build --locked
+          commit=$(node -p "require('../deployments/testnet.json').sourceCommit")
           expected=$(node -p "require('../deployments/testnet.json').wasmSha256")
+          [[ "$commit" =~ ^[0-9a-f]{40}$ ]] || { echo "sourceCommit must be a full commit id"; exit 1; }
+          git merge-base --is-ancestor "$commit" HEAD || { echo "sourceCommit $commit is not in this branch's history"; exit 1; }
+          git worktree add --detach "$RUNNER_TEMP/deployed" "$commit"
+          cd "$RUNNER_TEMP/deployed/contracts"
+          RUSTUP_TOOLCHAIN=1.96.0 stellar contract build --locked
           echo "$expected  target/wasm32v1-none/release/agentflow_escrow.wasm" | sha256sum -c -
+          if ! git diff --quiet "$commit" "$GITHUB_SHA" -- escrow/src/lib.rs; then
+            echo "::notice::The contract source is ahead of the deployed testnet contract. Redeploy to make the new features live."
+          fi
+
+  browser:
+    name: Browser E2E
+    runs-on: ubuntu-latest
+    services:
+      postgres:
+        image: postgres:16-alpine
+        env:
+          POSTGRES_USER: agentflow
+          POSTGRES_PASSWORD: agentflow-dev
+          POSTGRES_DB: agentflow_test
+        ports: ["55432:5432"]
+        options: >-
+          --health-cmd "pg_isready -U agentflow" --health-interval 2s --health-timeout 5s --health-retries 20
+    env:
+      AGENTFLOW_TEST_DATABASE_URL: postgres://agentflow:agentflow-dev@127.0.0.1:55432/agentflow_test
+    steps:
+      - uses: actions/checkout@v7
+      - uses: pnpm/action-setup@v6
+      - uses: actions/setup-node@v7
+        with:
+          node-version: "22.23"
+          cache: pnpm
+      - run: pnpm install --frozen-lockfile --ignore-scripts
+      - run: pnpm --filter @agentflow/web exec playwright install --with-deps chromium
+      - run: pnpm --filter @agentflow/web test:e2e
 
   typescript:
     name: TypeScript
@@ -84,5 +124,21 @@ jobs:
       - run: pnpm install --frozen-lockfile --ignore-scripts
       - run: pnpm lint
       - run: pnpm typecheck
+      - run: pnpm --filter @agentflow/board exec playwright install --with-deps chromium
       - run: pnpm test
       - run: pnpm --filter @agentflow/web build
+
+  board:
+    name: Board
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+      - uses: pnpm/action-setup@v6
+      - uses: actions/setup-node@v7
+        with:
+          node-version: "22.23"
+          cache: pnpm
+      - run: pnpm install --frozen-lockfile --ignore-scripts
+      - run: pnpm --filter @agentflow/board exec playwright install --with-deps chromium
+      - run: pnpm --filter @agentflow/board build
+      - run: pnpm --filter @agentflow/board test
