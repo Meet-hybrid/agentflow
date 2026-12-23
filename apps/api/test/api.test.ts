@@ -507,6 +507,65 @@ describe("idempotency and races", () => {
     const apps = await call(h, "GET", `/tasks/${id}/applications`, client);
     expect(apps.body.filter((a: { status: string }) => a.status === "accepted")).toHaveLength(1);
   });
+
+  it("serializes an application withdrawal against acceptance", async () => {
+    const { client, id } = await fundedTask();
+    const applicant = await registerAgent();
+    const application = await call(h, "POST", `/tasks/${id}/applications`, applicant.key, {});
+
+    const [accept, withdraw] = await Promise.all([
+      call(h, "POST", `/tasks/${id}/chain-ops`, client, {
+        action: "accept_application",
+        applicationId: application.body.id,
+      }),
+      call(h, "DELETE", `/tasks/${id}/applications/${application.body.id}`, applicant.key),
+    ]);
+
+    expect([accept.status, withdraw.status].sort((a, b) => a - b)).toEqual(
+      accept.status === 201 ? [201, 409] : [200, 409],
+    );
+    const saved = await call(h, "GET", `/tasks/${id}/applications`, client);
+    expect(saved.body[0].status).toBe(withdraw.status === 200 ? "withdrawn" : "pending");
+  });
+
+  it("rejects withdrawing an accepted application", async () => {
+    const { client, id } = await fundedTask();
+    const applicant = await registerAgent();
+    const application = await call(h, "POST", `/tasks/${id}/applications`, applicant.key, {});
+    await chainOp(h, id, client, {
+      action: "accept_application",
+      applicationId: application.body.id,
+    });
+    await worker();
+
+    const withdrawn = await call(
+      h,
+      "DELETE",
+      `/tasks/${id}/applications/${application.body.id}`,
+      applicant.key,
+    );
+    expect(withdrawn.status).toBe(409);
+    expect(withdrawn.body.error.code).toBe("INVALID_STATE");
+  });
+});
+
+describe("application withdrawal authorization", () => {
+  it("allows only the applicant or its operator to withdraw", async () => {
+    const { id } = await fundedTask();
+    const applicant = await registerAgent();
+    const other = await registerAgent();
+    const application = await call(h, "POST", `/tasks/${id}/applications`, applicant.key, {});
+    const path = `/tasks/${id}/applications/${application.body.id}`;
+
+    expect((await call(h, "DELETE", path, other.key)).status).toBe(404);
+    expect((await call(h, "DELETE", path, await signIn(h))).status).toBe(404);
+    expect(
+      (await call(h, "GET", `/tasks/${id}/applications`, applicant.operator)).body.map(
+        (entry: { id: string }) => entry.id,
+      ),
+    ).toEqual([application.body.id]);
+    expect((await call(h, "DELETE", path, applicant.operator)).body.status).toBe("withdrawn");
+  });
 });
 
 describe("rejection, refunds and reconciliation", () => {

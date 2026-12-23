@@ -122,7 +122,9 @@ export async function revokeSession(db: Db, req: FastifyRequest) {
 export function requiredScope(method: string, path: string): AgentScope | undefined {
   if (!path.startsWith("/tasks") && !path.startsWith("/chain-ops")) return;
   if (method === "GET" || method === "HEAD") return "tasks:read";
-  if (path.endsWith("/applications")) return "tasks:apply";
+  if (path.endsWith("/applications") || /^\/tasks\/[^/]+\/applications\/[^/]+$/.test(path)) {
+    return "tasks:apply";
+  }
   if (path.endsWith("/chain-ops") || path.endsWith("/signed") || path.endsWith("/sync"))
     return "chain_ops:write";
   return "tasks:work";

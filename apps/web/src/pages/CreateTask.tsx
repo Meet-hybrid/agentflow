@@ -16,6 +16,11 @@ import { type FormEvent, useEffect, useId, useMemo, useRef, useState } from "rea
 import { useNavigate } from "react-router";
 import { ApiError, api, type Task, type TaskTemplate } from "../api.ts";
 import { ErrorBox, FieldError } from "../components/ui.tsx";
+import {
+  type CreateTaskDraft,
+  createTaskDraftKey,
+  parseCreateTaskDraft,
+} from "../createTaskDraft.ts";
 import { useSession } from "../session.tsx";
 
 const OPS = ["count", "sum", "avg", "min", "max"] as const;
@@ -367,6 +372,104 @@ export function CreateTask() {
     setFieldErrors((prev) => ({ ...prev, [field]: undefined }));
   const [isPrivate, setIsPrivate] = useState(false);
   const [inviteInput, setInviteInput] = useState("");
+  const [loadedDraftKey, setLoadedDraftKey] = useState<string | null>(null);
+  const draftKey = me ? createTaskDraftKey(me.user.id) : null;
+  const draft = useMemo<CreateTaskDraft>(
+    () => ({
+      version: 1,
+      taskType,
+      title,
+      description,
+      criteria,
+      functionName,
+      prompt,
+      publicTests,
+      hiddenTests,
+      csv,
+      groupBy,
+      metrics,
+      decimals,
+      amount,
+      asset,
+      deadline,
+    }),
+    [
+      taskType,
+      title,
+      description,
+      criteria,
+      functionName,
+      prompt,
+      publicTests,
+      hiddenTests,
+      csv,
+      groupBy,
+      metrics,
+      decimals,
+      amount,
+      asset,
+      deadline,
+    ],
+  );
+
+  useEffect(() => {
+    setLoadedDraftKey(null);
+    if (!draftKey) return;
+
+    let saved: string | null;
+    try {
+      saved = window.localStorage.getItem(draftKey);
+    } catch {
+      setError("Saved drafts are unavailable in this browser.");
+      return;
+    }
+
+    if (saved) {
+      let restored: CreateTaskDraft | null;
+      try {
+        restored = parseCreateTaskDraft(saved);
+      } catch {
+        setError("The saved task draft could not be read.");
+        return;
+      }
+      if (!restored) {
+        try {
+          window.localStorage.removeItem(draftKey);
+        } catch {
+          setError("The saved task draft is invalid and could not be cleared.");
+          return;
+        }
+        setNotice("An invalid saved draft was cleared; the form is ready for a new task.");
+      } else {
+        setTaskType(restored.taskType);
+        setTitle(restored.title);
+        setDescription(restored.description);
+        setCriteria(restored.criteria);
+        setFunctionName(restored.functionName);
+        setPrompt(restored.prompt);
+        setPublicTests(restored.publicTests);
+        setHiddenTests(restored.hiddenTests);
+        setCsv(restored.csv);
+        setGroupBy(restored.groupBy);
+        setMetrics(restored.metrics);
+        setDecimals(restored.decimals);
+        setAmount(restored.amount);
+        setAsset(restored.asset);
+        setDeadline(restored.deadline);
+        setNotice("Restored your saved task draft from this browser.");
+      }
+    }
+    setLoadedDraftKey(draftKey);
+  }, [draftKey]);
+
+  useEffect(() => {
+    if (!draftKey || loadedDraftKey !== draftKey) return;
+    try {
+      window.localStorage.setItem(draftKey, JSON.stringify(draft));
+    } catch {
+      setError("Could not save your task draft in this browser.");
+    }
+  }, [draftKey, loadedDraftKey, draft]);
 
   const columns = useMemo(() => {
     try {
@@ -605,7 +708,20 @@ export function CreateTask() {
               ...privacyFields,
             };
       const task = await api<Task>("POST", "/tasks", body);
-      navigate(`/tasks/${task.id}`);
+      let cleanupWarning: string | null = null;
+      if (draftKey) {
+        try {
+          window.localStorage.removeItem(draftKey);
+        } catch {
+          cleanupWarning =
+            "Task created, but its saved draft could not be cleared from this browser.";
+        }
+      }
+      if (cleanupWarning) {
+        navigate(`/tasks/${task.id}`, { state: { taskDraftWarning: cleanupWarning } });
+      } else {
+        navigate(`/tasks/${task.id}`);
+      }
     } catch (err) {
       const details = err instanceof ApiError && Array.isArray(err.details) ? err.details : [];
       setError(
@@ -691,7 +807,16 @@ export function CreateTask() {
           Task templates save public tests only; hidden tests are not included.
         </p>
       )}
-      {notice && <p className="notice">{notice}</p>}
+      {notice && (
+        <p className="notice" role="status">
+          {notice}
+        </p>
+      )}
+      {loadedDraftKey === draftKey && (
+        <p className="muted" role="status">
+          This form saves automatically in this browser and resumes for your account.
+        </p>
+      )}
       <form
         onSubmit={submit}
         className="form"
