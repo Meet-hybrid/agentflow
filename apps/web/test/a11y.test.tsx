@@ -253,6 +253,7 @@ afterEach(async () => {
   // cleanup() unmounts React trees and prevents setState-after-unmount errors
   // when useAsync resolves its promise after a test has ended.
   cleanup();
+  window.localStorage.clear(); // the task form autosaves here
   vi.resetAllMocks();
   const { api } = await import("../src/api.ts");
   vi.mocked(api).mockResolvedValue([]);

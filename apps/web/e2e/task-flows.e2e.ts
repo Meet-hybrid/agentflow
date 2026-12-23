@@ -29,7 +29,7 @@ test("client creates and funds a task", async ({ page }) => {
   await expect(page.getByRole("heading", { name: "Post a task" })).toBeVisible();
   for (const next of ["Task type and specification", "Reward and deadline", "Review"]) {
     await page.getByRole("button", { name: "Continue", exact: true }).click();
-    await expect(page.getByRole("heading", { name: next })).toBeVisible();
+    await expect(page.getByRole("heading", { name: `of 4: ${next}` })).toBeVisible();
   }
   await page.getByRole("button", { name: "Save draft" }).click();
   await expect(page).toHaveURL(/\/tasks\/new\?draft=[0-9a-f-]+$/);
@@ -39,7 +39,7 @@ test("client creates and funds a task", async ({ page }) => {
   await page.getByLabel("Title").fill("Resumed and renamed");
   for (const next of ["Task type and specification", "Reward and deadline", "Review"]) {
     await page.getByRole("button", { name: "Continue", exact: true }).click();
-    await expect(page.getByRole("heading", { name: next })).toBeVisible();
+    await expect(page.getByRole("heading", { name: `of 4: ${next}` })).toBeVisible();
   }
   await page.getByRole("button", { name: "Save and continue to funding" }).click();
   await expect(page.getByRole("heading", { name: "Resumed and renamed" })).toBeVisible();
