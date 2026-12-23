@@ -25,6 +25,7 @@ import { jsFunctionSpecSchema } from "@agentflow/shared";
 import { inspectEscrowTx, type Signer } from "@agentflow/stellar";
 import { ApiClient, ApiRequestError } from "./api-client.ts";
 import { createExecutors, type TaskExecutor } from "./executors/index.ts";
+import type { PaymentRail } from "./payment-rail.ts";
 import { guardTaskInput, type PromptWarning } from "./prompt-guard.ts";
 import { SandboxError } from "./sandbox.ts";
 import { evaluateTaskRules, parseTaskRules, type TaskRules } from "./task-rules.ts";
@@ -55,6 +56,7 @@ export interface AgentConfig {
   approveUnsafeTransaction?: UnsafeTransactionApprover;
   /** Task executors by task type (default: csv-aggregate only). */
   executors?: Record<string, TaskExecutor>;
+  paymentRail?: PaymentRail;
   log?: (entry: Record<string, unknown>) => void;
   /**
    * Maximum number of tasks that may run concurrently. Must be a positive
@@ -191,6 +193,9 @@ export class ReferenceAgent {
   constructor(cfg: AgentConfig) {
     // Fail fast on a bad operator config, before any task is considered.
     this.cfg = cfg.taskRules ? { ...cfg, taskRules: parseTaskRules(cfg.taskRules) } : cfg;
+    if (cfg.paymentRail?.payerAddress === cfg.signer.publicKey) {
+      throw new Error("tool spending key must be different from the payout key");
+    }
     this.executors = cfg.executors ?? createExecutors();
     this.api = new ApiClient({ baseUrl: cfg.apiUrl, token: cfg.apiKey });
     this.log =
@@ -485,6 +490,8 @@ export class ReferenceAgent {
     try {
       result = await executor.execute(task.spec, {
         timeoutMs: task.constraints.maxDurationSeconds * 1000,
+        taskId: task.id,
+        paymentRail: this.cfg.paymentRail,
       });
     } catch (e) {
       const kind = e instanceof SandboxError ? e.kind : "crashed";

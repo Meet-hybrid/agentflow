@@ -12,6 +12,7 @@ import {
   type RegexExtractSpec,
   regexExtractSpecSchema,
 } from "@agentflow/shared";
+import type { PaymentRail } from "../payment-rail.ts";
 import { type ContainerSandboxOptions, runSandboxed, type SandboxMode } from "../sandbox.ts";
 import { type CodeWriter, jsFunctionExecutor } from "./js-function.ts";
 
@@ -52,7 +53,10 @@ export interface TaskExecutor {
   /** What the platform's verification shows when it matches, for disputes. */
   readonly verifiedClaim: string;
   evaluate(spec: unknown, limits: EvaluationLimits): Evaluation;
-  execute(spec: unknown, opts: { timeoutMs: number }): Promise<ExecutionResult>;
+  execute(
+    spec: unknown,
+    opts: { timeoutMs: number; taskId?: string; paymentRail?: PaymentRail },
+  ): Promise<ExecutionResult>;
   /** One line about a result, for the task's run log. */
   summarize(output: unknown): string;
   /** Optional cleanup hook invoked when the agent shuts down. */

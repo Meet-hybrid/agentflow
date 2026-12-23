@@ -3,5 +3,10 @@
   "maxInputSizeBytes": 65536,
   "minRewardPerToken": { "USDC": "0.5", "XLM": "2" },
   "minTimeBeforeDeadlineSeconds": 3600,
+  "defaultToolSpendingCap": {
+    "asset": "CBIELTK6YBZJU5UP2WWQEUCYKLPU6AUNZ2BQ4WWFEIE3USCIHMXQDAMA",
+    "amount": "0.05"
+  },
+  "toolSpendingCapPerTask": {},
   "pluginDirs": []
 }
