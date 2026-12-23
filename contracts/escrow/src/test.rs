@@ -467,6 +467,7 @@ fn escrow_events_match_topics_and_payload_schema() {
         "admin_proposed",
         "admin_cancelled",
         "admin_accepted",
+        "milestone_changed",
     ] {
         assert!(snapshot.contains(&std::format!("\"name\": \"{event}\"")));
     }
@@ -3011,6 +3012,181 @@ fn invalid_record_fails_batch_without_partial_migration() {
     // `good` was NOT migrated because pass 1 rejected the batch.
     assert_eq!(s.escrow.get_task_version(&good), LEGACY_SCHEMA_VERSION);
 }
+#[test]
+fn milestone_schedule_checks() {
+    let s = setup();
+    let e = &s.env;
+    let c = &s.escrow;
+    let id = tid(e, 1);
+    let fund = |terms, amount, token| c.try_fund_milestones(&id, &s.client, token, &amount, &terms);
+    for terms in [
+        vec![e],
+        vec![e, (0, DEADLINE)],
+        vec![e, (-1, DEADLINE)],
+        vec![e, (2, DEADLINE)],
+        vec![e, (1, START)],
+        vec![e, (1, START + MAX_DEADLINE_SECS + 1)],
+        vec![e, (i128::MAX, DEADLINE), (1, DEADLINE)],
+    ] {
+        assert_eq!(
+            fund(terms, 1, &s.token.address),
+            Err(Ok(Error::InvalidSchedule))
+        );
+    }
+    let mut terms = vec![e];
+    for _ in 0..10 {
+        terms.push_back((1, START + MAX_DEADLINE_SECS));
+    }
+    assert_eq!(
+        fund(terms.clone(), 10, &s.other_token),
+        Err(Ok(Error::TokenNotAllowed))
+    );
+    terms.push_back((1, DEADLINE));
+    assert_eq!(
+        fund(terms.clone(), 11, &s.token.address),
+        Err(Ok(Error::InvalidSchedule))
+    );
+    terms.pop_back();
+    assert_eq!(fund(terms, 10, &s.token.address), Ok(Ok(())));
+    assert_eq!(
+        c.try_fund(&id, &s.client, &s.token.address, &AMOUNT, &DEADLINE),
+        Err(Ok(Error::TaskExists))
+    );
+}
+
+impl Setup {
+    fn staged(&self) -> BytesN<32> {
+        let id = tid(&self.env, 1);
+        self.escrow.fund_milestones(
+            &id,
+            &self.client,
+            &self.token.address,
+            &100,
+            &vec![&self.env, (40, START + 100), (60, DEADLINE)],
+        );
+        self.escrow.assign(&id, &self.agent);
+        id
+    }
+}
+
+#[test]
+fn milestone_review_and_release() {
+    let s = setup();
+    let id = s.staged();
+    let e = &s.env;
+    let c = &s.escrow;
+    let proof = evidence(e);
+    assert_eq!(
+        c.try_submit(&id, &proof),
+        Err(Ok(Error::InvalidMilestoneState))
+    );
+    assert_eq!(
+        c.try_submit_milestone(&id, &2, &proof),
+        Err(Ok(Error::InvalidMilestoneIndex))
+    );
+    c.submit_milestone(&id, &0, &proof);
+    c.reject_milestone(&id, &0);
+    assert_eq!(c.get_schedule(&id).stages.get_unchecked(0).evidence, None);
+    e.ledger().set_timestamp(START + 100);
+    c.submit_milestone(&id, &0, &proof);
+    c.approve_milestone(&id, &0);
+    assert_eq!(
+        c.try_approve_milestone(&id, &0),
+        Err(Ok(Error::InvalidMilestoneState))
+    );
+    assert_eq!(c.get_schedule(&id).paid_total, 40);
+    e.ledger().set_timestamp(DEADLINE);
+    c.submit_milestone(&id, &1, &proof);
+    e.ledger().set_timestamp(DEADLINE + REVIEW - 1);
+    assert_eq!(
+        c.try_claim_milestone(&id, &1),
+        Err(Ok(Error::ReviewWindowOpen))
+    );
+    assert_eq!(c.try_refund(&id), Err(Ok(Error::InvalidMilestoneState)));
+    e.ledger().set_timestamp(DEADLINE + REVIEW);
+    assert_eq!(
+        c.try_reject_milestone(&id, &1),
+        Err(Ok(Error::ReviewWindowClosed))
+    );
+    c.claim_milestone(&id, &1);
+    assert_eq!(c.get_schedule(&id).paid_total, 100);
+    assert_eq!(c.get_task(&id).state, TaskState::Released);
+    assert_eq!(s.token.balance(&s.agent), 100);
+    assert!(c.try_claim_milestone(&id, &1).is_err());
+}
+
+#[test]
+fn milestone_signers() {
+    let s = setup();
+    let id = s.staged();
+    let e = &s.env;
+    let c = &s.escrow;
+    let proof = evidence(e);
+    c.submit_milestone(&id, &0, &proof);
+    s.only_signer(
+        &s.client,
+        "submit_milestone",
+        (id.clone(), 1u32, proof.clone()).into_val(e),
+    );
+    assert!(c.try_submit_milestone(&id, &1, &proof).is_err());
+    for name in ["approve_milestone", "reject_milestone", "claim_milestone"] {
+        let claim = name == "claim_milestone";
+        if claim {
+            e.ledger().set_timestamp(START + REVIEW);
+        }
+        s.only_signer(
+            if claim { &s.client } else { &s.agent },
+            name,
+            (id.clone(), 0u32).into_val(e),
+        );
+        let result = match name {
+            "approve_milestone" => c.try_approve_milestone(&id, &0),
+            "reject_milestone" => c.try_reject_milestone(&id, &0),
+            _ => c.try_claim_milestone(&id, &0),
+        };
+        assert!(matches!(result, Err(Err(soroban_sdk::InvokeError::Abort))));
+    }
+    assert_eq!(c.get_schedule(&id).paid_total, 0);
+}
+
+#[test]
+fn milestone_partial_refund_and_dispute() {
+    for dispute in [false, true] {
+        let s = setup();
+        let id = s.staged();
+        let e = &s.env;
+        let c = &s.escrow;
+        c.submit_milestone(&id, &0, &evidence(e));
+        c.approve_milestone(&id, &0);
+        e.ledger().set_timestamp(DEADLINE);
+        c.submit_milestone(&id, &1, &evidence(e));
+        if dispute {
+            c.dispute(&id, &s.agent);
+            assert!(c.try_approve_milestone(&id, &1).is_err());
+            assert!(c.try_refund(&id).is_err());
+            c.resolve(&id, &2500);
+            assert!(c.try_resolve(&id, &2500).is_err());
+            assert_eq!(s.token.balance(&s.agent), 55);
+        } else {
+            c.reject_milestone(&id, &1);
+            assert_eq!(c.try_refund(&id), Err(Ok(Error::DeadlineNotPassed)));
+            e.ledger().set_timestamp(DEADLINE + 1);
+            assert_eq!(
+                c.try_submit_milestone(&id, &1, &evidence(e)),
+                Err(Ok(Error::DeadlinePassed))
+            );
+            assert_eq!(c.try_refund(&id), Err(Ok(Error::ReviewWindowOpen)));
+            e.ledger().set_timestamp(DEADLINE + REVIEW);
+            c.refund(&id);
+            assert_eq!(s.token.balance(&s.agent), 40);
+        }
+        let book = c.get_schedule(&id);
+        assert_eq!(book.stages.get_unchecked(0).state, TaskState::Released);
+        assert_eq!(book.paid_total, 40);
+        assert_eq!(s.token.balance(&c.address), 0);
+        assert!(c.try_refund(&id).is_err());
+    }
+}
 
 #[test]
 fn admin_proposal_replacement_and_cancellation() {
@@ -3165,4 +3341,38 @@ fn every_protected_call_rejects_each_wrong_role() {
     e.ledger()
         .set_timestamp(START + DEFAULT_DISPUTE_TIMEOUT_SECS);
     c.settle_dispute_after_timeout(&disputed);
+}
+
+#[test]
+fn milestone_tasks_reject_top_ups_and_respect_pause() {
+    let s = setup();
+    let e = &s.env;
+    let c = &s.escrow;
+    let terms = vec![e, (40, START + 100), (60, DEADLINE)];
+    let id = tid(e, 1);
+    c.fund_milestones(&id, &s.client, &s.token.address, &100, &terms);
+    // A top-up would leave money outside the fixed schedule.
+    assert_eq!(
+        c.try_top_up(&id, &TOP_UP),
+        Err(Ok(Error::InvalidMilestoneState))
+    );
+    assert_eq!(s.balance(&c.address), 100);
+    c.assign(&id, &s.agent);
+    c.submit_milestone(&id, &0, &evidence(e));
+
+    c.pause();
+    assert_eq!(
+        c.try_fund_milestones(&tid(e, 2), &s.client, &s.token.address, &100, &terms),
+        Err(Ok(Error::Paused))
+    );
+    assert_eq!(
+        c.try_submit_milestone(&id, &1, &evidence(e)),
+        Err(Ok(Error::Paused))
+    );
+    // Payouts and refunds keep working while paused.
+    c.approve_milestone(&id, &0);
+    assert_eq!(s.balance(&s.agent), 40);
+    s.set_time(DEADLINE + 1);
+    c.refund(&id);
+    assert_eq!(s.balance(&c.address), 0);
 }

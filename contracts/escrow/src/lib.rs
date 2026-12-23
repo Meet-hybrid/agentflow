@@ -38,10 +38,11 @@
 //! for future tasks; it can never move escrowed funds directly.
 //!
 //! Pause: the admin can pause the contract during an incident. While
-//! paused, `fund`, `top_up`, `assign` and `submit` fail with `Paused`, so no
-//! new work starts; every path that pays out or freezes money (refund, approve,
-//! claim, reject, abandon, dispute, resolve, the timeout settlement) keeps
-//! working, so a pause never traps funds.
+//! paused, `fund`, `top_up`, `assign` and `submit` (and their milestone
+//! versions) fail with `Paused`, so no new work starts; every path that pays
+//! out or freezes money (refund, approve, claim, reject, abandon, dispute,
+//! resolve, the timeout settlement) keeps working, so a pause never traps
+//! funds.
 //!
 //! Safety: each task id can be funded once (no replay), every payout moves
 //! the task to a terminal state and records payout amounts before any token
@@ -107,7 +108,9 @@ pub enum Error {
     InvalidTaskRecord = 18,
     NoPendingAdmin = 19,
     InvalidAdmin = 20,
-    // 21 to 23 are used by milestones (#111).
+    InvalidSchedule = 21,
+    InvalidMilestoneState = 22,
+    InvalidMilestoneIndex = 23,
     Paused = 24,
 }
 
@@ -196,6 +199,7 @@ pub struct MigrationReport {
 #[derive(Clone)]
 enum DataKey {
     PendingAdmin,
+    Schedule(BytesN<32>),
     Config,
     Token(Address),
     Task(BytesN<32>),
@@ -366,6 +370,82 @@ pub struct TasksMigrated {
     pub migrated: u32,
     pub skipped: u32,
     pub to_version: u32,
+}
+
+#[contracttype]
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct Milestone {
+    pub amount: i128,
+    pub deadline: u64,
+    pub state: TaskState,
+    pub evidence: Option<BytesN<32>>,
+    pub submitted_at: u64,
+    pub rejections: u32,
+    pub rejected_at: u64,
+}
+
+#[contracttype]
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct Schedule {
+    pub stages: soroban_sdk::Vec<Milestone>,
+    pub paid_total: i128,
+}
+
+#[contractevent]
+pub struct MilestoneChanged {
+    #[topic]
+    pub task_id: BytesN<32>,
+    #[topic]
+    pub index: u32,
+    pub stage: Milestone,
+}
+
+fn schedule(env: &Env, id: &BytesN<32>) -> Option<Schedule> {
+    env.storage()
+        .persistent()
+        .get(&DataKey::Schedule(id.clone()))
+}
+
+impl Schedule {
+    fn save(&self, env: &Env, id: &BytesN<32>) {
+        save_persistent(env, &DataKey::Schedule(id.clone()), self);
+    }
+    fn update(&mut self, env: &Env, id: &BytesN<32>, index: u32, stage: Milestone) {
+        self.stages.set(index, stage.clone());
+        MilestoneChanged {
+            task_id: id.clone(),
+            index,
+            stage,
+        }
+        .publish(env);
+    }
+    // Task-wide transitions affect only outstanding stages.
+    fn transition(&mut self, env: &Env, id: &BytesN<32>, state: TaskState) {
+        for i in 0..self.stages.len() {
+            let mut stage = self.stages.get_unchecked(i);
+            if stage.state == TaskState::Released {
+                continue;
+            }
+            stage.state = state;
+            self.update(env, id, i, stage);
+        }
+        self.save(env, id);
+    }
+}
+
+fn active_stage(
+    env: &Env,
+    id: &BytesN<32>,
+    index: u32,
+    state: TaskState,
+) -> Result<(Task, Schedule, Milestone), Error> {
+    let task = load(env, id)?;
+    let book = schedule(env, id).ok_or(Error::InvalidSchedule)?;
+    let stage = book.stages.get(index).ok_or(Error::InvalidMilestoneIndex)?;
+    if task.state != TaskState::Assigned || stage.state != state {
+        return Err(Error::InvalidMilestoneState);
+    }
+    Ok((task, book, stage))
 }
 
 #[contractevent]
@@ -668,8 +748,12 @@ impl TaskEscrow {
     /// Client adds `amount` of the task's own token to the reward of a task
     /// that nobody has been assigned yet, before its deadline. Every later
     /// payout (refund, approve, claim, resolve, timeout settlement) pays the
-    /// new total, because they all pay `task.amount`.
+    /// new total, because they all pay `task.amount`. Milestone tasks have a
+    /// fixed schedule and cannot be topped up.
     pub fn top_up(env: Env, task_id: BytesN<32>, amount: i128) -> Result<(), Error> {
+        if schedule(&env, &task_id).is_some() {
+            return Err(Error::InvalidMilestoneState);
+        }
         let mut task = load(&env, &task_id)?;
         task.client.require_auth();
         not_paused(&env)?;
@@ -699,6 +783,100 @@ impl TaskEscrow {
         Ok(())
     }
 
+    /// Each pair is (amount, absolute deadline).
+    pub fn fund_milestones(
+        env: Env,
+        task_id: BytesN<32>,
+        client: Address,
+        token: Address,
+        amount: i128,
+        terms: soroban_sdk::Vec<(i128, u64)>,
+    ) -> Result<(), Error> {
+        if !(1..=10).contains(&terms.len()) {
+            return Err(Error::InvalidSchedule);
+        }
+        let now = env.ledger().timestamp();
+        let mut total = 0i128;
+        let mut last = 0;
+        let mut book = Schedule {
+            stages: soroban_sdk::Vec::new(&env),
+            paid_total: 0,
+        };
+        for (value, deadline) in terms {
+            if value <= 0 || deadline <= now || deadline - now > MAX_DEADLINE_SECS {
+                return Err(Error::InvalidSchedule);
+            }
+            total = total.checked_add(value).ok_or(Error::InvalidSchedule)?;
+            last = last.max(deadline);
+            book.stages.push_back(Milestone {
+                amount: value,
+                deadline,
+                state: TaskState::Funded,
+                evidence: None,
+                submitted_at: 0,
+                rejections: 0,
+                rejected_at: 0,
+            });
+        }
+        if total != amount {
+            return Err(Error::InvalidSchedule);
+        }
+        Self::fund(env.clone(), task_id.clone(), client, token, amount, last)?;
+        book.transition(&env, &task_id, TaskState::Funded);
+        Ok(())
+    }
+
+    pub fn get_schedule(env: Env, task_id: BytesN<32>) -> Result<Schedule, Error> {
+        load(&env, &task_id)?;
+        schedule(&env, &task_id).ok_or(Error::InvalidSchedule)
+    }
+
+    pub fn submit_milestone(
+        env: Env,
+        task_id: BytesN<32>,
+        index: u32,
+        evidence: BytesN<32>,
+    ) -> Result<(), Error> {
+        let (task, mut book, mut stage) = active_stage(&env, &task_id, index, TaskState::Assigned)?;
+        payee(&task)?.require_auth();
+        not_paused(&env)?;
+        let now = env.ledger().timestamp();
+        if now > stage.deadline {
+            return Err(Error::DeadlinePassed);
+        }
+        stage.state = TaskState::Submitted;
+        stage.submitted_at = now;
+        stage.evidence = Some(evidence);
+        book.update(&env, &task_id, index, stage);
+        book.save(&env, &task_id);
+        Ok(())
+    }
+
+    pub fn reject_milestone(env: Env, task_id: BytesN<32>, index: u32) -> Result<(), Error> {
+        let (task, mut book, mut stage) =
+            active_stage(&env, &task_id, index, TaskState::Submitted)?;
+        task.client.require_auth();
+        let now = env.ledger().timestamp();
+        if now - stage.submitted_at >= task.review_window {
+            return Err(Error::ReviewWindowClosed);
+        }
+        stage.state = TaskState::Assigned;
+        stage.rejected_at = now;
+        stage.rejections += 1;
+        stage.evidence = None;
+        stage.submitted_at = 0;
+        book.update(&env, &task_id, index, stage);
+        book.save(&env, &task_id);
+        Ok(())
+    }
+
+    pub fn approve_milestone(env: Env, task_id: BytesN<32>, index: u32) -> Result<(), Error> {
+        release_stage(&env, &task_id, index, false)
+    }
+    pub fn claim_milestone(env: Env, task_id: BytesN<32>, index: u32) -> Result<(), Error> {
+        release_stage(&env, &task_id, index, true)
+    }
+
     /// Client names the account that will be paid for this task.
     pub fn assign(env: Env, task_id: BytesN<32>, payee: Address) -> Result<(), Error> {
         let mut task = load(&env, &task_id)?;
@@ -711,6 +889,16 @@ impl TaskEscrow {
         if payee == task.client {
             return Err(Error::InvalidPayee);
         }
+        if let Some(mut book) = schedule(&env, &task_id) {
+            if book
+                .stages
+                .iter()
+                .any(|m| env.ledger().timestamp() >= m.deadline)
+            {
+                return Err(Error::DeadlinePassed);
+            }
+            book.transition(&env, &task_id, TaskState::Assigned);
+        }
         task.payee = Some(payee.clone());
         task.state = TaskState::Assigned;
         save(&env, &task_id, &task);
@@ -721,6 +909,9 @@ impl TaskEscrow {
     /// Payee records the hash of its submitted work and starts the review
     /// window. Allowed until the deadline, including after a rejection.
     pub fn submit(env: Env, task_id: BytesN<32>, evidence: BytesN<32>) -> Result<(), Error> {
+        if schedule(&env, &task_id).is_some() {
+            return Err(Error::InvalidMilestoneState);
+        }
         let mut task = load(&env, &task_id)?;
         let payee = payee(&task)?;
         payee.require_auth();
@@ -747,6 +938,9 @@ impl TaskEscrow {
     /// The new deadline must be after the current one and within
     /// `MAX_DEADLINE_SECS` of now.
     pub fn extend_deadline(env: Env, task_id: BytesN<32>, new_deadline: u64) -> Result<(), Error> {
+        if schedule(&env, &task_id).is_some() {
+            return Err(Error::InvalidMilestoneState);
+        }
         let mut task = load(&env, &task_id)?;
         task.client.require_auth();
         match task.state {
@@ -820,6 +1014,9 @@ impl TaskEscrow {
     /// Payee withdraws from the task; it returns to Funded so the client can
     /// reassign or refund.
     pub fn abandon(env: Env, task_id: BytesN<32>) -> Result<(), Error> {
+        if schedule(&env, &task_id).is_some() {
+            return Err(Error::InvalidMilestoneState);
+        }
         let mut task = load(&env, &task_id)?;
         let payee = payee(&task)?;
         payee.require_auth();
@@ -841,22 +1038,43 @@ impl TaskEscrow {
     pub fn refund(env: Env, task_id: BytesN<32>) -> Result<(), Error> {
         let mut task = load(&env, &task_id)?;
         task.client.require_auth();
-        match task.state {
-            TaskState::Funded => {}
-            TaskState::Assigned => {
-                let now = env.ledger().timestamp();
-                if now <= task.deadline {
-                    return Err(Error::DeadlineNotPassed);
-                }
-                if task.rejections > 0 && now < task.rejected_at + task.review_window {
-                    return Err(Error::ReviewWindowOpen);
+        let mut remaining = task.amount;
+        if let Some(mut book) = schedule(&env, &task_id) {
+            if !matches!(task.state, TaskState::Assigned | TaskState::Funded) {
+                return Err(Error::InvalidState);
+            }
+            let now = env.ledger().timestamp();
+            for m in book.stages.iter() {
+                match m.state {
+                    TaskState::Funded | TaskState::Released => {}
+                    TaskState::Assigned => check_refund_time(
+                        now,
+                        m.deadline,
+                        m.rejections,
+                        m.rejected_at,
+                        task.review_window,
+                    )?,
+                    _ => return Err(Error::InvalidMilestoneState),
                 }
             }
-            _ => return Err(Error::InvalidState),
+            remaining -= book.paid_total;
+            book.transition(&env, &task_id, TaskState::Refunded);
+        } else {
+            match task.state {
+                TaskState::Funded => {}
+                TaskState::Assigned => check_refund_time(
+                    env.ledger().timestamp(),
+                    task.deadline,
+                    task.rejections,
+                    task.rejected_at,
+                    task.review_window,
+                )?,
+                _ => return Err(Error::InvalidState),
+            }
         }
         let fee = task_fee(&env, &task_id);
         let (fee_bps, treasury) = effective_fee(&fee);
-        let (client_amount, fee_amount) = split_fee(task.amount, fee_bps);
+        let (client_amount, fee_amount) = split_fee(remaining, fee_bps);
 
         task.state = TaskState::Refunded;
         save(&env, &task_id, &task);
@@ -900,6 +1118,9 @@ impl TaskEscrow {
         }
         if task.state != TaskState::Assigned && task.state != TaskState::Submitted {
             return Err(Error::InvalidState);
+        }
+        if let Some(mut book) = schedule(&env, &task_id) {
+            book.transition(&env, &task_id, TaskState::Disputed);
         }
         task.state = TaskState::Disputed;
         save(&env, &task_id, &task);
@@ -1291,6 +1512,7 @@ mod storage {
 
     pub(super) fn extend_task_ttl(env: &Env, task_id: &BytesN<32>) {
         for key in [
+            DataKey::Schedule(task_id.clone()),
             DataKey::Task(task_id.clone()),
             DataKey::TaskVersion(task_id.clone()),
             DataKey::TaskDisputeTimeout(task_id.clone()),
@@ -1372,6 +1594,59 @@ fn release(env: &Env, task_id: BytesN<32>, mut task: Task, by_timeout: bool) -> 
     Ok(())
 }
 
+/// Shared refund timing: after the deadline, plus one full review window
+/// after the latest rejection.
+fn check_refund_time(
+    now: u64,
+    deadline: u64,
+    rejections: u32,
+    rejected_at: u64,
+    review_window: u64,
+) -> Result<(), Error> {
+    if now <= deadline {
+        return Err(Error::DeadlineNotPassed);
+    }
+    if rejections > 0 && now < rejected_at + review_window {
+        return Err(Error::ReviewWindowOpen);
+    }
+    Ok(())
+}
+
+/// Pays one submitted stage. State is saved before any transfer, and a stage
+/// can never pay more than the unpaid balance.
+fn release_stage(env: &Env, id: &BytesN<32>, index: u32, claim: bool) -> Result<(), Error> {
+    let (mut task, mut book, mut stage) = active_stage(env, id, index, TaskState::Submitted)?;
+    let recipient = payee(&task)?;
+    if claim {
+        recipient.require_auth();
+        if env.ledger().timestamp() - stage.submitted_at < task.review_window {
+            return Err(Error::ReviewWindowOpen);
+        }
+    } else {
+        task.client.require_auth();
+    }
+    if stage.amount > task.amount - book.paid_total {
+        return Err(Error::InvalidAmount);
+    }
+    let (rate, treasury) = effective_fee(&task_fee(env, id));
+    let (net, fee) = split_fee(stage.amount, rate);
+    book.paid_total += stage.amount;
+    stage.state = TaskState::Released;
+    book.update(env, id, index, stage);
+    book.save(env, id);
+    if book.paid_total == task.amount {
+        task.state = TaskState::Released;
+        save(env, id, &task);
+    }
+    let token = token::Client::new(env, &task.token);
+    let this = env.current_contract_address();
+    token.transfer(&this, &recipient, &net);
+    if let Some(to) = treasury.filter(|_| fee > 0) {
+        token.transfer(&this, &to, &fee);
+    }
+    Ok(())
+}
+
 /// Splits a disputed escrow: `payee_bps` of it to the payee (rounded down),
 /// the exact remainder to the client, so no stroop is lost to rounding. Any
 /// snapshotted protocol fee is computed from each side's share with the same
@@ -1390,8 +1665,13 @@ fn settle_dispute(
     by_timeout: bool,
 ) -> Result<(), Error> {
     let payee = payee(&task)?;
-    let gross_payee = bps_of(task.amount, payee_bps);
-    let gross_client = task.amount - gross_payee;
+    let mut remaining = task.amount;
+    if let Some(mut book) = schedule(env, &task_id) {
+        remaining -= book.paid_total;
+        book.transition(env, &task_id, TaskState::Resolved);
+    }
+    let gross_payee = bps_of(remaining, payee_bps);
+    let gross_client = remaining - gross_payee;
     let fee = task_fee(env, &task_id);
     let (fee_bps, treasury) = effective_fee(&fee);
     let (payee_amount, payee_fee) = split_fee(gross_payee, fee_bps);

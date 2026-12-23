@@ -71,7 +71,7 @@ Limits: deadline within 90 days of funding; extensions must stay within 90 days 
 - **Exact splits:** `resolve` sends the remainder to the client, so no stroop is lost to rounding (tested with an odd amount and 33.33%). The timeout settlement uses the same rule at 5000 bps, so an odd amount gives the extra stroop to the client and a 1-stroop escrow pays the payee nothing.
 - **Protocol fee conservation and rounding:** when a task snapshots a non-zero fee (capped at 500 bps / 5%), the fee is computed on each gross amount leaving escrow with floor division (`floor(gross × fee_bps / 10000)`), using overflow-safe arithmetic. For split payouts (`resolve` and timeout settlement), the fee is computed independently on each side's gross share, with each party receiving its exact remainder and the combined fee sent in a separate transfer to the snapshotted treasury. Tiny amounts round down so the treasury never takes more than its share, and zero-amount transfers are never attempted. Client, payee and treasury transfers always add up to the escrow.
 - **Re-entrancy:** Soroban forbids re-entering a contract during its own execution; the contract also updates state and saves payout amounts before transferring.
-- **Pause never traps funds:** while the admin has paused the contract, only `fund`, `top_up`, `assign` and `submit` are blocked, so no new work starts. `refund`, `approve`, `claim`, `reject`, `abandon`, `dispute`, `resolve`, `settle_dispute_after_timeout`, `bump` and the admin setters all keep working, so every escrowed task can still be paid out or returned. The pause flag lives under its own storage key rather than as a stored `Config` field, so configuration stored before the pause existed keeps loading; `get_config` adds it to the configuration it reports.
+- **Pause never traps funds:** while the admin has paused the contract, only `fund`, `top_up`, `assign` and `submit` (and `fund_milestones` and `submit_milestone`) are blocked, so no new work starts. `refund`, `approve`, `claim`, `reject`, `abandon`, `dispute`, `resolve`, `settle_dispute_after_timeout`, `bump` and the admin setters all keep working, so every escrowed task can still be paid out or returned. The pause flag lives under its own storage key rather than as a stored `Config` field, so configuration stored before the pause existed keeps loading; `get_config` adds it to the configuration it reports.
 - **Frozen disputes:** while Disputed, approve, claim, refund, abandon and extend_deadline all fail.
 - **Deadline extension control:** only the client can extend a deadline, only to a later time, only within the 90-day horizon, and never once the task is terminal or disputed.
 - **Dispute timeout:** the arbiter may resolve at any point until the task is settled, including after the timeout if nobody has settled yet; from exactly `disputed_at + dispute_timeout` anyone may settle 50/50 instead. One second earlier the settlement fails with `DisputeTimeoutNotPassed`.
@@ -80,7 +80,7 @@ Limits: deadline within 90 days of funding; extensions must stay within 90 days 
 
 ## Errors
 
-`1 TaskExists · 2 TaskNotFound · 3 InvalidAmount · 4 TokenNotAllowed · 5 InvalidDeadline · 6 InvalidState · 7 DeadlinePassed · 8 DeadlineNotPassed · 9 ReviewWindowOpen · 10 InvalidBps · 11 NotParty · 12 InvalidPayee · 13 InvalidConfig · 14 ReviewWindowClosed · 15 DisputeTimeoutNotPassed · 16 TreasuryNotSet · 17 UnsupportedSchemaVersion · 18 InvalidTaskRecord · 19 NoPendingAdmin · 20 InvalidAdmin · 24 Paused`
+`1 TaskExists · 2 TaskNotFound · 3 InvalidAmount · 4 TokenNotAllowed · 5 InvalidDeadline · 6 InvalidState · 7 DeadlinePassed · 8 DeadlineNotPassed · 9 ReviewWindowOpen · 10 InvalidBps · 11 NotParty · 12 InvalidPayee · 13 InvalidConfig · 14 ReviewWindowClosed · 15 DisputeTimeoutNotPassed · 16 TreasuryNotSet · 17 UnsupportedSchemaVersion · 18 InvalidTaskRecord · 19 NoPendingAdmin · 20 InvalidAdmin · 21 InvalidSchedule · 22 InvalidMilestoneState · 23 InvalidMilestoneIndex · 24 Paused`
 
 ## Ledger lifetime and restoration
 
@@ -130,9 +130,9 @@ The constructor runs once during deployment. Views require no signature.
 | --- | --- |
 | `set_arbiter`, `set_review_window`, `set_dispute_timeout`, `set_token_allowed`, `set_treasury`, `set_fee_bps`, `pause`, `unpause`, `propose_admin`, `cancel_admin_transfer`, `migrate_tasks` | Current admin |
 | `accept_admin` | Pending admin |
-| `fund` | Named client, including the nested token transfer |
-| `top_up`, `extend_deadline`, `assign`, `refund`, `approve`, `reject` | Stored client |
-| `submit`, `claim`, `abandon` | Assigned payee |
+| `fund`, `fund_milestones` | Named client, including the nested token transfer |
+| `top_up`, `extend_deadline`, `assign`, `refund`, `approve`, `reject`, `approve_milestone`, `reject_milestone` | Stored client |
+| `submit`, `claim`, `abandon`, `submit_milestone`, `claim_milestone` | Assigned payee |
 | `dispute` | The named caller, who must be the client or assigned payee |
 | `resolve` | Arbiter recorded at funding |
 | `bump`, `settle_dispute_after_timeout` | Anyone. Settlement requires an expired dispute timeout. |
@@ -142,3 +142,38 @@ The constructor runs once during deployment. Views require no signature.
 The current admin signs `propose_admin(address)`. The address must differ from the admin and escrow contract. A new proposal replaces the sole candidate shown by `pending_admin()`. Only the current admin can change configuration, replace the proposal or call `cancel_admin_transfer()`. Only the candidate can sign `accept_admin()`. Acceptance immediately transfers all rights. Both acceptance and cancellation clear the proposal. Without a proposal either operation returns `NoPendingAdmin`. Invalid targets return `InvalidAdmin`.
 
 The events are `admin_proposed`, `admin_cancelled` and `admin_accepted`. Existing tasks keep all funding snapshots. Arrange a handoff while the current key is available. Losing it without a usable pending candidate locks administration.
+
+## Staged payments
+
+Call `fund_milestones(task_id, client, token, amount, terms)` with one to ten
+(amount, Unix deadline) pairs. Each amount must be positive and their sum must
+equal the deposit. Every deadline must be in the future and at most 90 days
+away. The client signs the deposit and token transfer. The allowlist, task ID
+namespace, fee, treasury, review window, arbiter and timeout follow `fund`.
+
+The client calls `assign` once before the earliest deadline. One payee handles
+all stages in any order. The schedule is fixed. Single-payment submission,
+top-ups, abandonment and deadline extension are unavailable for staged tasks.
+
+| Call | Signer and effect |
+| --- | --- |
+| `submit_milestone(id, index, evidence)` | The payee submits a hash up to and including that stage's deadline. |
+| `reject_milestone(id, index)` | The client clears evidence before the review window closes. The payee can resubmit by the original deadline. |
+| `approve_milestone(id, index)` | The client releases a pending submission. |
+| `claim_milestone(id, index)` | The payee releases a pending submission at or after the review boundary. |
+
+`get_schedule(id)` returns zero-based stages with evidence, state, rejection
+history and timestamps. Its `paid_total` counts gross releases, including fees.
+Each release deducts the snapshotted fee and records state before transferring
+tokens. The parent stays assigned until the last stage pays. Each affected
+stage emits `milestone_changed` with task ID, index and updated stage.
+Invalid terms, indices and transitions return `InvalidSchedule`,
+`InvalidMilestoneIndex` and `InvalidMilestoneState` respectively.
+
+Either party may call `dispute` to freeze every unpaid stage. The original
+arbiter calls `resolve` to split only the remaining balance in basis points.
+The usual permissionless timeout settlement applies. The client may call
+`refund` before assignment or after every unpaid deadline passes, provided
+no submission is pending and each latest rejection has had a full review
+window. Released stages never change. The terminal payout record covers the
+remaining balance, separately from the stage releases.

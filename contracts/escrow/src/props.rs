@@ -1816,6 +1816,39 @@ proptest! {
         prop_assert_eq!(bps_of(amount, 0), 0);
     }
 }
+proptest! {
+ #![proptest_config(ProptestConfig::with_cases(32))]
+ #[test]
+ fn milestone_conservation(amounts in proptest::collection::vec(1i128..100000,1..=10), count in 0usize..=10, rate in 0u32..=MAX_FEE_BPS, split in 0u32..=10000) {
+    let total=amounts.iter().sum::<i128>();
+    let w=World::new(MIN_REVIEW_WINDOW_SECS,total);
+    let c=&w.escrow;
+    let id=BytesN::from_array(&w.env,&[9;32]);
+    c.set_treasury(&w.treasuries[0]);
+    c.set_fee_bps(&rate);
+    let mut terms=soroban_sdk::Vec::new(&w.env);
+    for value in &amounts { terms.push_back((*value,w.now()+3600)); }
+    c.fund_milestones(&id,w.addr(Who::Client),&w.token.address,&total,&terms);
+    c.assign(&id,w.addr(Who::PayeeA));
+    let balances=|| w.held()+w.balance(Who::Client)+w.balance(Who::PayeeA)+w.treasury_balance(0);
+    let mut paid=0;
+    for (index,value) in amounts.iter().take(count).enumerate(){
+        let i=index as u32;
+        c.submit_milestone(&id,&i,&id);
+        c.approve_milestone(&id,&i);
+        paid+=value;
+        prop_assert_eq!(c.get_schedule(&id).paid_total,paid);
+        prop_assert_eq!(w.held(),total-paid);
+        prop_assert_eq!(balances(),total);
+    }
+    if paid<total{
+        c.dispute(&id,w.addr(Who::Client));
+        c.resolve(&id,&split);
+    }
+    prop_assert_eq!(w.held(),0);
+    prop_assert_eq!(balances(),total);
+ }
+}
 
 proptest! {
     #[test]

@@ -150,6 +150,13 @@
         "previous": "Address",
         "admin": "Address"
       }
+    },
+    {
+      "name": "milestone_changed",
+      "topics": ["event_name", "task_id", "index"],
+      "payload": {
+        "stage": "Milestone"
+      }
     }
   ]
 }
