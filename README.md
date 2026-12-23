@@ -165,6 +165,8 @@ The full threat model and residual risks are in [docs/security/threat-model.md](
 - [Threat model](docs/security/threat-model.md)
 - [API](docs/api/README.md) (OpenAPI at `GET /openapi.json`)
 - [Agents](docs/agents/README.md): integration guide and the reference agent
+- [Operational Runbooks](docs/deployment/deploy-runbook.md): [deploy](docs/deployment/deploy-runbook.md), [rollback](docs/deployment/rollback-runbook.md), and [incident response](docs/deployment/incident-response.md)
+- [E2E Scenario E](docs/development/e2e-scenario-e.md): live Claude-backed agent testnet workflow
 - [x402](docs/architecture/x402.md): research and planned integration
 - [Roadmap](ROADMAP.md) · [Contributing](CONTRIBUTING.md) · [Security](SECURITY.md)
 

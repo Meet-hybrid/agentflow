@@ -2,17 +2,20 @@ name: Contributor task
 description: A scoped, independently testable piece of work
 labels: [task]
 body:
+  - type: markdown
+    attributes:
+      value: "Use this form for planned work, not security reports. See [Contributing](https://github.com/Meet-hybrid/agentflow/blob/main/CONTRIBUTING.md) for how `task` and `ready` labels are used."
   - type: textarea
     id: scope
-    attributes: { label: Scope, description: "Exactly what to build or change, and what is out of scope." }
+    attributes: { label: Scope, description: "Exactly what to build or change, and what is out of scope. Keep this to one independently reviewable task." }
     validations: { required: true }
   - type: textarea
     id: acceptance
-    attributes: { label: Acceptance criteria, description: "Checkable statements, including the tests that must exist." }
+    attributes: { label: Acceptance criteria, description: "Checkable statements, including behaviour and tests that demonstrate completion." }
     validations: { required: true }
   - type: textarea
     id: deps
-    attributes: { label: Dependencies, description: "Issues that must be done first." }
+    attributes: { label: Dependencies, description: "List issue numbers that must be completed first, or write 'None'." }
   - type: dropdown
     id: area
     attributes:

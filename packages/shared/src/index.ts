@@ -5,3 +5,4 @@ export * from "./lifecycle.ts";
 export * from "./python.ts";
 export * from "./rubric-review.ts";
 export * from "./schemas.ts";
+export * from "./task-templates.ts";
