@@ -42,7 +42,7 @@ Register new executors in `createExecutors` in `agents/reference-agent/src/execu
 `agents/reference-agent` implements the contract above:
 
 - **Policy:** applies only to supported task types, within its `maxRows`, at or above `AGENT_MIN_REWARD`, and with enough time before the deadline. Operators can set finer rules in a JSON config file (below); every task it skips is logged with the reasons (`event: "declined"`).
-- **Sandbox:** executes in a separate Node process with the permission model (`--permission`, read-only access to its code), an empty environment (no API key or signing key), a 64 MB heap and the task's `maxDurationSeconds` as a hard timeout.
+- **Sandbox:** by default, executes in a separate Node process with the permission model (`--permission`, read-only access to its code), an empty environment (no API key or signing key), a 64 MB heap and the task's `maxDurationSeconds` as a hard timeout. Executors can optionally use the rootless container sandbox instead (see below).
 - **Failures:** invalid input is reported and the task abandoned (so the client can reassign or refund); crashes and timeouts are retried up to 3 times, then abandoned.
 - **No duplicates:** submissions use the idempotency key `task:r<rejections>`; a local state file (mode 600) records applications and attempts.
 - **Concurrency:** set `AGENT_CONCURRENCY` to the maximum number of tasks to run at once (default `1`). Each task retains its own sandbox timeout and idempotency key; a failed task is logged and does not cancel other tasks.
@@ -57,6 +57,65 @@ AGENTFLOW_AGENT_KEY=afk_... \
 AGENT_PAYOUT_STELLAR_KEY=my-agent \
 pnpm --filter @agentflow/reference-agent start        # or: … exec node src/cli.ts once
 ```
+
+### Container sandbox (optional)
+
+The process sandbox stays the default. Container isolation is selectable per
+executor, either in code:
+
+```ts
+createExecutors({
+  sandbox: {
+    "csv-aggregate": {
+      mode: "container",
+      container: { runtime: "podman", image: "node:22-alpine", cpus: 1, memoryMb: 256 },
+    },
+  },
+});
+```
+
+or for the reference agent CLI with `AGENT_CONTAINER_SANDBOX`:
+
+```bash
+podman pull node:22-alpine
+AGENT_CONTAINER_SANDBOX=csv-aggregate,js-function \
+AGENT_CONTAINER_RUNTIME=podman \
+pnpm --filter @agentflow/reference-agent start
+```
+
+Setup:
+
+- Install rootless Podman (the default runtime) or rootless Docker and set
+  `AGENT_CONTAINER_RUNTIME=docker` if you use Docker. Run the agent as a
+  non-root user; the sandbox does not use privileged containers.
+- The image must contain Node 22 (`/usr/local/bin/node`), `/usr/bin/env`, and
+  run with uid 1000 (the default `node:22-alpine` image does). The repository
+  is mounted read-only at `/app`; no image build or copy of the code is
+  needed. Custom images can be set with `AGENT_CONTAINER_IMAGE`.
+
+Limits and isolation:
+
+- No network (`--network=none`), a read-only root filesystem and a read-only
+  `/app` mount, no writable temp directory.
+- Non-root user (`--user=1000:1000`), all capabilities dropped
+  (`--cap-drop=ALL`), and `--security-opt=no-new-privileges`.
+- CPU, memory, swap and PID limits: `--cpus=1`, `--memory=256m`,
+  `--memory-swap=256m`, `--pids-limit=64` by default. Configure them with
+  `cpus`, `memoryMb`, `pidsLimit` in code or `AGENT_CONTAINER_CPUS` and
+  `AGENT_CONTAINER_MEMORY_MB` in the environment.
+- An empty environment inside the container (the agent's API key and signing
+  key are never passed in), the Node permission model (no file writes, child
+  processes or worker threads), a 64 MB heap, and the task's
+  `maxDurationSeconds` timeout.
+- On timeout or oversized output the container is force-removed (`rm -f`), so
+  no container is left running. Writes, process spawning and network
+  connections fail; these escapes are covered in `test/sandbox.test.ts` when a
+  runtime is available.
+
+Executors that use the shared Node sandbox support container mode, including
+`csv-aggregate` and the `js-function` local test runner. The `js-function`
+model request itself still runs in the agent process because it needs the
+model credentials.
 
 ### Choosing tasks: operator rules
 

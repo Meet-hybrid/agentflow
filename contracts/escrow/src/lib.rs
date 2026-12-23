@@ -237,6 +237,13 @@ pub struct Submitted {
 }
 
 #[contractevent]
+pub struct DeadlineExtended {
+    #[topic]
+    pub task_id: BytesN<32>,
+    pub new_deadline: u64,
+}
+
+#[contractevent]
 pub struct Rejected {
     #[topic]
     pub task_id: BytesN<32>,
@@ -566,6 +573,36 @@ impl TaskEscrow {
             task_id,
             evidence,
             submitted_at: now,
+        }
+        .publish(&env);
+        Ok(())
+    }
+
+    /// Client moves the submission deadline later while the task is active.
+    /// The new deadline must be after the current one and within
+    /// `MAX_DEADLINE_SECS` of now.
+    pub fn extend_deadline(env: Env, task_id: BytesN<32>, new_deadline: u64) -> Result<(), Error> {
+        let mut task = load(&env, &task_id)?;
+        task.client.require_auth();
+        match task.state {
+            TaskState::Funded | TaskState::Assigned | TaskState::Submitted => {}
+            TaskState::Released
+            | TaskState::Refunded
+            | TaskState::Disputed
+            | TaskState::Resolved => return Err(Error::InvalidState),
+        }
+        let now = env.ledger().timestamp();
+        if new_deadline <= task.deadline || new_deadline <= now {
+            return Err(Error::InvalidDeadline);
+        }
+        if new_deadline - now > MAX_DEADLINE_SECS {
+            return Err(Error::InvalidDeadline);
+        }
+        task.deadline = new_deadline;
+        save(&env, &task_id, &task);
+        DeadlineExtended {
+            task_id,
+            new_deadline,
         }
         .publish(&env);
         Ok(())
