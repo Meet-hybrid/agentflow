@@ -73,7 +73,7 @@ test("client rejects a submission with a reason", async ({ page }) => {
   await page.getByLabel(/Reason/).fill(reason);
   await page.getByRole("button", { name: "Reject submission" }).click();
   await expectConfirmed(page, "rejected");
-  await expect(page.locator("section.grid2").getByText(reason)).toBeVisible();
+  await expect(page.locator("section.grid2").getByText(reason).first()).toBeVisible();
 });
 
 test("arbiter resolves a dispute", async ({ page }) => {
