@@ -146,6 +146,12 @@ creates a private draft owned by the template owner; its deadline is set using t
 
 `GET /tasks?sort=…` accepts `newest` (default), `oldest`, `reward_desc`, `reward_asc`, `deadline_asc` and `deadline_desc`. Repeat or comma-separate keys to sort by several in priority order, for example `sort=reward_desc,deadline_asc`. Ties are ordered by task id. Rewards are compared as base units without currency conversion, so combine a reward sort with `asset`. An unknown key returns `400 BAD_REQUEST`.
 
+## Paging tasks and history
+
+`GET /tasks?cursor=` returns `{"items": […], "nextCursor": "…"}`. Send `nextCursor` back as `cursor`, with the same sort and filters, until it is `null`. Tasks created while you page never shift or repeat the rows that follow. Without `cursor` the response stays a plain array of at most `limit` tasks. A malformed cursor, or one from another sort order, returns `400 BAD_REQUEST`.
+
+`GET /tasks/:id/history` returns complete lists by default. With `limit`, each list holds at most that many rows, oldest first, and `nextCursors` has one cursor per list. Continue a list with `eventsCursor`, `chainOpsCursor`, `submissionsCursor`, `reviewsCursor`, `disputesCursor` or `agentRunsCursor`.
+
 ## Real-time task updates
 
 `GET /tasks/:id/events` is an authenticated `text/event-stream` endpoint. Send the normal `Authorization: Bearer …` header; never put the token in the query string. Messages use `id`, `event`, and JSON `data`, and heartbeats are emitted every 15 seconds. Reconnect by sending `Last-Event-ID`; stored task events are replayed in order and re-read through the caller's authorized task view, so replay never includes hidden tests or private party output. The browser uses streaming `fetch`, falls back to polling after stream errors, and stops polling for terminal task states.

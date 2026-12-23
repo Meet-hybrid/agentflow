@@ -13,6 +13,7 @@ import {
   createTaskRequest,
   createTeamRequest,
   disputeCaseSubmissionSchema,
+  historyQuery,
   instantiateTaskTemplateRequest,
   notificationId,
   notificationQuery,
@@ -811,7 +812,7 @@ export function buildApp({ config, db, chain }: AppDeps) {
 
   app.get("/tasks/:id/history", async (req) => {
     const { id } = parse(idParams, req.params);
-    return taskHistory(db, config, req.principal, id);
+    return taskHistory(db, config, req.principal, id, parse(historyQuery, req.query));
   });
 
   app.patch("/tasks/:id/privacy", async (req) => {

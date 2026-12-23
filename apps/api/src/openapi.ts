@@ -149,6 +149,12 @@ const routes: [string, string, string, Auth, z.ZodType?, QueryParam[]?][] = [
         description: "Page size, 1-100",
         schema: { type: "integer", minimum: 1, maximum: 100, default: 50 },
       },
+      {
+        name: "cursor",
+        description:
+          "Cursor paging: send it empty for the first page, then the returned nextCursor with the same sort and filters. The response becomes {items, nextCursor}; without it the response is an array",
+        schema: { type: "string" },
+      },
     ],
   ],
   [
@@ -187,6 +193,19 @@ const routes: [string, string, string, Auth, z.ZodType?, QueryParam[]?][] = [
     "/tasks/{id}/history",
     "Events, transactions, submissions, reviews, disputes and agent runs; hidden tests only for the client, and verification reports only pass/fail for the hidden set",
     "none",
+    undefined,
+    [
+      {
+        name: "limit",
+        description: "Page size of every sub-list, 1-100; without it the lists are complete",
+        schema: { type: "integer", minimum: 1, maximum: 100 },
+      },
+      ...["events", "chainOps", "submissions", "reviews", "disputes", "agentRuns"].map((list) => ({
+        name: `${list}Cursor`,
+        description: `Continue ${list} after nextCursors.${list} from the previous response`,
+        schema: { type: "string" },
+      })),
+    ],
   ],
   ["post", "/tasks/{id}/cancel", "Cancel an unfunded draft", "user"],
   ["post", "/tasks/{id}/sync", "Re-read escrow state from the chain", "any"],

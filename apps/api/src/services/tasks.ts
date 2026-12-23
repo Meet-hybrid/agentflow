@@ -4,6 +4,7 @@ import {
   type CreateTaskRequest,
   type CsvAggregateSpec,
   checkAction,
+  type HistoryQuery,
   hashJson,
   type JsFunctionSpec,
   jsHiddenTestsSchema,
@@ -27,6 +28,7 @@ import type { AgentPrincipal, Principal, UserPrincipal } from "../auth.ts";
 import type { Config } from "../config.ts";
 import { type Db, isUniqueViolation, type Tx, withTx } from "../db/pool.ts";
 import { badRequest, conflict, forbidden, notFound } from "../errors.ts";
+import { type CursorValue, decodeCursor, encodeCursor, timeText } from "./cursor.ts";
 import { canViewTask as canViewPrivateTask, insertInvitesTx } from "./invites.ts";
 import { getActiveTeamRole, requireActiveTeamRole } from "./teams.ts";
 import { enqueueWebhookDeliveries } from "./webhooks.ts";
@@ -61,6 +63,8 @@ export interface TaskRow {
   is_private: boolean;
   latest_revision?: number | null;
   revision_count?: number;
+  created_at_text?: string;
+  deadline_text?: string;
   created_at: Date;
   updated_at: Date;
 }
@@ -68,6 +72,8 @@ export interface TaskRow {
 export const TASK_SELECT = `
   select t.*, u.stellar_address as client_address, a.name as assigned_agent_name,
          a.operator_id as assigned_agent_operator_id,
+         ${timeText("t.created_at")} as created_at_text,
+         ${timeText("t.deadline")} as deadline_text,
          (select max(s.revision)::int from submissions s where s.task_id = t.id) as latest_revision,
          (select count(*)::int from submissions s where s.task_id = t.id) as revision_count
   from tasks t
@@ -279,14 +285,22 @@ export async function createTask(
   });
 }
 
-const TASK_ORDER: Record<TaskSort, string> = {
-  newest: "t.created_at desc",
-  oldest: "t.created_at asc",
-  reward_desc: "t.amount desc",
-  reward_asc: "t.amount asc",
-  deadline_asc: "t.deadline asc",
-  deadline_desc: "t.deadline desc",
+const TASK_ORDER: Record<
+  TaskSort,
+  { column: "created_at" | "amount" | "deadline"; direction: "asc" | "desc" }
+> = {
+  newest: { column: "created_at", direction: "desc" },
+  oldest: { column: "created_at", direction: "asc" },
+  reward_desc: { column: "amount", direction: "desc" },
+  reward_asc: { column: "amount", direction: "asc" },
+  deadline_asc: { column: "deadline", direction: "asc" },
+  deadline_desc: { column: "deadline", direction: "desc" },
 };
+const TASK_CURSOR = {
+  created_at: { type: "time", cast: "timestamptz", key: "created_at_text" },
+  amount: { type: "amount", cast: "numeric", key: "amount" },
+  deadline: { type: "time", cast: "timestamptz", key: "deadline_text" },
+} as const;
 
 export async function listTasks(
   db: Db,
@@ -358,12 +372,46 @@ export async function listTasks(
       where.push(`t.amount <= ${arg(toBaseUnits(q.maxReward, asset.decimals).toString())}`);
   }
   // The id tiebreaker keeps the order stable when the sort keys are equal.
-  const order = [...(q.sort ?? (["newest"] as const)).map((s) => TASK_ORDER[s]), "t.id asc"];
+  const sorts = q.sort ?? (["newest"] as const);
+  const keys = sorts.map((sort) => TASK_ORDER[sort]);
+  const order = [...keys.map((key) => `t.${key.column} ${key.direction}`), "t.id asc"];
+  if (q.cursor) {
+    const cursor = decodeCursor(
+      q.cursor,
+      sorts.join(","),
+      keys.map((key) => TASK_CURSOR[key.column].type),
+      "uuid",
+    );
+    // Rows after the cursor: equal on the first keys and past it on the next one.
+    const equal: string[] = [];
+    const after: string[] = [];
+    for (const [i, key] of keys.entries()) {
+      const value = `${arg(cursor.values[i])}::${TASK_CURSOR[key.column].cast}`;
+      const past = `t.${key.column} ${key.direction === "asc" ? ">" : "<"} ${value}`;
+      after.push([...equal, past].join(" and "));
+      equal.push(`t.${key.column} = ${value}`);
+    }
+    after.push([...equal, `t.id > ${arg(cursor.id)}::uuid`].join(" and "));
+    where.push(`(${after.map((clause) => `(${clause})`).join(" or ")})`);
+  }
+  const paged = q.cursor !== undefined;
   const { rows } = await db.query<TaskRow>(
-    `${TASK_SELECT} where ${where.join(" and ")} order by ${order.join(", ")} limit ${arg(q.limit)}`,
+    `${TASK_SELECT} where ${where.join(" and ")} order by ${order.join(", ")} limit ${arg(paged ? q.limit + 1 : q.limit)}`,
     args,
   );
-  return rows.map((r) => taskView(config, r, { includeSpec: false }));
+  const items = rows.slice(0, q.limit).map((r) => taskView(config, r, { includeSpec: false }));
+  if (!paged) return items;
+  const last = rows.length > q.limit ? rows[q.limit - 1] : undefined;
+  return {
+    items,
+    nextCursor: last
+      ? encodeCursor({
+          sort: sorts.join(","),
+          values: keys.map((key) => String(last[TASK_CURSOR[key.column].key])),
+          id: last.id,
+        })
+      : null,
+  };
 }
 
 export async function canViewTask(db: Db | Tx, task: TaskRow, who: Principal | null) {
@@ -1092,43 +1140,151 @@ function reviewView(row: Record<string, unknown>) {
 
 // ----- History ----------------------------------------------------------------
 
-export async function taskHistory(db: Db, config: Config, who: Principal | null, taskId: string) {
+/** One ordered page of a history list, read one row past the limit to see if more follow. */
+async function historyPage(
+  db: Db,
+  list: {
+    name: string;
+    columns: string;
+    from: string;
+    /** Sort column before the id, or null when the id alone orders the list. */
+    key: { column: "created_at" | "revision"; type: CursorValue; cast: string } | null;
+    idType: "uuid" | "integer";
+  },
+  taskId: string,
+  limit: number | undefined,
+  cursorText: string | undefined,
+) {
+  const { key, idType } = list;
+  const args: unknown[] = [taskId];
+  const arg = (v: unknown) => `$${args.push(v)}`;
+  const idCast = idType === "uuid" ? "uuid" : "bigint";
+  let after = "";
+  if (cursorText) {
+    const cursor = decodeCursor(cursorText, list.name, key ? [key.type] : [], idType);
+    after = key
+      ? `and (${key.column}, id) > (${arg(cursor.values[0])}::${key.cast}, ${arg(cursor.id)}::${idCast})`
+      : `and id > ${arg(cursor.id)}::${idCast}`;
+  }
+  const keyText = key?.type === "time" ? timeText(key.column) : `${key?.column ?? "id"}::text`;
+  const size = limit ?? (cursorText ? 50 : undefined);
+  const { rows } = await db.query(
+    `select ${list.columns}, ${keyText} as cursor_key from ${list.from} ${after}
+     order by ${key ? `${key.column}, id` : "id"} ${size ? `limit ${arg(size + 1)}` : ""}`,
+    args,
+  );
+  const page = size ? rows.slice(0, size) : rows;
+  const last = size && rows.length > size ? page.at(-1) : undefined;
+  return {
+    rows: page.map(({ cursor_key: _, ...row }) => row),
+    nextCursor: last
+      ? encodeCursor({
+          sort: list.name,
+          values: key ? [String(last.cursor_key)] : [],
+          id: String(last.id),
+        })
+      : null,
+  };
+}
+
+export async function taskHistory(
+  db: Db,
+  config: Config,
+  who: Principal | null,
+  taskId: string,
+  q: HistoryQuery = {},
+) {
   const task = await getTask(db, taskId);
   if (!(await canViewPrivateTask(db, config, task, who))) throw notFound("task");
   const role = who ? roleOn(config, task, who) : null;
+  const byTime = { column: "created_at", type: "time", cast: "timestamptz" } as const;
   const [events, ops, submissions, reviews, disputes, runs] = await Promise.all([
-    db.query(
-      "select id, actor_type, actor_id, action, from_status, to_status, detail, created_at from task_events where task_id=$1 order by id",
-      [taskId],
+    historyPage(
+      db,
+      {
+        name: "events",
+        columns: "id, actor_type, actor_id, action, from_status, to_status, detail, created_at",
+        from: "task_events where task_id=$1",
+        key: null,
+        idType: "integer",
+      },
+      taskId,
+      q.limit,
+      q.eventsCursor,
     ),
-    db.query(
-      `select id, action, contract_fn, signer, status, tx_hash, error, ledger, created_at, submitted_at, finished_at
-       from chain_ops where task_id=$1 and status <> 'superseded' order by created_at`,
-      [taskId],
+    historyPage(
+      db,
+      {
+        name: "chainOps",
+        columns:
+          "id, action, contract_fn, signer, status, tx_hash, error, ledger, created_at, submitted_at, finished_at",
+        from: "chain_ops where task_id=$1 and status <> 'superseded'",
+        key: byTime,
+        idType: "uuid",
+      },
+      taskId,
+      q.limit,
+      q.chainOpsCursor,
     ),
-    db.query(
-      `select id, agent_id, attempt, revision, run_id::text as run_id, status, output, evidence, output_sha256, digest, verification, created_at
-       from submissions where task_id=$1 order by revision asc`,
-      [taskId],
+    historyPage(
+      db,
+      {
+        name: "submissions",
+        columns:
+          "id, agent_id, attempt, revision, run_id::text as run_id, status, output, evidence, output_sha256, digest, verification, created_at",
+        from: "submissions where task_id=$1",
+        key: { column: "revision", type: "integer", cast: "integer" },
+        idType: "uuid",
+      },
+      taskId,
+      q.limit,
+      q.submissionsCursor,
     ),
-    db.query(
-      "select id, submission_id, decision, reason, created_at from reviews where task_id=$1 order by created_at",
-      [taskId],
+    historyPage(
+      db,
+      {
+        name: "reviews",
+        columns: "id, submission_id, decision, reason, created_at",
+        from: "reviews where task_id=$1",
+        key: byTime,
+        idType: "uuid",
+      },
+      taskId,
+      q.limit,
+      q.reviewsCursor,
     ),
-    db.query(
-      `select id, opened_by_type, reason, status, payee_bps, resolution_reason, created_at, resolved_at
-       from disputes where task_id=$1 order by created_at`,
-      [taskId],
+    historyPage(
+      db,
+      {
+        name: "disputes",
+        columns:
+          "id, opened_by_type, reason, status, payee_bps, resolution_reason, created_at, resolved_at",
+        from: "disputes where task_id=$1",
+        key: byTime,
+        idType: "uuid",
+      },
+      taskId,
+      q.limit,
+      q.disputesCursor,
     ),
-    db.query(
-      "select id, agent_id, status, message, detail, created_at from agent_runs where task_id=$1 order by id",
-      [taskId],
+    historyPage(
+      db,
+      {
+        name: "agentRuns",
+        columns: "id, agent_id, status, message, detail, created_at",
+        from: "agent_runs where task_id=$1",
+        key: null,
+        idType: "integer",
+      },
+      taskId,
+      q.limit,
+      q.agentRunsCursor,
     ),
   ]);
   const canSeeOutput = role !== null;
   const isClient = role === "client";
   const scrub = <T>(rows: T[]): T[] => (isClient ? rows : rows.map(redactHiddenTests));
-  const latestRevision = submissions.rows.at(-1)?.revision as number | undefined;
+  const latestRevision = task.latest_revision ?? undefined;
   const visibleSubmissions = canSeeOutput
     ? submissions.rows
     : submissions.rows
@@ -1143,6 +1299,14 @@ export async function taskHistory(db: Db, config: Config, who: Principal | null,
     reviews: scrub(reviews.rows),
     disputes: scrub(disputes.rows),
     agentRuns: scrub(runs.rows),
+    nextCursors: {
+      events: events.nextCursor,
+      chainOps: ops.nextCursor,
+      submissions: submissions.nextCursor,
+      reviews: reviews.nextCursor,
+      disputes: disputes.nextCursor,
+      agentRuns: runs.nextCursor,
+    },
   };
 }
 
