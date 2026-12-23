@@ -24,19 +24,22 @@ describe("explorer links", () => {
   });
 });
 
-import { marketplaceQuery, parseMarketplaceFilters } from "../src/pages/Marketplace.tsx";
+import {
+  marketplaceQuery,
+  parseMarketplaceFilters,
+  searchSnippetParts,
+} from "../src/pages/Marketplace.tsx";
 
 describe("marketplace filters (#86)", () => {
   it("defaults to open and round-trips through the URL query", () => {
     expect(parseMarketplaceFilters(new URLSearchParams()).status).toEqual(["open"]);
     const f = parseMarketplaceFilters(
       new URLSearchParams(
-        "q=hello+world&offset=2&status=open&status=paid&taskType=js-function&minReward=2&maxReward=9",
+        "q=hello+world&status=open&status=paid&taskType=js-function&minReward=2&maxReward=9",
       ),
     );
     expect(f).toEqual({
       q: "hello world",
-      offset: 2,
       status: ["open", "paid"],
       taskType: "js-function",
       minReward: "2",
@@ -49,7 +52,7 @@ describe("marketplace filters (#86)", () => {
       new URLSearchParams("q=needle&status=paid&taskType=js-function"),
     );
     expect(marketplaceQuery(filters).get("q")).toBe("needle");
-    const cleared = marketplaceQuery({ ...filters, q: "", offset: 0 });
+    const cleared = marketplaceQuery({ ...filters, q: "" });
     expect(cleared.has("q")).toBe(false);
     expect(cleared.get("status")).toBe("paid");
     expect(cleared.get("taskType")).toBe("js-function");
@@ -63,6 +66,13 @@ describe("marketplace filters (#86)", () => {
       expect(parsed.sort, qs).toBeUndefined();
       expect(marketplaceQuery(parsed).has("sort"), qs).toBe(false);
     }
+  });
+  it("shows search matches as text, never as markup from a task", () => {
+    expect(searchSnippetParts("&lt;img src=x&gt; <mark>cobalt</mark> &amp;lt;")).toEqual([
+      { text: "<img src=x> ", match: false },
+      { text: "cobalt", match: true },
+      { text: " &lt;", match: false },
+    ]);
   });
   it("ignores unknown statuses and types", () => {
     const f = parseMarketplaceFilters(new URLSearchParams("status=bogus&taskType=nope"));

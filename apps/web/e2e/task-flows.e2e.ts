@@ -27,7 +27,22 @@ test("client creates and funds a task", async ({ page }) => {
 
   await page.goto("/tasks/new");
   await expect(page.getByRole("heading", { name: "Post a task" })).toBeVisible();
-  await page.getByRole("button", { name: "Create draft", exact: true }).click();
+  for (const next of ["Task type and specification", "Reward and deadline", "Review"]) {
+    await page.getByRole("button", { name: "Continue", exact: true }).click();
+    await expect(page.getByRole("heading", { name: next })).toBeVisible();
+  }
+  await page.getByRole("button", { name: "Save draft" }).click();
+  await expect(page).toHaveURL(/\/tasks\/new\?draft=[0-9a-f-]+$/);
+  // Reloading resumes the saved draft at its first step.
+  await page.reload();
+  await expect(page.getByRole("heading", { name: "Step 1 of 4: Basics" })).toBeVisible();
+  await page.getByLabel("Title").fill("Resumed and renamed");
+  for (const next of ["Task type and specification", "Reward and deadline", "Review"]) {
+    await page.getByRole("button", { name: "Continue", exact: true }).click();
+    await expect(page.getByRole("heading", { name: next })).toBeVisible();
+  }
+  await page.getByRole("button", { name: "Save and continue to funding" }).click();
+  await expect(page.getByRole("heading", { name: "Resumed and renamed" })).toBeVisible();
   await expect(page).toHaveURL(/\/tasks\/[0-9a-f-]+$/);
   await expect(statusBadge(page)).toHaveText("draft");
 

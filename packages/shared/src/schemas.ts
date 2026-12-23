@@ -347,6 +347,8 @@ export const taskListQuery = z
     maxReward: decimalAmount.optional(),
     mine: z.enum(["client", "agent"]).optional(),
     limit: z.coerce.number().int().min(1).max(100).default(50),
+    /** Asks for `{items, nextCursor}`; empty for the first page. */
+    cursor: z.string().max(2000).optional(),
   })
   .refine(
     (q) => !q.minReward || !q.maxReward || scaledDecimal(q.minReward) <= scaledDecimal(q.maxReward),
@@ -361,6 +363,19 @@ export const arbiterDecisionsQuery = z.object({
   arbiter: stellarAddress.optional(),
   limit: z.coerce.number().int().min(1).max(100).default(50),
 });
+
+const historyCursor = z.string().min(1).max(2000).optional();
+export const historyQuery = z.object({
+  /** Page size of every sub-list; without it (or a cursor) the lists are complete. */
+  limit: z.coerce.number().int().min(1).max(100).optional(),
+  eventsCursor: historyCursor,
+  chainOpsCursor: historyCursor,
+  submissionsCursor: historyCursor,
+  reviewsCursor: historyCursor,
+  disputesCursor: historyCursor,
+  agentRunsCursor: historyCursor,
+});
+export type HistoryQuery = z.infer<typeof historyQuery>;
 
 export const applyRequest = z.object({ message: z.string().trim().max(1000).default("") });
 

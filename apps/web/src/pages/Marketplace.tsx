@@ -1,3 +1,4 @@
+import { useState } from "react";
 import { Link, useSearchParams } from "react-router";
 import { api, type Task } from "../api.ts";
 import { Empty, ErrorBox, fmtDate, Loading, StatusBadge, useAsync } from "../components/ui.tsx";
@@ -25,7 +26,6 @@ const SORT_LABELS = {
 
 export interface MarketplaceFilters {
   q: string;
-  offset: number;
   /** Omitted for the default order (newest). */
   sort?: string;
   status: string[];
@@ -45,7 +45,6 @@ export function parseMarketplaceFilters(params: URLSearchParams): MarketplaceFil
   const sort = params.get("sort") ?? "";
   return {
     q: params.get("q") ?? "",
-    offset: Math.max(0, Number.parseInt(params.get("offset") ?? "0", 10) || 0),
     ...(sort !== "newest" && Object.hasOwn(SORT_LABELS, sort) ? { sort } : {}),
     status: status.length ? status : params.has("status") ? [] : ["open"],
     taskType: (MARKETPLACE_TYPES as readonly string[]).includes(taskType) ? taskType : "",
@@ -57,7 +56,6 @@ export function parseMarketplaceFilters(params: URLSearchParams): MarketplaceFil
 export function marketplaceQuery(f: MarketplaceFilters): URLSearchParams {
   const q = new URLSearchParams();
   if (f.q.trim()) q.set("q", f.q.trim());
-  if (f.offset > 0) q.set("offset", String(f.offset));
   if (f.status.length) for (const s of f.status) q.append("status", s);
   else q.set("status", "");
   if (f.taskType) q.set("taskType", f.taskType);
@@ -98,17 +96,45 @@ function SearchSnippet({ html }: { html: string }) {
   });
 }
 
+interface TaskPage {
+  items: Task[];
+  nextCursor: string | null;
+}
+
 export function Marketplace() {
   const [params, setParams] = useSearchParams();
   const filters = parseMarketplaceFilters(params);
   const query = marketplaceQuery(filters);
   if (!filters.status.length) query.delete("status");
-  const { data, error, loading } = useAsync(
-    () => api<Task[]>("GET", `/tasks?${query}`),
-    [query.toString()],
-  );
-  const update = (next: MarketplaceFilters) =>
-    setParams(marketplaceQuery({ ...next, offset: 0 }), { replace: true });
+  const queryKey = query.toString();
+  const loadPage = (cursor: string) =>
+    api<TaskPage>("GET", `/tasks?${queryKey}&cursor=${encodeURIComponent(cursor)}`);
+  const { data, error, loading } = useAsync(() => loadPage(""), [queryKey]);
+  // Pages after the first, kept only for the filters they were loaded with.
+  const [more, setMore] = useState<(TaskPage & { queryKey: string }) | null>(null);
+  const [loadingMore, setLoadingMore] = useState(false);
+  const [moreError, setMoreError] = useState<string | null>(null);
+  const extra = more?.queryKey === queryKey ? more : null;
+  const tasks = [...(data?.items ?? []), ...(extra?.items ?? [])];
+  const nextCursor = extra ? extra.nextCursor : data?.nextCursor;
+  const loadMore = async () => {
+    if (!nextCursor) return;
+    setLoadingMore(true);
+    setMoreError(null);
+    try {
+      const page = await loadPage(nextCursor);
+      setMore({
+        queryKey,
+        items: [...(extra?.items ?? []), ...page.items],
+        nextCursor: page.nextCursor,
+      });
+    } catch (e) {
+      setMoreError((e as Error).message);
+    } finally {
+      setLoadingMore(false);
+    }
+  };
+  const update = (next: MarketplaceFilters) => setParams(marketplaceQuery(next), { replace: true });
   const toggleStatus = (status: string, on: boolean) =>
     update({
       ...filters,
@@ -214,17 +240,17 @@ export function Marketplace() {
       </div>
       {loading && <Loading what="Loading tasks" />}
       {error && <ErrorBox message={error} />}
-      {data && data.length === 0 && <Empty>No tasks match these filters yet.</Empty>}
+      {data && tasks.length === 0 && <Empty>No tasks match these filters yet.</Empty>}
       {/* Live region announces result count on filter change. */}
       <p className="sr-only" role="status" aria-live="polite" aria-atomic="true">
         {loading
           ? "Loading tasks…"
           : data
-            ? `${data.length} task${data.length === 1 ? "" : "s"} match these filters`
+            ? `${tasks.length}${nextCursor ? " or more" : ""} task${tasks.length === 1 ? "" : "s"} match these filters`
             : ""}
       </p>
       <ul className="cards" aria-label="Tasks">
-        {data?.map((t) => (
+        {tasks.map((t) => (
           <li key={t.id} className="card">
             <div className="card-head">
               <Link to={`/tasks/${t.id}`}>{t.title}</Link>
@@ -266,6 +292,12 @@ export function Marketplace() {
           </li>
         ))}
       </ul>
+      {moreError && <ErrorBox message={moreError} />}
+      {nextCursor && !loading && (
+        <button type="button" className="ghost" onClick={loadMore} disabled={loadingMore}>
+          {loadingMore ? "Loading…" : "Load more"}
+        </button>
+      )}
     </section>
   );
 }

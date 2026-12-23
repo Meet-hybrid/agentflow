@@ -85,6 +85,22 @@ describe("ranked task search (#129)", () => {
     );
   });
 
+  it("pages search results by cursor in the same order as the full list", async () => {
+    const all = (await search("q=cobalt")).body.map((task: { id: string }) => task.id);
+    const seen: string[] = [];
+    let cursor = "";
+    do {
+      const page = await search(`q=cobalt&limit=1&cursor=${encodeURIComponent(cursor)}`);
+      expect(page.status).toBe(200);
+      expect(page.body.items[0].searchSnippet).toContain("<mark>");
+      seen.push(...page.body.items.map((task: { id: string }) => task.id));
+      cursor = page.body.nextCursor ?? "";
+    } while (cursor && seen.length < 20);
+    expect(seen).toEqual(all);
+    const listCursor = (await search("limit=1&cursor=")).body.nextCursor;
+    expect((await search(`q=cobalt&cursor=${encodeURIComponent(listCursor)}`)).status).toBe(400);
+  });
+
   it("ignores blank queries, protects drafts, and validates query bounds", async () => {
     const blank = await search("q=%20%20");
     expect(blank.status).toBe(200);
