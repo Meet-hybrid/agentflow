@@ -1,8 +1,8 @@
 import { describe, expect, it } from "vitest";
 import {
+  type CreateTaskDraft,
   createTaskDraftKey,
   parseCreateTaskDraft,
-  type CreateTaskDraft,
 } from "../src/createTaskDraft.ts";
 
 const draft: CreateTaskDraft = {
@@ -32,7 +32,9 @@ describe("create-task draft persistence", () => {
 
   it("rejects malformed, unsupported, or invalid stored drafts", () => {
     expect(parseCreateTaskDraft(JSON.stringify({ ...draft, version: 2 }))).toBeNull();
-    expect(parseCreateTaskDraft(JSON.stringify({ ...draft, metrics: [{ op: "drop" }] }))).toBeNull();
+    expect(
+      parseCreateTaskDraft(JSON.stringify({ ...draft, metrics: [{ op: "drop" }] })),
+    ).toBeNull();
     expect(() => parseCreateTaskDraft("{")).toThrow();
   });
 });

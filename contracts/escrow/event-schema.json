@@ -27,6 +27,13 @@
       }
     },
     {
+      "name": "deadline_extended",
+      "topics": ["event_name", "task_id"],
+      "payload": {
+        "new_deadline": "u64"
+      }
+    },
+    {
       "name": "rejected",
       "topics": ["event_name", "task_id"],
       "payload": {
@@ -46,6 +53,8 @@
       "payload": {
         "payee": "Address",
         "amount": "i128",
+        "fee_amount": "i128",
+        "treasury": "Option<Address>",
         "by_timeout": "bool"
       }
     },
@@ -54,7 +63,9 @@
       "topics": ["event_name", "task_id"],
       "payload": {
         "client": "Address",
-        "amount": "i128"
+        "amount": "i128",
+        "fee_amount": "i128",
+        "treasury": "Option<Address>"
       }
     },
     {
@@ -70,8 +81,28 @@
       "payload": {
         "payee_amount": "i128",
         "client_amount": "i128",
+        "fee_amount": "i128",
+        "treasury": "Option<Address>",
         "payee_bps": "u32",
         "by_timeout": "bool"
+      }
+    },
+    {
+      "name": "task_migrated",
+      "topics": ["event_name", "task_id"],
+      "payload": {
+        "from_version": "u32",
+        "to_version": "u32"
+      }
+    },
+    {
+      "name": "tasks_migrated",
+      "topics": ["event_name"],
+      "payload": {
+        "batch_size": "u32",
+        "migrated": "u32",
+        "skipped": "u32",
+        "to_version": "u32"
       }
     }
   ]

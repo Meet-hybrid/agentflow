@@ -1,6 +1,26 @@
-import type { Artifact, JsTestCase, TaskSpec } from "@agentflow/shared";
+import type {
+  Artifact,
+  DisputeCaseSubmission,
+  DisputeCaseView,
+  DisputeEvidenceLink,
+  JsTestCase,
+  TaskSpec,
+  TeamDetail,
+  TeamMemberView,
+  TeamRole,
+  TeamSummary,
+} from "@agentflow/shared";
 
-export type { Artifact };
+export type {
+  Artifact,
+  DisputeCaseSubmission,
+  DisputeCaseView,
+  DisputeEvidenceLink,
+  TeamDetail,
+  TeamMemberView,
+  TeamRole,
+  TeamSummary,
+};
 
 /** Fetch wrapper for the AgentFlow API. */
 const BASE = (import.meta.env.VITE_API_URL as string | undefined) ?? "http://127.0.0.1:8787";
@@ -67,10 +87,14 @@ export interface Task {
   deadline: string;
   constraints: { maxDurationSeconds: number };
   client: { id: string; address: string };
+  teamId?: string | null;
   assignedAgent: { id: string; name: string; payoutAddress: string } | null;
   rejections: number;
   reviewWindowSeconds: number | null;
   submittedAt: string | null;
+  isPrivate?: boolean;
+  latestRevision?: number | null;
+  revisionCount?: number;
   escrow: { contractId: string; network: string };
   createdAt: string;
   updatedAt: string;
@@ -242,6 +266,7 @@ export interface TaskTemplate {
   spec: TaskSpec;
   reward: { asset: string; amount: string };
   deadlineLengthSeconds: number;
+  variables: string[];
   createdAt: string;
   updatedAt: string;
 }
@@ -384,4 +409,165 @@ export function getAgentReputation(agentId: string, cursor?: string): Promise<Ag
   const params = new URLSearchParams({ limit: "10" });
   if (cursor) params.set("cursor", cursor);
   return api<AgentReputation>("GET", `/agents/${agentId}/reviews?${params.toString()}`);
+}
+
+export interface TaskInvitation {
+  id: string;
+  taskId: string;
+  agentAddress: string;
+  status: "pending" | "accepted" | "declined" | "revoked";
+  createdAt: string;
+  updatedAt: string;
+}
+
+export function listTaskInvitations(taskId: string): Promise<TaskInvitation[]> {
+  return api<TaskInvitation[]>("GET", `/tasks/${taskId}/invitations`);
+}
+
+export function createTaskInvitations(
+  taskId: string,
+  addresses: string[],
+): Promise<TaskInvitation[]> {
+  return api<TaskInvitation[]>("POST", `/tasks/${taskId}/invitations`, { addresses });
+}
+
+export function acceptTaskInvitation(taskId: string, inviteId: string): Promise<TaskInvitation> {
+  return api<TaskInvitation>("POST", `/tasks/${taskId}/invitations/${inviteId}/accept`);
+}
+
+export function declineTaskInvitation(taskId: string, inviteId: string): Promise<TaskInvitation> {
+  return api<TaskInvitation>("POST", `/tasks/${taskId}/invitations/${inviteId}/decline`);
+}
+
+export function revokeTaskInvitation(taskId: string, inviteId: string): Promise<TaskInvitation> {
+  return api<TaskInvitation>("POST", `/tasks/${taskId}/invitations/${inviteId}/revoke`);
+}
+
+export function updateTaskPrivacy(taskId: string, isPrivate: boolean): Promise<Task> {
+  return api<Task>("PATCH", `/tasks/${taskId}/privacy`, { isPrivate });
+}
+
+export interface SubmissionRevision {
+  id: string;
+  task_id: string;
+  agent_id: string;
+  attempt: number;
+  revision: number;
+  run_id?: string | null;
+  status: string;
+  output?:
+    | { columns: string[]; rows: string[][]; inputRows: number }
+    | { language: "javascript"; code: string };
+  output_sha256: string;
+  digest: string;
+  evidence?: { artifactSha256?: string[] };
+  verification: {
+    matches: boolean;
+    expectedOutputSha256?: string;
+    error?: string;
+    method: string;
+    passed?: number;
+    total?: number;
+    hiddenTestsPassed?: boolean;
+    failures?: { test: number; error?: string; actual?: unknown; expected?: unknown }[];
+  };
+  created_at: string;
+}
+
+export function listSubmissionRevisions(taskId: string): Promise<SubmissionRevision[]> {
+  return api<SubmissionRevision[]>("GET", `/tasks/${taskId}/submissions`);
+}
+
+export function getSubmissionRevision(
+  taskId: string,
+  revision: number,
+): Promise<SubmissionRevision> {
+  return api<SubmissionRevision>("GET", `/tasks/${taskId}/submissions/${revision}`);
+}
+
+export function getDisputeCase(taskId: string): Promise<DisputeCaseView> {
+  return api<DisputeCaseView>("GET", `/tasks/${taskId}/dispute-case`);
+}
+
+export function saveDisputeCase(
+  taskId: string,
+  body: DisputeCaseSubmission,
+): Promise<DisputeCaseView> {
+  return api<DisputeCaseView>("PUT", `/tasks/${taskId}/dispute-case`, body);
+}
+
+export interface TeamAgent {
+  id: string;
+  name: string;
+  description: string;
+  payout_address: string;
+  status: string;
+  team_id: string | null;
+  operator: string;
+  created_at: string;
+}
+
+export function listTeams(): Promise<TeamSummary[]> {
+  return api<TeamSummary[]>("GET", "/teams");
+}
+
+export function createTeam(body: { name: string; description?: string }): Promise<TeamDetail> {
+  return api<TeamDetail>("POST", "/teams", body);
+}
+
+export function getTeam(teamId: string): Promise<TeamDetail> {
+  return api<TeamDetail>("GET", `/teams/${teamId}`);
+}
+
+export function updateTeam(
+  teamId: string,
+  body: { name?: string; description?: string },
+): Promise<TeamDetail> {
+  return api<TeamDetail>("PATCH", `/teams/${teamId}`, body);
+}
+
+export function deleteTeam(teamId: string): Promise<{ deleted: boolean }> {
+  return api<{ deleted: boolean }>("DELETE", `/teams/${teamId}`);
+}
+
+export function addTeamMember(
+  teamId: string,
+  body: { address: string; role: TeamRole },
+): Promise<TeamMemberView[]> {
+  return api<TeamMemberView[]>("POST", `/teams/${teamId}/members`, body);
+}
+
+export function acceptTeamMembership(teamId: string): Promise<TeamDetail> {
+  return api<TeamDetail>("POST", `/teams/${teamId}/accept`, {});
+}
+
+export function updateTeamMemberRole(
+  teamId: string,
+  userId: string,
+  role: TeamRole,
+): Promise<TeamMemberView[]> {
+  return api<TeamMemberView[]>("PATCH", `/teams/${teamId}/members/${userId}`, { role });
+}
+
+export function removeTeamMember(teamId: string, userId: string): Promise<{ removed: boolean }> {
+  return api<{ removed: boolean }>("DELETE", `/teams/${teamId}/members/${userId}`);
+}
+
+export function leaveTeam(teamId: string): Promise<{ removed: boolean }> {
+  return api<{ removed: boolean }>("DELETE", `/teams/${teamId}/members/me`);
+}
+
+export function transferTeamOwnership(
+  teamId: string,
+  body: { userId?: string; address?: string },
+): Promise<TeamDetail> {
+  return api<TeamDetail>("POST", `/teams/${teamId}/transfer`, body);
+}
+
+export function listTeamTasks(teamId: string): Promise<Task[]> {
+  return api<Task[]>("GET", `/teams/${teamId}/tasks`);
+}
+
+export function listTeamAgents(teamId: string): Promise<TeamAgent[]> {
+  return api<TeamAgent[]>("GET", `/teams/${teamId}/agents`);
 }

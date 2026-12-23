@@ -34,6 +34,7 @@ import type { Principal } from "../auth.ts";
 import type { Config } from "../config.ts";
 import { type Db, isUniqueViolation, type Tx, withTx } from "../db/pool.ts";
 import { ApiError, badRequest, conflict, forbidden, notFound, unavailable } from "../errors.ts";
+import { metrics, withSpan } from "./metrics.ts";
 import { getTask, lockTask, notify, recordEvent, roleOn, type TaskRow } from "./tasks.ts";
 
 /** What the API needs from the network; implemented by EscrowClient. */
@@ -173,7 +174,22 @@ async function plan(
         call: { fn: "submit", taskId, evidence: sub.digest },
       });
     }
-    case "approve":
+    case "approve": {
+      const { rows: latest } = await tx.query<{ id: string }>(
+        "select id from submissions where task_id = $1 order by revision desc limit 1",
+        [task.id],
+      );
+      if (req.submissionId && latest[0]?.id !== req.submissionId) {
+        throw conflict("INVALID_STATE", "only the latest submission revision can be approved");
+      }
+      return {
+        action,
+        role,
+        signer: clientAddress,
+        params: latest[0] ? { submissionId: latest[0].id } : {},
+        call: { fn: req.action, taskId },
+      };
+    }
     case "reject":
     case "refund":
       return {
@@ -189,11 +205,25 @@ async function plan(
     case "dispute": {
       const by = role === "client" ? clientAddress : payee;
       if (!by) throw conflict("INVALID_STATE", "task has no payee");
+      const { rows: latest } = await tx.query<{ id: string }>(
+        "select id from submissions where task_id = $1 order by revision desc limit 1",
+        [task.id],
+      );
+      if (req.submissionId && latest[0]?.id !== req.submissionId) {
+        throw conflict(
+          "INVALID_STATE",
+          "only the latest submission revision can be used for a dispute",
+        );
+      }
       return {
         action,
         role,
         signer: by,
-        params: { reason: req.reason, arbiter: config.ARBITER_ADDRESS },
+        params: {
+          reason: req.reason,
+          arbiter: config.ARBITER_ADDRESS,
+          ...(latest[0] ? { submissionId: latest[0].id } : {}),
+        },
         call: { fn: "dispute", taskId, by },
       };
     }
@@ -351,6 +381,7 @@ export async function submitSigned(
   who: Principal,
   opId: string,
   signedXdr: string,
+  log?: Parameters<typeof withSpan>[0],
 ) {
   const op = await withTx(db, async (tx) => {
     const { rows } = await tx.query<ChainOpRow>(
@@ -421,9 +452,10 @@ export async function submitSigned(
 
   if (!op) throw conflict("TX_EXPIRED", "the prepared transaction expired; prepare it again");
   if (op.status === "submitted") {
-    const sent = await chain
-      .send(signedXdr)
-      .catch((e: unknown) => ({ status: "UNKNOWN", error: String(e) }));
+    const send = () =>
+      chain.send(signedXdr).catch((e: unknown) => ({ status: "UNKNOWN", error: String(e) }));
+    const sent = await (log ? withSpan(log, "task.broadcast", send, op.task_id) : send());
+    metrics.txSubmissions.inc({ outcome: sent.status.toLowerCase() });
     if (sent.status === "ERROR") {
       // Rejected before inclusion: it can never succeed.
       await finishOp(db, chain, op.id, {
@@ -464,7 +496,10 @@ export async function pollOp(
     outcome = await chain.outcome(op.tx_hash);
   } catch (e) {
     // Network trouble: try again later; never guess a final state.
-    log?.warn({ opId: op.id, txHash: op.tx_hash, err: String(e) }, "outcome check failed");
+    log?.warn(
+      { traceId: op.task_id, opId: op.id, txHash: op.tx_hash, err: String(e) },
+      "outcome check failed",
+    );
     return false;
   }
   if (outcome.status === "success") {
@@ -489,7 +524,10 @@ export async function pollOp(
     await chain
       .send(op.signed_xdr)
       .catch((e: unknown) =>
-        log?.warn({ opId: op.id, txHash: op.tx_hash, err: String(e) }, "resend failed"),
+        log?.warn(
+          { traceId: op.task_id, opId: op.id, txHash: op.tx_hash, err: String(e) },
+          "resend failed",
+        ),
       );
   }
   return false;
@@ -529,11 +567,15 @@ async function finishOp(
       actor: { type: "chain" },
       action: `${op.action}_${result.status}`,
       from: task.status,
+      to: result.status === "confirmed" ? task.status : op.from_status,
       detail: { opId: op.id, txHash: op.tx_hash, ledger: result.ledger, error: result.error },
     });
     return task.id;
   });
-  if (taskId) await syncTask(db, chain, taskId);
+  if (taskId) {
+    metrics.txSubmissions.inc({ outcome: result.status });
+    await syncTask(db, chain, taskId);
+  }
   return taskId !== null;
 }
 

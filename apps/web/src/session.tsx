@@ -4,7 +4,13 @@ import { connectWallet, signXdr } from "./wallet.ts";
 
 interface Me {
   user: { id: string; address: string; isArbiter: boolean };
-  agents: { id: string; name: string; payout_address: string; status: string }[];
+  agents: {
+    id: string;
+    name: string;
+    payout_address: string;
+    status: string;
+    team_id?: string | null;
+  }[];
 }
 
 interface Session {

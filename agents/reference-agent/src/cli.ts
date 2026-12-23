@@ -19,19 +19,30 @@
  *                              (see agent.config.example.json; validated at
  *                              start-up, a bad config stops the agent)
  *   AGENT_POLL_SECONDS         poll interval for `run` (default 15)
+ *   AGENT_CONCURRENCY          max tasks running at the same time (default 1)
+ *   AGENT_SHUTDOWN_TIMEOUT_MS  how long to wait for in-flight tasks on shutdown
+ *                              (default 30000 ms)
  *   AGENT_STATE_DIR            local state directory (default ./.agent-state)
  *   AGENT_MAX_FEE_STROOPS      highest fee the agent will sign (default 50000000 = 5 XLM)
  *   AGENT_CODE_MODEL           Claude model that writes js-function code (default claude-opus-5-5)
  *   ANTHROPIC_API_KEY          credentials for that model (or a profile from `ant auth login`)
+ *   AGENT_CONTAINER_SANDBOX    comma-separated task types to run in the optional rootless
+ *                              container sandbox (default: none; the process sandbox is used)
+ *   AGENT_CONTAINER_RUNTIME    container runtime command (default podman)
+ *   AGENT_CONTAINER_IMAGE      container image (default node:22-alpine)
+ *   AGENT_CONTAINER_CPUS       CPU limit in cores (default 1)
+ *   AGENT_CONTAINER_MEMORY_MB  memory limit in MiB (default 256)
  *
  * The agent only takes the task types it is registered for: add the
  * js-function capability to the agent to let it take code tasks.
  */
+import { createInterface } from "node:readline/promises";
 import { cliSigner, keypairSigner, resolveSecret, type Signer } from "@agentflow/stellar";
 import { ReferenceAgent } from "./agent.ts";
 import { ClaudeCodeWriter } from "./executors/claude-writer.ts";
-import { createExecutors } from "./executors/index.ts";
+import { type CreateExecutorsOptions, createExecutors } from "./executors/index.ts";
 import { loadTaskRulesFile, type TaskRules } from "./task-rules.ts";
+import type { UnsafeTransactionApprover } from "./transaction-policy.ts";
 
 function payoutSigner(): Signer {
   const alias = process.env.AGENT_PAYOUT_STELLAR_KEY;
@@ -44,6 +55,45 @@ function payoutSigner(): Signer {
   }
   return keypairSigner(secret);
 }
+
+/** Parses a positive integer from a string; returns undefined if blank or invalid. */
+function parsePositiveInt(value: string | undefined, name: string): number | undefined {
+  if (!value) return undefined;
+  const n = Number(value);
+  if (!Number.isInteger(n) || n < 1) {
+    throw new RangeError(`${name} must be a positive integer, got "${value}"`);
+  }
+  return n;
+}
+
+const approveUnsafeTransaction: UnsafeTransactionApprover | undefined =
+  process.stdin.isTTY && process.stdout.isTTY
+    ? async ({ taskId, invocation, reasons }) => {
+        console.error("\nTransaction inspection found a policy mismatch.");
+        console.error(`Task: ${taskId}`);
+        console.error(`Contract: ${invocation.contractId}`);
+        console.error(`Function: ${invocation.fn}`);
+        console.error(`Source: ${invocation.source}`);
+        console.error(`Fee: ${invocation.fee} stroops`);
+        console.error(
+          `Arguments: ${invocation.args
+            .map(
+              (arg, index) =>
+                `${invocation.argumentNames[index] ?? `argument ${index + 1}`}: ${JSON.stringify(arg)}`,
+            )
+            .join("; ")}`,
+        );
+        for (const reason of reasons) console.error(`- ${reason}`);
+        const prompt = createInterface({ input: process.stdin, output: process.stdout });
+        try {
+          return (
+            (await prompt.question('Type "SIGN" to explicitly override this block: ')) === "SIGN"
+          );
+        } finally {
+          prompt.close();
+        }
+      }
+    : undefined;
 
 const command = process.argv[2] ?? "run";
 const key = process.env.AGENTFLOW_AGENT_KEY;
@@ -64,6 +114,35 @@ if (process.env.AGENT_CONFIG_FILE) {
   }
 }
 
+let concurrency: number | undefined;
+try {
+  concurrency = parsePositiveInt(process.env.AGENT_CONCURRENCY, "AGENT_CONCURRENCY");
+} catch (e) {
+  console.error(e instanceof Error ? e.message : String(e));
+  process.exit(2);
+}
+
+let shutdownTimeoutMs: number | undefined;
+try {
+  shutdownTimeoutMs = parsePositiveInt(
+    process.env.AGENT_SHUTDOWN_TIMEOUT_MS,
+    "AGENT_SHUTDOWN_TIMEOUT_MS",
+  );
+} catch (e) {
+  console.error(e instanceof Error ? e.message : String(e));
+  process.exit(2);
+}
+
+const containerTaskTypes = (process.env.AGENT_CONTAINER_SANDBOX ?? "")
+  .split(",")
+  .map((s) => s.trim())
+  .filter(Boolean);
+const sandbox: CreateExecutorsOptions["sandbox"] = containerTaskTypes.length
+  ? Object.fromEntries(
+      containerTaskTypes.map((taskType) => [taskType, { mode: "container" as const }]),
+    )
+  : undefined;
+
 const agent = new ReferenceAgent({
   apiUrl: process.env.AGENTFLOW_API_URL ?? "http://127.0.0.1:8787",
   apiKey: key,
@@ -73,8 +152,12 @@ const agent = new ReferenceAgent({
   stateDir: process.env.AGENT_STATE_DIR ?? ".agent-state",
   maxExecutionAttempts: 3,
   maxFeeStroops: BigInt(process.env.AGENT_MAX_FEE_STROOPS ?? "50000000"),
+  approveUnsafeTransaction,
+  concurrency,
+  shutdownTimeoutMs,
   executors: createExecutors({
     writer: new ClaudeCodeWriter({ model: process.env.AGENT_CODE_MODEL || undefined }),
+    sandbox,
   }),
 });
 await agent.init();
