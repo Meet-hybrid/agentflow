@@ -179,6 +179,7 @@ export const taskBasicsSchema = createTaskFields.pick({
   title: true,
   description: true,
   acceptanceCriteria: true,
+  category: true,
 });
 export const taskRewardDeadlineSchema = createTaskFields.pick({ reward: true, deadline: true });
 /** Visibility, invitations and team have their own routes. */
@@ -348,12 +349,19 @@ const sortFilter = z
   .transform((v) => (Array.isArray(v) ? v : v.split(",")).map((x) => x.trim()).filter(Boolean))
   .pipe(z.array(z.enum(TASK_SORTS)).min(1).max(TASK_SORTS.length));
 
-/** One category, or several (comma-separated or repeated); custom names are allowed. */
+/** One category, a comma-separated list, or repeated `category` parameters. */
 const categoryFilter = z
   .union([z.string(), z.array(z.string())])
-  .transform((v) => (Array.isArray(v) ? v : v.split(",")).map((x) => x.trim()).filter(Boolean))
-  .pipe(z.array(taskCategorySchema).min(1).max(50))
-  .optional();
+  .optional()
+  .transform((v) => {
+    const raw = v === undefined ? [] : Array.isArray(v) ? v : [v];
+    return raw
+      .flatMap((s) => s.split(","))
+      .map((s) => s.trim())
+      .filter(Boolean);
+  })
+  .pipe(z.array(taskCategorySchema).max(20))
+  .transform((v) => (v.length ? v : undefined));
 
 export const taskListQuery = z
   .object({

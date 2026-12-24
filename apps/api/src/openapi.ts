@@ -131,7 +131,7 @@ const routes: [string, string, string, Auth, z.ZodType?, QueryParam[]?][] = [
   [
     "get",
     "/tasks",
-    "Browse tasks (filters: q, offset, status, taskType, asset, minReward, maxReward, mine, limit, sort); hidden tests are never included",
+    "Browse tasks (filters: q, offset, category, status, taskType, asset, minReward, maxReward, mine, limit, sort); hidden tests are never included",
     "none",
     undefined,
     [

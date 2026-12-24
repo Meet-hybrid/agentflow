@@ -197,6 +197,7 @@ describe("loading a template into the form (#92)", () => {
       title: "Create a report",
       description: "Summarize records.",
       acceptanceCriteria: "Output is accurate.",
+      category: "data",
       spec: {
         type: "csv-aggregate" as const,
         version: 1 as const,
@@ -211,6 +212,8 @@ describe("loading a template into the form (#92)", () => {
     it("validates the ordered basics, specification, and reward steps", () => {
       expect(TASK_CREATION_STEPS).toHaveLength(4);
       expect(validateCreationStep(0, { ...values, title: "" }, now)).toHaveLength(1);
+      expect(validateCreationStep(0, { ...values, category: "" }, now)).toHaveLength(1);
+      expect(validateCreationStep(0, { ...values, category: "x".repeat(51) }, now)).toHaveLength(1);
       expect(validateCreationStep(0, values, now)).toEqual([]);
       expect(validateCreationStep(1, values, now)).toEqual([]);
       expect(validateCreationStep(2, values, now)).toEqual([]);

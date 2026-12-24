@@ -116,7 +116,7 @@ describe("task filters (#86)", () => {
     const res = await call(h, "GET", "/openapi.json");
     const names = res.body.paths["/tasks"].get.parameters.map((p: { name: string }) => p.name);
     expect(names).toEqual(
-      expect.arrayContaining(["sort", "status", "taskType", "minReward", "maxReward"]),
+      expect.arrayContaining(["sort", "status", "taskType", "category", "minReward", "maxReward"]),
     );
   });
 });

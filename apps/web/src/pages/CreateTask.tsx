@@ -13,6 +13,7 @@ import {
   parseCsv,
   runCsvAggregate,
   substituteTaskTemplate,
+  TASK_CATEGORIES,
   taskBasicsSchema,
   taskRewardDeadlineSchema,
   taskSpecSchema,
@@ -269,6 +270,7 @@ export function validateCreationStep(
     title: string;
     description: string;
     acceptanceCriteria: string;
+    category: string;
     spec: unknown;
     reward: { asset: string; amount: string };
     deadline: string;
@@ -281,6 +283,7 @@ export function validateCreationStep(
           title: values.title,
           description: values.description,
           acceptanceCriteria: values.acceptanceCriteria,
+          category: values.category,
         })
       : step === 1
         ? taskSpecSchema.safeParse(values.spec)
@@ -423,6 +426,7 @@ export function CreateTask() {
     title?: string;
     description?: string;
     criteria?: string;
+    category?: string;
     csv?: string;
     decimals?: string;
     amount?: string;
@@ -431,6 +435,7 @@ export function CreateTask() {
   const titleRef = useRef<HTMLInputElement>(null);
   const descriptionRef = useRef<HTMLTextAreaElement>(null);
   const criteriaRef = useRef<HTMLTextAreaElement>(null);
+  const categoryRef = useRef<HTMLInputElement>(null);
   const csvRef = useRef<HTMLTextAreaElement>(null);
   const decimalsRef = useRef<HTMLInputElement>(null);
   const amountRef = useRef<HTMLInputElement>(null);
@@ -439,6 +444,8 @@ export function CreateTask() {
   const titleId = `${uid}-title`;
   const descriptionId = `${uid}-description`;
   const criteriaId = `${uid}-criteria`;
+  const categoryId = `${uid}-category`;
+  const categoryListId = `${uid}-task-categories`;
   const taskTypeId = `${uid}-task-type`;
   const csvId = `${uid}-csv`;
   const csvFileId = `${uid}-csv-file`;
@@ -450,6 +457,7 @@ export function CreateTask() {
   const titleErrorId = `${uid}-title-error`;
   const descriptionErrorId = `${uid}-description-error`;
   const criteriaErrorId = `${uid}-criteria-error`;
+  const categoryErrorId = `${uid}-category-error`;
   const csvErrorId = `${uid}-csv-error`;
   const decimalsErrorId = `${uid}-decimals-error`;
   const amountErrorId = `${uid}-amount-error`;
@@ -794,6 +802,7 @@ export function CreateTask() {
         title,
         description,
         acceptanceCriteria: criteria,
+        category,
         spec: templateSpec,
         reward: { asset, amount },
         deadlineLengthSeconds: length,
@@ -827,6 +836,8 @@ export function CreateTask() {
       if (!criteria.trim()) errs.criteria = "Enter acceptance criteria.";
       else if (criteria.length > 4000)
         errs.criteria = "Acceptance criteria is limited to 4000 characters.";
+      if (!category.trim()) errs.category = "Enter a category.";
+      else if (category.trim().length > 50) errs.category = "Category is limited to 50 characters.";
     }
     if (step === 1 && taskType === "csv-aggregate") {
       if (!csv.trim()) errs.csv = "Enter CSV data with a header row.";
@@ -844,6 +855,7 @@ export function CreateTask() {
       [errs.title, titleRef.current],
       [errs.description, descriptionRef.current],
       [errs.criteria, criteriaRef.current],
+      [errs.category, categoryRef.current],
       [errs.csv, csvRef.current],
       [errs.decimals, decimalsRef.current],
       [errs.amount, amountRef.current],
@@ -866,6 +878,7 @@ export function CreateTask() {
       title,
       description,
       acceptanceCriteria: criteria,
+      category,
       spec: taskType === "js-function" && jsBuild.ok ? jsBuild.value.spec : spec,
       reward: { asset, amount: amount.trim() },
       deadline,
@@ -1140,6 +1153,31 @@ export function CreateTask() {
                 aria-describedby={fieldErrors.criteria ? criteriaErrorId : undefined}
               />
               <FieldError id={criteriaErrorId}>{fieldErrors.criteria}</FieldError>
+            </div>
+            <div className="field">
+              <label htmlFor={categoryId}>Category</label>
+              <input
+                id={categoryId}
+                ref={categoryRef}
+                list={categoryListId}
+                value={category}
+                onChange={(e) => {
+                  setCategory(e.target.value);
+                  clearFieldError("category");
+                }}
+                required
+                maxLength={50}
+                placeholder={DEFAULT_TASK_CATEGORY}
+                aria-required="true"
+                aria-invalid={fieldErrors.category ? true : undefined}
+                aria-describedby={fieldErrors.category ? categoryErrorId : undefined}
+              />
+              <datalist id={categoryListId}>
+                {TASK_CATEGORIES.map((c) => (
+                  <option key={c} value={c} />
+                ))}
+              </datalist>
+              <FieldError id={categoryErrorId}>{fieldErrors.category}</FieldError>
             </div>
             {draftId ? (
               <p className="muted">
