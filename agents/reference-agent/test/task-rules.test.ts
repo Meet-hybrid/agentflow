@@ -151,6 +151,24 @@ describe("task rules: config validation", () => {
     expect(() => parseTaskRules({ maxInputSizeBytes: -1 })).toThrow(/maxInputSizeBytes/);
   });
 
+  it("validates default and per-task tool spending caps", () => {
+    const cap = { asset: `C${"A".repeat(55)}`, amount: "0.05" };
+    expect(
+      parseTaskRules({
+        defaultToolSpendingCap: cap,
+        toolSpendingCapPerTask: {
+          "00000000-0000-4000-8000-000000000001": { ...cap, amount: "0.1" },
+        },
+      }),
+    ).toMatchObject({ defaultToolSpendingCap: cap });
+    expect(() =>
+      parseTaskRules({ defaultToolSpendingCap: { ...cap, amount: "0.00000001" } }),
+    ).toThrow(/defaultToolSpendingCap.amount/);
+    expect(() => parseTaskRules({ toolSpendingCapPerTask: { invalid: cap } })).toThrow(
+      /toolSpendingCapPerTask/,
+    );
+  });
+
   it("loads a config file, and stops on a missing or malformed one", async () => {
     const dir = await mkdtemp(join(tmpdir(), "agentflow-rules-"));
     const good = join(dir, "agent.config.json");
