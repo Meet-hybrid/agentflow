@@ -28,7 +28,10 @@ pnpm --filter @agentflow/api run migrate
 ## 3. Contract Verification / Build
 
 Verify the deployed contract WASM matches the checked-in `deployments/testnet.json`
-hash (or deploy and update `deployments/testnet.json` if contract code changed):
+hash. The contract on `main` may be ahead of the deployed one: CI rebuilds the
+commit recorded as `sourceCommit`, not the current source. Before relying on a new
+contract feature, redeploy from `main` with `scripts/deploy-testnet.sh`, which records
+the new contract, hash and commit, then commit `deployments/testnet.json`:
 
 ```bash
 cd contracts

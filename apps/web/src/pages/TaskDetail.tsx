@@ -10,7 +10,7 @@ import {
   type JsTestCase,
 } from "@agentflow/shared";
 import { useCallback, useEffect, useId, useRef, useState } from "react";
-import { Link, useParams } from "react-router";
+import { Link, useLocation, useParams } from "react-router";
 import {
   type Artifact,
   type ArtifactLimits,
@@ -32,6 +32,7 @@ import {
   postTaskMessage,
   replyTaskReview,
   revokeTaskInvitation,
+  type SpendingProjection,
   saveDisputeCase,
   type Task,
   type TaskInvitation,
@@ -129,8 +130,26 @@ interface Application {
   status: string;
 }
 
+export function fundingActionDisabled(
+  busy: boolean,
+  loading: boolean,
+  error: string | null,
+  projection: SpendingProjection | null,
+) {
+  return busy || loading || error !== null || projection?.allowed === false || projection === null;
+}
+
 export function TaskDetail() {
   const { id = "" } = useParams();
+  const location = useLocation();
+  const routeState: unknown = location.state;
+  const taskDraftWarning =
+    routeState !== null &&
+    typeof routeState === "object" &&
+    "taskDraftWarning" in routeState &&
+    typeof routeState.taskDraftWarning === "string"
+      ? routeState.taskDraftWarning
+      : null;
   const { config, me } = useSession();
   const history = useAsync(() => api<History>("GET", `/tasks/${id}/history`), [id, me?.user.id]);
   const status = history.data?.task.status;
@@ -190,6 +209,11 @@ export function TaskDetail() {
         {statusAnnouncement}
       </p>
       {history.error && <ErrorBox message={history.error} autoFocus={false} />}
+      {taskDraftWarning && (
+        <p className="notice" role="status">
+          {taskDraftWarning}
+        </p>
+      )}
       <header className="task-head">
         <div>
           <h1>
@@ -308,10 +332,10 @@ export function TaskDetail() {
         </aside>
       </section>
 
-      {me && role && (
+      {me && (role || (task.status === "open" && me.agents.length > 0)) && (
         <Actions
           task={task}
-          role={role}
+          role={role ?? "agent"}
           history={history.data}
           reload={history.reload}
           network={network}
@@ -414,14 +438,30 @@ function Actions({
   const [reason, setReason] = useState("");
   const [reasonError, setReasonError] = useState<string | null>(null);
   const [bps, setBps] = useState(5000);
+  const [applicationError, setApplicationError] = useState<string | null>(null);
   const reasonRef = useRef<HTMLTextAreaElement>(null);
   const rulingRef = useRef<HTMLTextAreaElement>(null);
+  const [newDeadline, setNewDeadline] = useState(() => {
+    const d = new Date(new Date(task.deadline).getTime() + 86_400_000);
+    d.setSeconds(0, 0);
+    return new Date(d.getTime() - d.getTimezoneOffset() * 60_000).toISOString().slice(0, 16);
+  });
   const apps = useAsync(
     () =>
-      role === "client" && task.status === "open"
+      task.status === "open" && (role === "client" || role === "agent")
         ? api<Application[]>("GET", `/tasks/${task.id}/applications`)
         : Promise.resolve([]),
     [task.id, task.status, role],
+  );
+  const fundingProjection = useAsync(
+    () =>
+      role === "client" && task.status === "draft"
+        ? api<SpendingProjection>(
+            "GET",
+            `/spending-caps/projection?asset=${encodeURIComponent(task.reward.asset)}&amount=${encodeURIComponent(task.reward.amount)}`,
+          )
+        : Promise.resolve(null),
+    [task.id, task.status, role, task.reward.asset, task.reward.amount],
   );
   const pastDeadline = Date.now() > new Date(task.deadline).getTime();
   const s = task.status;
@@ -457,19 +497,44 @@ function Actions({
         )}
 
       {role === "client" && s === "draft" && (
-        <div className="btns">
-          <button type="button" onClick={() => op.run({ action: "fund" })} disabled={op.busy}>
-            Fund escrow ({task.reward.amount} {task.reward.asset})
-          </button>
-          <button
-            type="button"
-            className="ghost"
-            onClick={() => api("POST", `/tasks/${task.id}/cancel`).then(reload)}
-            disabled={op.busy}
-          >
-            Cancel draft
-          </button>
-        </div>
+        <>
+          {fundingProjection.loading && <Loading what="Checking spending caps" />}
+          {fundingProjection.error && <ErrorBox message={fundingProjection.error} />}
+          {fundingProjection.data && (
+            <ul className="list">
+              {fundingProjection.data.periods.map((period) => (
+                <li key={period.period}>
+                  {period.period}: projected {period.projected}
+                  {period.cap === null
+                    ? " (no cap)"
+                    : ` of ${period.cap}; ${period.allowed ? "within cap" : "over cap"}`}
+                </li>
+              ))}
+            </ul>
+          )}
+          <div className="btns">
+            <button
+              type="button"
+              onClick={() => op.run({ action: "fund" })}
+              disabled={fundingActionDisabled(
+                op.busy,
+                fundingProjection.loading,
+                fundingProjection.error,
+                fundingProjection.data,
+              )}
+            >
+              Fund escrow ({task.reward.amount} {task.reward.asset})
+            </button>
+            <button
+              type="button"
+              className="ghost"
+              onClick={() => api("POST", `/tasks/${task.id}/cancel`).then(reload)}
+              disabled={op.busy}
+            >
+              Cancel draft
+            </button>
+          </div>
+        </>
       )}
 
       {role === "client" && s === "open" && (
@@ -506,6 +571,46 @@ function Actions({
           >
             Cancel and refund
           </button>
+        </>
+      )}
+
+      {role === "agent" && s === "open" && (
+        <>
+          <h3>Your applications</h3>
+          {apps.loading && <Loading what="Loading applications" />}
+          {apps.error && <ErrorBox message={apps.error} />}
+          {apps.data?.length === 0 && <Empty>You have not applied to this task.</Empty>}
+          <ul className="list">
+            {apps.data?.map((application) => (
+              <li key={application.id}>
+                <div>
+                  <strong>{application.agent_name}</strong>
+                  <p className="muted">{application.message || application.agent_description}</p>
+                  <p className="muted">Status: {application.status}</p>
+                </div>
+                {application.status === "pending" && (
+                  <button
+                    type="button"
+                    className="ghost"
+                    disabled={op.busy}
+                    onClick={async () => {
+                      if (!window.confirm("Withdraw this application?")) return;
+                      setApplicationError(null);
+                      try {
+                        await api("DELETE", `/tasks/${task.id}/applications/${application.id}`);
+                        await Promise.all([apps.reload(), reload()]);
+                      } catch (error) {
+                        setApplicationError((error as Error).message);
+                      }
+                    }}
+                  >
+                    Withdraw application
+                  </button>
+                )}
+              </li>
+            ))}
+          </ul>
+          {applicationError && <ErrorBox message={applicationError} />}
         </>
       )}
 
@@ -582,6 +687,36 @@ function Actions({
                 Open dispute
               </button>
             </div>
+          </div>
+        )}
+
+      {role === "client" &&
+        ["open", "assigned", "in_progress", "rejected", "submitted", "under_review"].includes(
+          s,
+        ) && (
+          <div className="reasoned">
+            <label>
+              New submission deadline
+              <input
+                type="datetime-local"
+                value={newDeadline}
+                onChange={(e) => setNewDeadline(e.target.value)}
+                required
+              />
+            </label>
+            <button
+              type="button"
+              className="ghost"
+              onClick={() =>
+                op.run({
+                  action: "extend_deadline",
+                  newDeadline: new Date(newDeadline).toISOString(),
+                })
+              }
+              disabled={op.busy}
+            >
+              Extend deadline
+            </button>
           </div>
         )}
 

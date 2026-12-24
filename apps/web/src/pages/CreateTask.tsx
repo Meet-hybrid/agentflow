@@ -1,5 +1,6 @@
 import {
   CSV_AGGREGATE,
+  createTaskRequest,
   DEFAULT_TASK_CATEGORY,
   JS_FUNCTION,
   type JsFunctionSpec,
@@ -12,11 +13,19 @@ import {
   parseCsv,
   runCsvAggregate,
   substituteTaskTemplate,
+  taskBasicsSchema,
+  taskRewardDeadlineSchema,
+  taskSpecSchema,
 } from "@agentflow/shared";
-import { type FormEvent, useEffect, useId, useMemo, useRef, useState } from "react";
-import { useNavigate } from "react-router";
+import { type FormEvent, useCallback, useEffect, useId, useMemo, useRef, useState } from "react";
+import { Link, useNavigate, useSearchParams } from "react-router";
 import { ApiError, api, type Task, type TaskTemplate } from "../api.ts";
 import { ErrorBox, FieldError } from "../components/ui.tsx";
+import {
+  type CreateTaskDraft,
+  createTaskDraftKey,
+  parseCreateTaskDraft,
+} from "../createTaskDraft.ts";
 import { useSession } from "../session.tsx";
 
 const OPS = ["count", "sum", "avg", "min", "max"] as const;
@@ -225,6 +234,76 @@ const JS_DEFAULTS = {
   criteria: "The function must pass the public tests and any hidden tests run by the platform.",
 };
 
+export const TASK_CREATION_STEPS = [
+  "Basics",
+  "Task type and specification",
+  "Reward and deadline",
+  "Review",
+] as const;
+
+export function draftEditorPath(id: string) {
+  return `/tasks/new?draft=${encodeURIComponent(id)}`;
+}
+
+export function draftResumePath(id: string) {
+  return `/tasks/${encodeURIComponent(id)}`;
+}
+
+export function fundingHandoffPath(id: string) {
+  return `/tasks/${encodeURIComponent(id)}`;
+}
+
+export function draftSaveTarget(id: string | null, updatedAt: string | null) {
+  return id
+    ? { method: "PATCH", path: draftResumePath(id), updatedAt }
+    : { method: "POST", path: "/tasks", updatedAt: null };
+}
+
+export function isStaleDraftConflict(error: unknown) {
+  return error instanceof ApiError && error.code === "DRAFT_STALE";
+}
+
+export function validateCreationStep(
+  step: number,
+  values: {
+    title: string;
+    description: string;
+    acceptanceCriteria: string;
+    spec: unknown;
+    reward: { asset: string; amount: string };
+    deadline: string;
+  },
+  now = Date.now(),
+) {
+  const result =
+    step === 0
+      ? taskBasicsSchema.safeParse({
+          title: values.title,
+          description: values.description,
+          acceptanceCriteria: values.acceptanceCriteria,
+        })
+      : step === 1
+        ? taskSpecSchema.safeParse(values.spec)
+        : step === 2
+          ? taskRewardDeadlineSchema.safeParse({
+              reward: values.reward,
+              deadline: Number.isNaN(new Date(values.deadline).getTime())
+                ? values.deadline
+                : new Date(values.deadline).toISOString(),
+            })
+          : null;
+  if (result && !result.success) {
+    return result.error.issues.map((issue) => `${issue.path.join(".")}: ${issue.message}`);
+  }
+  if (step === 2) {
+    const time = new Date(values.deadline).getTime();
+    if (time < now + 10 * 60_000 || time > now + 89 * 86_400_000) {
+      return ["Deadline must be at least 10 minutes away and within 89 days."];
+    }
+  }
+  return [];
+}
+
 function defaultDeadline() {
   const d = new Date(Date.now() + 3 * 86_400_000);
   d.setSeconds(0, 0);
@@ -242,6 +321,7 @@ export function templateToForm(
       title: t.title,
       description: t.description,
       acceptanceCriteria: t.acceptanceCriteria,
+      category: t.category,
       spec: t.spec,
       reward: t.reward,
     },
@@ -251,6 +331,7 @@ export function templateToForm(
     title: resolved.title,
     description: resolved.description,
     criteria: resolved.acceptanceCriteria,
+    category: resolved.category,
     taskType: resolved.spec.type,
     amount: resolved.reward.amount,
     asset: resolved.reward.asset,
@@ -276,24 +357,37 @@ export function templateToForm(
       decimals: resolved.spec.decimals,
     };
   }
-  return {
-    ...common,
-    functionName: resolved.spec.functionName,
-    prompt: resolved.spec.prompt,
-    publicTests: resolved.spec.tests.map((test, i) => ({
-      id: `p${i + 1}`,
-      args: JSON.stringify(test.args),
-      expected: JSON.stringify(test.expected),
-    })),
-  };
+  if (resolved.spec.type === "js-function") {
+    return {
+      ...common,
+      functionName: resolved.spec.functionName,
+      prompt: resolved.spec.prompt,
+      publicTests: resolved.spec.tests.map((test, i) => ({
+        id: `p${i + 1}`,
+        args: JSON.stringify(test.args),
+        expected: JSON.stringify(test.expected),
+      })),
+    };
+  }
+  return common;
 }
 
 export function CreateTask() {
   const { config, me } = useSession();
   const navigate = useNavigate();
+  const [searchParams, setSearchParams] = useSearchParams();
+  // The address names the draft being edited, so a reload or shared link resumes it.
+  const draftId = searchParams.get("draft");
+  const [savedDraft, setSavedDraft] = useState<{ id: string; updatedAt: string } | null>(null);
+  const serverDraft = savedDraft?.id === draftId ? savedDraft : null;
+  const [step, setStep] = useState(0);
+  const [staleDraft, setStaleDraft] = useState(false);
+  const stepHeadingRef = useRef<HTMLHeadingElement>(null);
   const uid = useId();
   const errorId = `${uid}-error`;
-  const [taskType, setTaskType] = useState<"csv-aggregate" | "js-function">("csv-aggregate");
+  const [taskType, setTaskType] = useState<"csv-aggregate" | "js-function" | "regex-extract">(
+    "csv-aggregate",
+  );
   const [title, setTitle] = useState(CSV_DEFAULTS.title);
   const [description, setDescription] = useState(CSV_DEFAULTS.description);
   const [criteria, setCriteria] = useState(CSV_DEFAULTS.criteria);
@@ -364,6 +458,108 @@ export function CreateTask() {
     setFieldErrors((prev) => ({ ...prev, [field]: undefined }));
   const [isPrivate, setIsPrivate] = useState(false);
   const [inviteInput, setInviteInput] = useState("");
+  const [loadedDraftKey, setLoadedDraftKey] = useState<string | null>(null);
+  // Autosave covers a form until its first save; after that the server holds the draft.
+  const draftKey = me && !draftId ? createTaskDraftKey(me.user.id) : null;
+  const browserDraft = useMemo<CreateTaskDraft>(
+    () => ({
+      version: 1,
+      taskType,
+      title,
+      description,
+      criteria,
+      category,
+      functionName,
+      prompt,
+      publicTests,
+      hiddenTests,
+      csv,
+      groupBy,
+      metrics,
+      decimals,
+      amount,
+      asset,
+      deadline,
+    }),
+    [
+      taskType,
+      title,
+      description,
+      criteria,
+      category,
+      functionName,
+      prompt,
+      publicTests,
+      hiddenTests,
+      csv,
+      groupBy,
+      metrics,
+      decimals,
+      amount,
+      asset,
+      deadline,
+    ],
+  );
+
+  useEffect(() => {
+    setLoadedDraftKey(null);
+    if (!draftKey) return;
+
+    let saved: string | null;
+    try {
+      saved = window.localStorage.getItem(draftKey);
+    } catch {
+      setError("Saved drafts are unavailable in this browser.");
+      return;
+    }
+
+    if (saved) {
+      let restored: CreateTaskDraft | null;
+      try {
+        restored = parseCreateTaskDraft(saved);
+      } catch {
+        setError("The saved task draft could not be read.");
+        return;
+      }
+      if (!restored) {
+        try {
+          window.localStorage.removeItem(draftKey);
+        } catch {
+          setError("The saved task draft is invalid and could not be cleared.");
+          return;
+        }
+        setNotice("An invalid saved draft was cleared; the form is ready for a new task.");
+      } else {
+        setTaskType(restored.taskType);
+        setTitle(restored.title);
+        setDescription(restored.description);
+        setCriteria(restored.criteria);
+        setCategory(restored.category ?? DEFAULT_TASK_CATEGORY);
+        setFunctionName(restored.functionName);
+        setPrompt(restored.prompt);
+        setPublicTests(restored.publicTests);
+        setHiddenTests(restored.hiddenTests);
+        setCsv(restored.csv);
+        setGroupBy(restored.groupBy);
+        setMetrics(restored.metrics);
+        setDecimals(restored.decimals);
+        setAmount(restored.amount);
+        setAsset(restored.asset);
+        setDeadline(restored.deadline);
+        setNotice("Restored your saved task draft from this browser.");
+      }
+    }
+    setLoadedDraftKey(draftKey);
+  }, [draftKey]);
+
+  useEffect(() => {
+    if (!draftKey || loadedDraftKey !== draftKey) return;
+    try {
+      window.localStorage.setItem(draftKey, JSON.stringify(browserDraft));
+    } catch {
+      setError("Could not save your task draft in this browser.");
+    }
+  }, [draftKey, loadedDraftKey, browserDraft]);
 
   const columns = useMemo(() => {
     try {
@@ -425,9 +621,102 @@ export function CreateTask() {
     };
   }, [me]);
 
-  if (!me) return <p>Connect your wallet to post a task.</p>;
+  const applyDraft = useCallback((task: Task) => {
+    if (!task.spec) throw new Error("The draft did not include its task specification.");
+    if (task.spec.type === "regex-extract")
+      throw new Error("regex-extract drafts can only be edited through the API.");
+    setTitle(task.title);
+    setDescription(task.description);
+    setCriteria(task.acceptanceCriteria);
+    setCategory(task.category);
+    setTaskType(task.spec.type);
+    setAmount(task.reward.amount);
+    setAsset(task.reward.asset);
+    const deadlineValue = new Date(task.deadline);
+    setDeadline(
+      new Date(deadlineValue.getTime() - deadlineValue.getTimezoneOffset() * 60_000)
+        .toISOString()
+        .slice(0, 16),
+    );
+    if (task.spec.type === "csv-aggregate") {
+      setCsv(task.spec.csv);
+      setGroupBy(task.spec.groupBy);
+      setMetrics(
+        task.spec.metrics.map((metric, index) => ({
+          id: `metric-${index}`,
+          column: metric.column,
+          op: metric.op,
+        })),
+      );
+      setDecimals(task.spec.decimals);
+      setHiddenTests([]);
+    } else {
+      setFunctionName(task.spec.functionName);
+      setPrompt(task.spec.prompt);
+      setPublicTests(
+        task.spec.tests.map((test, index) => ({
+          id: `public-${index}`,
+          args: JSON.stringify(test.args),
+          expected: JSON.stringify(test.expected),
+        })),
+      );
+      setHiddenTests(
+        (task.hiddenTests ?? []).map((test, index) => ({
+          id: `hidden-${index}`,
+          args: JSON.stringify(test.args),
+          expected: JSON.stringify(test.expected),
+        })),
+      );
+    }
+    setSavedDraft({ id: task.id, updatedAt: task.updatedAt });
+    setFieldErrors({});
+    setStaleDraft(false);
+    setError(null);
+  }, []);
 
-  const switchTaskType = (next: "csv-aggregate" | "js-function") => {
+  const userId = me?.user.id;
+  const draftLoaded = serverDraft !== null;
+  useEffect(() => {
+    if (!userId || !draftId || draftLoaded) return;
+    let active = true;
+    setError(null);
+    api<Task>("GET", draftResumePath(draftId))
+      .then((task) => {
+        if (!active) return;
+        if (task.status !== "draft") throw new Error("Only an unfunded draft can be resumed.");
+        applyDraft(task);
+        setStep(0);
+      })
+      .catch((err) => {
+        if (active) setError((err as Error).message);
+      });
+    return () => {
+      active = false;
+    };
+  }, [draftId, userId, draftLoaded, applyDraft]);
+
+  // Keyboard and screen-reader users land on the new step, not on a removed button.
+  const shownStep = useRef(step);
+  useEffect(() => {
+    if (shownStep.current === step) return;
+    shownStep.current = step;
+    stepHeadingRef.current?.focus();
+  }, [step]);
+
+  if (!me) return <p>Connect your wallet to post a task.</p>;
+  if (draftId && !serverDraft)
+    return (
+      <section>
+        <h1>Resume draft</h1>
+        {error ? (
+          <ErrorBox message={error} id={errorId} />
+        ) : (
+          <p role="status">Loading saved draft…</p>
+        )}
+      </section>
+    );
+
+  const switchTaskType = (next: "csv-aggregate" | "js-function" | "regex-extract") => {
     setTaskType(next);
     // Swap the example wording too, unless the client has edited it.
     const from = next === "js-function" ? CSV_DEFAULTS : JS_DEFAULTS;
@@ -446,6 +735,7 @@ export function CreateTask() {
       setTitle(f.title);
       setDescription(f.description);
       setCriteria(f.criteria);
+      setCategory(f.category);
       setCsv(f.csv);
       setGroupBy(f.groupBy);
       setMetrics(f.metrics.length ? f.metrics : metrics);
@@ -461,6 +751,7 @@ export function CreateTask() {
           .toISOString()
           .slice(0, 16),
       );
+      setStep(0);
       setError(null);
       setNotice(`Loaded template "${t.title}". Funding still happens through the normal flow.`);
     } catch (err) {
@@ -523,27 +814,31 @@ export function CreateTask() {
     setCsv(await file.text());
   };
 
-  const submit = async (e: FormEvent) => {
-    e.preventDefault();
+  /** Checks the current step; the first invalid field gets focus. */
+  const validateStep = () => {
     setError(null);
     const errs: typeof fieldErrors = {};
-    if (title.trim().length < 3) errs.title = "Enter a title of at least 3 characters.";
-    else if (title.trim().length > 120) errs.title = "Enter a title of at most 120 characters.";
-    if (!description.trim()) errs.description = "Enter a description.";
-    else if (description.length > 4000)
-      errs.description = "Description is limited to 4000 characters.";
-    if (!criteria.trim()) errs.criteria = "Enter acceptance criteria.";
-    else if (criteria.length > 4000)
-      errs.criteria = "Acceptance criteria is limited to 4000 characters.";
-    if (taskType === "csv-aggregate") {
+    if (step === 0) {
+      if (title.trim().length < 3) errs.title = "Enter a title of at least 3 characters.";
+      else if (title.trim().length > 120) errs.title = "Enter a title of at most 120 characters.";
+      if (!description.trim()) errs.description = "Enter a description.";
+      else if (description.length > 4000)
+        errs.description = "Description is limited to 4000 characters.";
+      if (!criteria.trim()) errs.criteria = "Enter acceptance criteria.";
+      else if (criteria.length > 4000)
+        errs.criteria = "Acceptance criteria is limited to 4000 characters.";
+    }
+    if (step === 1 && taskType === "csv-aggregate") {
       if (!csv.trim()) errs.csv = "Enter CSV data with a header row.";
       if (!Number.isInteger(decimals) || decimals < 0 || decimals > 8)
         errs.decimals = "Enter a whole number from 0 to 8.";
     }
-    if (!/^\d+(\.\d{1,7})?$/.test(amount.trim()))
-      errs.amount = "Enter a reward amount with up to 7 decimal places.";
-    if (!deadline) errs.deadline = "Choose a submission deadline.";
-    else if (!Number.isFinite(Date.parse(deadline))) errs.deadline = "Enter a valid deadline.";
+    if (step === 2) {
+      if (!/^\d+(\.\d{1,7})?$/.test(amount.trim()))
+        errs.amount = "Enter a reward amount with up to 7 decimal places.";
+      if (!deadline) errs.deadline = "Choose a submission deadline.";
+      else if (!Number.isFinite(Date.parse(deadline))) errs.deadline = "Enter a valid deadline.";
+    }
     setFieldErrors(errs);
     const firstInvalid: [string | undefined, HTMLElement | null][] = [
       [errs.title, titleRef.current],
@@ -557,55 +852,99 @@ export function CreateTask() {
     const first = firstInvalid.find(([message, node]) => message && node);
     if (first) {
       first[1]?.focus();
-      return;
+      return false;
     }
-    if (taskType === "csv-aggregate" && !preview.ok) {
-      setError(`Fix the CSV specification before submitting: ${preview.error}`);
-      return;
+    if (step === 1 && taskType === "csv-aggregate" && !preview.ok) {
+      setError(`Fix the CSV specification before continuing: ${preview.error}`);
+      return false;
     }
-    if (taskType === "js-function" && !jsBuild.ok) {
-      setError(`Fix the code task before submitting: ${jsBuild.error}`);
-      return;
+    if (step === 1 && taskType === "js-function" && !jsBuild.ok) {
+      setError(`Fix the code task before continuing: ${jsBuild.error}`);
+      return false;
     }
+    const problems = validateCreationStep(step, {
+      title,
+      description,
+      acceptanceCriteria: criteria,
+      spec: taskType === "js-function" && jsBuild.ok ? jsBuild.value.spec : spec,
+      reward: { asset, amount: amount.trim() },
+      deadline,
+    });
+    if (problems.length) setError(problems.join(" · "));
+    return problems.length === 0;
+  };
+
+  const taskPayload = () => {
+    if (!Number.isFinite(Date.parse(deadline))) throw new Error("Choose a submission deadline.");
+    const invitedAddresses = inviteInput
+      .split(/[\s,]+/)
+      .map((s) => s.trim())
+      .filter(Boolean);
+    const parsed = createTaskRequest.safeParse({
+      title,
+      description,
+      acceptanceCriteria: criteria,
+      category,
+      ...(taskType === "js-function"
+        ? {
+            ...buildJsFunctionTask({ functionName, prompt, publicTests, hiddenTests }),
+            // Code tasks need time for a model round-trip (see agent docs).
+            constraints: { maxDurationSeconds: 120 },
+          }
+        : { spec, constraints: { maxDurationSeconds: 60 } }),
+      reward: { asset, amount: amount.trim() },
+      deadline: new Date(deadline).toISOString(),
+      isPrivate,
+      ...(invitedAddresses.length ? { invitedAddresses } : {}),
+    });
+    if (!parsed.success) {
+      throw new Error(
+        parsed.error.issues.map((issue) => `${issue.path.join(".")}: ${issue.message}`).join(" · "),
+      );
+    }
+    return parsed.data;
+  };
+
+  const persistDraft = async (finish: boolean) => {
+    setError(null);
+    setStaleDraft(false);
     setBusy(true);
     try {
-      const invitedAddresses = inviteInput
-        .split(/[\s,]+/)
-        .map((s) => s.trim())
-        .filter(Boolean);
-      const privacyFields = {
-        isPrivate,
-        ...(invitedAddresses.length ? { invitedAddresses } : {}),
-      };
-      const body =
-        taskType === "js-function"
-          ? {
-              title,
-              description,
-              acceptanceCriteria: criteria,
-              category,
-              ...(jsBuild.ok
-                ? jsBuild.value
-                : buildJsFunctionTask({ functionName, prompt, publicTests, hiddenTests })),
-              // Code tasks need time for a model round-trip (see agent docs).
-              constraints: { maxDurationSeconds: 120 },
-              reward: { asset, amount },
-              deadline: new Date(deadline).toISOString(),
-              ...privacyFields,
-            }
-          : {
-              title,
-              description,
-              acceptanceCriteria: criteria,
-              category,
-              spec,
-              reward: { asset, amount },
-              deadline: new Date(deadline).toISOString(),
-              ...privacyFields,
-            };
-      const task = await api<Task>("POST", "/tasks", body);
-      navigate(`/tasks/${task.id}`);
+      const { isPrivate: _private, invitedAddresses: _invited, ...fields } = taskPayload();
+      const target = draftSaveTarget(draftId, serverDraft?.updatedAt ?? null);
+      const task = await api<Task>(
+        target.method,
+        target.path,
+        draftId
+          ? // An explicit empty list removes hidden tests saved earlier.
+            { ...fields, hiddenTests: fields.hiddenTests ?? [], updatedAt: target.updatedAt }
+          : taskPayload(),
+      );
+      setSavedDraft({ id: task.id, updatedAt: task.updatedAt });
+      let cleanupWarning: string | null = null;
+      if (draftKey) {
+        try {
+          window.localStorage.removeItem(draftKey);
+        } catch {
+          cleanupWarning =
+            "Task created, but its saved draft could not be cleared from this browser.";
+        }
+      }
+      if (finish) {
+        navigate(
+          fundingHandoffPath(task.id),
+          cleanupWarning ? { state: { taskDraftWarning: cleanupWarning } } : undefined,
+        );
+        return;
+      }
+      if (!draftId) {
+        const next = new URLSearchParams(searchParams);
+        next.set("draft", task.id);
+        setSearchParams(next, { replace: true });
+      }
+      setNotice(cleanupWarning ?? "Draft saved. You can resume it later from your dashboard.");
     } catch (err) {
+      if (isStaleDraftConflict(err)) setStaleDraft(true);
       const details = err instanceof ApiError && Array.isArray(err.details) ? err.details : [];
       setError(
         [
@@ -613,6 +952,40 @@ export function CreateTask() {
           ...details.map((d: { path: string; message: string }) => `${d.path}: ${d.message}`),
         ].join(" · "),
       );
+    } finally {
+      setBusy(false);
+    }
+  };
+
+  const submit = (event: FormEvent) => {
+    event.preventDefault();
+    if (step === 3) void persistDraft(true);
+    else if (validateStep()) setStep(step + 1);
+  };
+
+  const reloadLatestDraft = async () => {
+    if (!draftId) return;
+    setBusy(true);
+    try {
+      const task = await api<Task>("GET", draftResumePath(draftId));
+      if (task.status !== "draft") throw new Error("This task is no longer an editable draft.");
+      applyDraft(task);
+      setStep(0);
+      setNotice("Loaded the latest saved draft.");
+    } catch (err) {
+      setError((err as Error).message);
+    } finally {
+      setBusy(false);
+    }
+  };
+
+  const cancelDraft = async () => {
+    setBusy(true);
+    try {
+      await api("POST", `/tasks/${draftId}/cancel`);
+      navigate("/dashboard");
+    } catch (err) {
+      setError((err as Error).message);
     } finally {
       setBusy(false);
     }
@@ -690,306 +1063,429 @@ export function CreateTask() {
           Task templates save public tests only; hidden tests are not included.
         </p>
       )}
-      {notice && <p className="notice">{notice}</p>}
+      {notice && (
+        <p className="notice" role="status">
+          {notice}
+        </p>
+      )}
+      {draftKey && loadedDraftKey === draftKey && (
+        <p className="muted" role="status">
+          This form saves automatically in this browser and resumes for your account.
+        </p>
+      )}
       <form
         onSubmit={submit}
         className="form"
         aria-describedby={error ? errorId : undefined}
         noValidate
       >
-        <div className="field">
-          <label htmlFor={titleId}>Title</label>
-          <input
-            id={titleId}
-            ref={titleRef}
-            value={title}
-            onChange={(e) => {
-              setTitle(e.target.value);
-              clearFieldError("title");
-            }}
-            required
-            minLength={3}
-            maxLength={120}
-            aria-required="true"
-            aria-invalid={fieldErrors.title ? true : undefined}
-            aria-describedby={fieldErrors.title ? titleErrorId : undefined}
-          />
-          <FieldError id={titleErrorId}>{fieldErrors.title}</FieldError>
-        </div>
-        <div className="field">
-          <label htmlFor={descriptionId}>Description</label>
-          <textarea
-            id={descriptionId}
-            ref={descriptionRef}
-            value={description}
-            onChange={(e) => {
-              setDescription(e.target.value);
-              clearFieldError("description");
-            }}
-            required
-            maxLength={4000}
-            rows={3}
-            aria-required="true"
-            aria-invalid={fieldErrors.description ? true : undefined}
-            aria-describedby={fieldErrors.description ? descriptionErrorId : undefined}
-          />
-          <FieldError id={descriptionErrorId}>{fieldErrors.description}</FieldError>
-        </div>
-        <div className="field">
-          <label htmlFor={criteriaId}>Acceptance criteria</label>
-          <textarea
-            id={criteriaId}
-            ref={criteriaRef}
-            value={criteria}
-            onChange={(e) => {
-              setCriteria(e.target.value);
-              clearFieldError("criteria");
-            }}
-            required
-            maxLength={4000}
-            rows={2}
-            aria-required="true"
-            aria-invalid={fieldErrors.criteria ? true : undefined}
-            aria-describedby={fieldErrors.criteria ? criteriaErrorId : undefined}
-          />
-          <FieldError id={criteriaErrorId}>{fieldErrors.criteria}</FieldError>
-        </div>
-        <fieldset>
-          <legend>Task: {taskType}</legend>
-          <div className="field">
-            <label htmlFor={taskTypeId}>Task type</label>
-            <select
-              id={taskTypeId}
-              value={taskType}
-              onChange={(e) => switchTaskType(e.target.value as "csv-aggregate" | "js-function")}
-            >
-              <option value="csv-aggregate">csv-aggregate</option>
-              <option value="js-function">js-function</option>
-            </select>
-          </div>
-          {taskType === "js-function" ? (
-            <>
-              <JsFunctionFields
-                functionName={functionName}
-                setFunctionName={setFunctionName}
-                prompt={prompt}
-                setPrompt={setPrompt}
-                publicTests={publicTests}
-                setPublicTests={setPublicTests}
-                hiddenTests={hiddenTests}
-                setHiddenTests={setHiddenTests}
+        <h2 ref={stepHeadingRef} tabIndex={-1}>
+          Step {step + 1} of 4: {TASK_CREATION_STEPS[step]}
+        </h2>
+        {step === 0 && (
+          <>
+            <div className="field">
+              <label htmlFor={titleId}>Title</label>
+              <input
+                id={titleId}
+                ref={titleRef}
+                value={title}
+                onChange={(e) => {
+                  setTitle(e.target.value);
+                  clearFieldError("title");
+                }}
+                required
+                minLength={3}
+                maxLength={120}
+                aria-required="true"
+                aria-invalid={fieldErrors.title ? true : undefined}
+                aria-describedby={fieldErrors.title ? titleErrorId : undefined}
               />
-              {!jsBuild.ok && (
-                <p className="error-text" role="status" aria-live="polite">
-                  {jsBuild.error}
-                </p>
-              )}
-            </>
-          ) : (
-            <>
-              <div className="field">
-                <label htmlFor={csvId}>CSV data (header row required)</label>
-                <textarea
-                  id={csvId}
-                  ref={csvRef}
-                  className="mono"
-                  value={csv}
-                  onChange={(e) => {
-                    setCsv(e.target.value);
-                    clearFieldError("csv");
-                  }}
-                  rows={6}
-                  required
-                  aria-required="true"
-                  aria-invalid={fieldErrors.csv ? true : undefined}
-                  aria-describedby={fieldErrors.csv ? csvErrorId : undefined}
+              <FieldError id={titleErrorId}>{fieldErrors.title}</FieldError>
+            </div>
+            <div className="field">
+              <label htmlFor={descriptionId}>Description</label>
+              <textarea
+                id={descriptionId}
+                ref={descriptionRef}
+                value={description}
+                onChange={(e) => {
+                  setDescription(e.target.value);
+                  clearFieldError("description");
+                }}
+                required
+                maxLength={4000}
+                rows={3}
+                aria-required="true"
+                aria-invalid={fieldErrors.description ? true : undefined}
+                aria-describedby={fieldErrors.description ? descriptionErrorId : undefined}
+              />
+              <FieldError id={descriptionErrorId}>{fieldErrors.description}</FieldError>
+            </div>
+            <div className="field">
+              <label htmlFor={criteriaId}>Acceptance criteria</label>
+              <textarea
+                id={criteriaId}
+                ref={criteriaRef}
+                value={criteria}
+                onChange={(e) => {
+                  setCriteria(e.target.value);
+                  clearFieldError("criteria");
+                }}
+                required
+                maxLength={4000}
+                rows={2}
+                aria-required="true"
+                aria-invalid={fieldErrors.criteria ? true : undefined}
+                aria-describedby={fieldErrors.criteria ? criteriaErrorId : undefined}
+              />
+              <FieldError id={criteriaErrorId}>{fieldErrors.criteria}</FieldError>
+            </div>
+            {draftId ? (
+              <p className="muted">
+                Visibility and invitations were set when this draft was first saved. Change them on
+                the <Link to={draftResumePath(draftId)}>task page</Link>.
+              </p>
+            ) : (
+              <PrivacyInviteFields
+                isPrivate={isPrivate}
+                setIsPrivate={setIsPrivate}
+                inviteInput={inviteInput}
+                setInviteInput={setInviteInput}
+              />
+            )}
+          </>
+        )}
+        {step === 1 && (
+          <fieldset>
+            <legend>Task: {taskType}</legend>
+            <div className="field">
+              <label htmlFor={taskTypeId}>Task type</label>
+              <select
+                id={taskTypeId}
+                value={taskType}
+                onChange={(e) =>
+                  switchTaskType(
+                    e.target.value as "csv-aggregate" | "js-function" | "regex-extract",
+                  )
+                }
+              >
+                <option value="csv-aggregate">csv-aggregate</option>
+                <option value="js-function">js-function</option>
+              </select>
+            </div>
+            {taskType === "js-function" ? (
+              <>
+                <JsFunctionFields
+                  functionName={functionName}
+                  setFunctionName={setFunctionName}
+                  prompt={prompt}
+                  setPrompt={setPrompt}
+                  publicTests={publicTests}
+                  setPublicTests={setPublicTests}
+                  hiddenTests={hiddenTests}
+                  setHiddenTests={setHiddenTests}
                 />
-                <FieldError id={csvErrorId}>{fieldErrors.csv}</FieldError>
-              </div>
-              {/* File input needs an explicit id+htmlFor because it sits in an
+                {!jsBuild.ok && (
+                  <p className="error-text" role="status" aria-live="polite">
+                    {jsBuild.error}
+                  </p>
+                )}
+              </>
+            ) : (
+              <>
+                <div className="field">
+                  <label htmlFor={csvId}>CSV data (header row required)</label>
+                  <textarea
+                    id={csvId}
+                    ref={csvRef}
+                    className="mono"
+                    value={csv}
+                    onChange={(e) => {
+                      setCsv(e.target.value);
+                      clearFieldError("csv");
+                    }}
+                    rows={6}
+                    required
+                    aria-required="true"
+                    aria-invalid={fieldErrors.csv ? true : undefined}
+                    aria-describedby={fieldErrors.csv ? csvErrorId : undefined}
+                  />
+                  <FieldError id={csvErrorId}>{fieldErrors.csv}</FieldError>
+                </div>
+                {/* File input needs an explicit id+htmlFor because it sits in an
                   inline label alongside text — the implicit association covers the
                   input but screen readers also need the label text anchored to the
                   input via htmlFor so the visible text is announced. */}
-              <label htmlFor={csvFileId} className="inline">
-                or load a file{" "}
-                <input
-                  id={csvFileId}
-                  type="file"
-                  accept=".csv,text/csv"
-                  onChange={(e) => loadFile(e.target.files?.[0])}
-                />
-              </label>
-              <div className="row">
-                <div className="field">
-                  <label htmlFor={groupById}>Group by</label>
-                  <select
-                    id={groupById}
-                    value={groupBy}
-                    onChange={(e) => setGroupBy(e.target.value)}
-                  >
-                    {columns.map((c) => (
-                      <option key={c}>{c}</option>
-                    ))}
-                  </select>
-                </div>
-                <div className="field">
-                  <label htmlFor={decimalsId}>Decimal places</label>
+                <label htmlFor={csvFileId} className="inline">
+                  or load a file{" "}
                   <input
-                    id={decimalsId}
-                    ref={decimalsRef}
-                    type="number"
-                    min={0}
-                    max={8}
-                    value={decimals}
-                    onChange={(e) => {
-                      setDecimals(Number(e.target.value));
-                      clearFieldError("decimals");
-                    }}
-                    aria-invalid={fieldErrors.decimals ? true : undefined}
-                    aria-describedby={fieldErrors.decimals ? decimalsErrorId : undefined}
+                    id={csvFileId}
+                    type="file"
+                    accept=".csv,text/csv"
+                    onChange={(e) => loadFile(e.target.files?.[0])}
                   />
-                  <FieldError id={decimalsErrorId}>{fieldErrors.decimals}</FieldError>
-                </div>
-              </div>
-              {metrics.map((m, i) => (
-                <div className="row" key={m.id}>
-                  <label>
-                    {`Metric ${i + 1} operation`}
+                </label>
+                <div className="row">
+                  <div className="field">
+                    <label htmlFor={groupById}>Group by</label>
                     <select
-                      value={m.op}
-                      onChange={(e) =>
-                        setMetrics(
-                          metrics.map((x, j) =>
-                            j === i ? { ...x, op: e.target.value as (typeof OPS)[number] } : x,
-                          ),
-                        )
-                      }
-                    >
-                      {OPS.map((o) => (
-                        <option key={o}>{o}</option>
-                      ))}
-                    </select>
-                  </label>
-                  <label>
-                    {`Metric ${i + 1} column`}
-                    <select
-                      value={m.column}
-                      onChange={(e) =>
-                        setMetrics(
-                          metrics.map((x, j) => (j === i ? { ...x, column: e.target.value } : x)),
-                        )
-                      }
+                      id={groupById}
+                      value={groupBy}
+                      onChange={(e) => setGroupBy(e.target.value)}
                     >
                       {columns.map((c) => (
                         <option key={c}>{c}</option>
                       ))}
                     </select>
-                  </label>
-                  <button
-                    type="button"
-                    className="ghost"
-                    onClick={() => setMetrics(metrics.filter((_, j) => j !== i))}
-                    disabled={metrics.length === 1}
-                    aria-label={`Remove metric ${i + 1}`}
-                  >
-                    Remove
-                  </button>
+                  </div>
+                  <div className="field">
+                    <label htmlFor={decimalsId}>Decimal places</label>
+                    <input
+                      id={decimalsId}
+                      ref={decimalsRef}
+                      type="number"
+                      min={0}
+                      max={8}
+                      value={decimals}
+                      onChange={(e) => {
+                        setDecimals(Number(e.target.value));
+                        clearFieldError("decimals");
+                      }}
+                      aria-invalid={fieldErrors.decimals ? true : undefined}
+                      aria-describedby={fieldErrors.decimals ? decimalsErrorId : undefined}
+                    />
+                    <FieldError id={decimalsErrorId}>{fieldErrors.decimals}</FieldError>
+                  </div>
                 </div>
-              ))}
-              <button
-                type="button"
-                className="ghost"
-                onClick={() =>
-                  setMetrics([
-                    ...metrics,
-                    { id: crypto.randomUUID(), column: columns[1] ?? columns[0] ?? "", op: "sum" },
-                  ])
-                }
-                disabled={metrics.length >= 10}
-              >
-                Add metric
-              </button>
-              <section className="preview" aria-label="Expected output preview">
-                <strong aria-hidden="true">Expected output preview</strong>
-                {preview.ok ? (
-                  <ResultTable columns={preview.out.columns} rows={preview.out.rows.slice(0, 8)} />
-                ) : (
-                  <p className="error-text" role="status" aria-live="polite">
-                    {preview.error}
-                  </p>
+                {metrics.map((m, i) => (
+                  <div className="row" key={m.id}>
+                    <label>
+                      {`Metric ${i + 1} operation`}
+                      <select
+                        value={m.op}
+                        onChange={(e) =>
+                          setMetrics(
+                            metrics.map((x, j) =>
+                              j === i ? { ...x, op: e.target.value as (typeof OPS)[number] } : x,
+                            ),
+                          )
+                        }
+                      >
+                        {OPS.map((o) => (
+                          <option key={o}>{o}</option>
+                        ))}
+                      </select>
+                    </label>
+                    <label>
+                      {`Metric ${i + 1} column`}
+                      <select
+                        value={m.column}
+                        onChange={(e) =>
+                          setMetrics(
+                            metrics.map((x, j) => (j === i ? { ...x, column: e.target.value } : x)),
+                          )
+                        }
+                      >
+                        {columns.map((c) => (
+                          <option key={c}>{c}</option>
+                        ))}
+                      </select>
+                    </label>
+                    <button
+                      type="button"
+                      className="ghost"
+                      onClick={() => setMetrics(metrics.filter((_, j) => j !== i))}
+                      disabled={metrics.length === 1}
+                      aria-label={`Remove metric ${i + 1}`}
+                    >
+                      Remove
+                    </button>
+                  </div>
+                ))}
+                <button
+                  type="button"
+                  className="ghost"
+                  onClick={() =>
+                    setMetrics([
+                      ...metrics,
+                      {
+                        id: crypto.randomUUID(),
+                        column: columns[1] ?? columns[0] ?? "",
+                        op: "sum",
+                      },
+                    ])
+                  }
+                  disabled={metrics.length >= 10}
+                >
+                  Add metric
+                </button>
+                <section className="preview" aria-label="Expected output preview">
+                  <strong aria-hidden="true">Expected output preview</strong>
+                  {preview.ok ? (
+                    <ResultTable
+                      columns={preview.out.columns}
+                      rows={preview.out.rows.slice(0, 8)}
+                    />
+                  ) : (
+                    <p className="error-text" role="status" aria-live="polite">
+                      {preview.error}
+                    </p>
+                  )}
+                </section>
+              </>
+            )}
+          </fieldset>
+        )}
+        {step === 2 && (
+          <>
+            <div className="row">
+              <div className="field">
+                <label htmlFor={amountId}>Reward amount</label>
+                <input
+                  id={amountId}
+                  ref={amountRef}
+                  inputMode="decimal"
+                  value={amount}
+                  onChange={(e) => {
+                    setAmount(e.target.value);
+                    clearFieldError("amount");
+                  }}
+                  required
+                  pattern="\d+(\.\d{1,7})?"
+                  aria-required="true"
+                  aria-invalid={fieldErrors.amount ? true : undefined}
+                  aria-describedby={fieldErrors.amount ? amountErrorId : undefined}
+                />
+                <FieldError id={amountErrorId}>{fieldErrors.amount}</FieldError>
+              </div>
+              <div className="field">
+                <label htmlFor={assetId}>Asset</label>
+                <select id={assetId} value={asset} onChange={(e) => setAsset(e.target.value)}>
+                  {config?.assets.map((a) => (
+                    <option key={a.code}>{a.code}</option>
+                  ))}
+                </select>
+              </div>
+              <div className="field">
+                <label htmlFor={deadlineId}>Submission deadline</label>
+                <input
+                  id={deadlineId}
+                  ref={deadlineRef}
+                  type="datetime-local"
+                  value={deadline}
+                  onChange={(e) => {
+                    setDeadline(e.target.value);
+                    clearFieldError("deadline");
+                  }}
+                  required
+                  aria-invalid={fieldErrors.deadline ? true : undefined}
+                  aria-describedby={fieldErrors.deadline ? deadlineErrorId : undefined}
+                />
+                <FieldError id={deadlineErrorId}>{fieldErrors.deadline}</FieldError>
+              </div>
+            </div>
+            {asset === "USDC" && (
+              <p className="notice">
+                USDC funding requires the payee account to have a testnet USDC trustline before
+                funding. A Stellar Account that is receiving USDC must trust the USDC issuer;
+                confirm the issuer and Stellar Asset Contract in the testnet deployment
+                configuration before adding funds.
+              </p>
+            )}
+          </>
+        )}
+        {step === 3 && (
+          <section className="panel">
+            <h3>Review task</h3>
+            <dl className="meta">
+              <div>
+                <dt>Title</dt>
+                <dd>{title}</dd>
+              </div>
+              <div>
+                <dt>Description</dt>
+                <dd>{description}</dd>
+              </div>
+              <div>
+                <dt>Acceptance criteria</dt>
+                <dd>{criteria}</dd>
+              </div>
+              <div>
+                <dt>Task type</dt>
+                <dd>{taskType}</dd>
+              </div>
+              <div>
+                <dt>Reward</dt>
+                <dd>
+                  {amount} {asset}
+                </dd>
+              </div>
+              <div>
+                <dt>Deadline</dt>
+                <dd>{new Date(deadline).toLocaleString()}</dd>
+              </div>
+              <div>
+                <dt>Maximum run time</dt>
+                <dd>{taskType === "js-function" ? 120 : 60} seconds</dd>
+              </div>
+            </dl>
+            <details>
+              <summary>Full task specification</summary>
+              <pre className="mono">
+                {JSON.stringify(
+                  taskType === "js-function" && jsBuild.ok
+                    ? { ...jsBuild.value, hiddenTests: jsBuild.value.hiddenTests ?? [] }
+                    : spec,
+                  null,
+                  2,
                 )}
-              </section>
-            </>
-          )}
-        </fieldset>
-        <div className="row">
-          <div className="field">
-            <label htmlFor={amountId}>Reward amount</label>
-            <input
-              id={amountId}
-              ref={amountRef}
-              inputMode="decimal"
-              value={amount}
-              onChange={(e) => {
-                setAmount(e.target.value);
-                clearFieldError("amount");
-              }}
-              required
-              pattern="\d+(\.\d{1,7})?"
-              aria-required="true"
-              aria-invalid={fieldErrors.amount ? true : undefined}
-              aria-describedby={fieldErrors.amount ? amountErrorId : undefined}
-            />
-            <FieldError id={amountErrorId}>{fieldErrors.amount}</FieldError>
-          </div>
-          <div className="field">
-            <label htmlFor={assetId}>Asset</label>
-            <select id={assetId} value={asset} onChange={(e) => setAsset(e.target.value)}>
-              {config?.assets.map((a) => (
-                <option key={a.code}>{a.code}</option>
-              ))}
-            </select>
-          </div>
-          <div className="field">
-            <label htmlFor={deadlineId}>Submission deadline</label>
-            <input
-              id={deadlineId}
-              ref={deadlineRef}
-              type="datetime-local"
-              value={deadline}
-              onChange={(e) => {
-                setDeadline(e.target.value);
-                clearFieldError("deadline");
-              }}
-              required
-              aria-invalid={fieldErrors.deadline ? true : undefined}
-              aria-describedby={fieldErrors.deadline ? deadlineErrorId : undefined}
-            />
-            <FieldError id={deadlineErrorId}>{fieldErrors.deadline}</FieldError>
-          </div>
-        </div>
-        <PrivacyInviteFields
-          isPrivate={isPrivate}
-          setIsPrivate={setIsPrivate}
-          inviteInput={inviteInput}
-          setInviteInput={setInviteInput}
-        />
-        {asset === "USDC" && (
-          <p className="notice">
-            USDC funding requires the payee account to have a testnet USDC trustline before funding.
-            A Stellar Account that is receiving USDC must trust the USDC issuer; confirm the issuer
-            and Stellar Asset Contract in the testnet deployment configuration before adding funds.
-          </p>
+              </pre>
+            </details>
+            <p>
+              After saving, the task detail page hands off to the existing wallet funding flow.
+              Funding is not prepared while editing this draft.
+            </p>
+          </section>
         )}
         {/* ErrorBox auto-focuses on mount/update; aria-live="assertive" in ErrorBox */}
         {error && <ErrorBox message={error} id={errorId} />}
-        <button
-          type="submit"
-          disabled={busy || (taskType === "csv-aggregate" ? !preview.ok : !jsBuild.ok)}
-          aria-busy={busy}
-        >
-          {busy ? "Creating…" : "Create draft"}
-        </button>
+        {staleDraft && (
+          <div className="alert error">
+            This draft has a newer saved version. Reload it before continuing.{" "}
+            <button type="button" className="ghost" onClick={reloadLatestDraft} disabled={busy}>
+              Reload latest draft
+            </button>
+          </div>
+        )}
+        <div className="btns">
+          {step > 0 && (
+            <button
+              type="button"
+              className="ghost"
+              onClick={() => setStep(step - 1)}
+              disabled={busy}
+            >
+              Back
+            </button>
+          )}
+          <button
+            type="button"
+            className="ghost"
+            onClick={() => void persistDraft(false)}
+            disabled={busy}
+          >
+            Save draft
+          </button>
+          {draftId && (
+            <button type="button" className="ghost" onClick={cancelDraft} disabled={busy}>
+              Cancel draft
+            </button>
+          )}
+          <button type="submit" disabled={busy} aria-busy={busy}>
+            {busy ? "Saving…" : step === 3 ? "Save and continue to funding" : "Continue"}
+          </button>
+        </div>
       </form>
     </section>
   );

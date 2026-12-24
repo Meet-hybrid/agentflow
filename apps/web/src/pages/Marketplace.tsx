@@ -1,4 +1,5 @@
 import { TASK_CATEGORIES } from "@agentflow/shared";
+import { useState } from "react";
 import { Link, useSearchParams } from "react-router";
 import { api, type Task } from "../api.ts";
 import { Empty, ErrorBox, fmtDate, Loading, StatusBadge, useAsync } from "../components/ui.tsx";
@@ -26,6 +27,7 @@ const SORT_LABELS = {
 } as const;
 
 export interface MarketplaceFilters {
+  q: string;
   /** Omitted for the default order (newest). */
   sort?: string;
   status: string[];
@@ -43,8 +45,10 @@ export function parseMarketplaceFilters(params: URLSearchParams): MarketplaceFil
     .map((v) => v.trim())
     .filter((v) => (MARKETPLACE_STATUSES as readonly string[]).includes(v));
   const taskType = params.get("taskType") ?? "";
+  const category = (params.get("category") ?? "").trim();
   const sort = params.get("sort") ?? "";
   return {
+    q: params.get("q") ?? "",
     ...(sort !== "newest" && Object.hasOwn(SORT_LABELS, sort) ? { sort } : {}),
     status: status.length ? status : params.has("status") ? [] : ["open"],
     taskType: (MARKETPLACE_TYPES as readonly string[]).includes(taskType) ? taskType : "",
@@ -56,6 +60,7 @@ export function parseMarketplaceFilters(params: URLSearchParams): MarketplaceFil
 
 export function marketplaceQuery(f: MarketplaceFilters): URLSearchParams {
   const q = new URLSearchParams();
+  if (f.q.trim()) q.set("q", f.q.trim());
   if (f.status.length) for (const s of f.status) q.append("status", s);
   else q.set("status", "");
   if (f.taskType) q.set("taskType", f.taskType);
@@ -66,15 +71,75 @@ export function marketplaceQuery(f: MarketplaceFilters): URLSearchParams {
   return q;
 }
 
+const ENTITIES: Record<string, string> = {
+  "&amp;": "&",
+  "&lt;": "<",
+  "&gt;": ">",
+  "&quot;": '"',
+  "&#39;": "'",
+};
+
+/** The API's escaped text and match marks, shown as text so no task can inject markup. */
+export function searchSnippetParts(html: string): { text: string; match: boolean }[] {
+  let match = false;
+  const parts: { text: string; match: boolean }[] = [];
+  for (const piece of html.split(/(<mark>|<\/mark>)/)) {
+    if (piece === "<mark>") match = true;
+    else if (piece === "</mark>") match = false;
+    else if (piece)
+      parts.push({
+        text: piece.replace(/&(?:amp|lt|gt|quot|#39);/g, (entity) => ENTITIES[entity] ?? entity),
+        match,
+      });
+  }
+  return parts;
+}
+
+function SearchSnippet({ html }: { html: string }) {
+  return searchSnippetParts(html).map((part, i) => {
+    const key = `${i}-${part.text}`;
+    return part.match ? <mark key={key}>{part.text}</mark> : <span key={key}>{part.text}</span>;
+  });
+}
+
+interface TaskPage {
+  items: Task[];
+  nextCursor: string | null;
+}
+
 export function Marketplace() {
   const [params, setParams] = useSearchParams();
   const filters = parseMarketplaceFilters(params);
   const query = marketplaceQuery(filters);
   if (!filters.status.length) query.delete("status");
-  const { data, error, loading } = useAsync(
-    () => api<Task[]>("GET", `/tasks?${query}`),
-    [query.toString()],
-  );
+  const queryKey = query.toString();
+  const loadPage = (cursor: string) =>
+    api<TaskPage>("GET", `/tasks?${queryKey}&cursor=${encodeURIComponent(cursor)}`);
+  const { data, error, loading } = useAsync(() => loadPage(""), [queryKey]);
+  // Pages after the first, kept only for the filters they were loaded with.
+  const [more, setMore] = useState<(TaskPage & { queryKey: string }) | null>(null);
+  const [loadingMore, setLoadingMore] = useState(false);
+  const [moreError, setMoreError] = useState<string | null>(null);
+  const extra = more?.queryKey === queryKey ? more : null;
+  const tasks = [...(data?.items ?? []), ...(extra?.items ?? [])];
+  const nextCursor = extra ? extra.nextCursor : data?.nextCursor;
+  const loadMore = async () => {
+    if (!nextCursor) return;
+    setLoadingMore(true);
+    setMoreError(null);
+    try {
+      const page = await loadPage(nextCursor);
+      setMore({
+        queryKey,
+        items: [...(extra?.items ?? []), ...page.items],
+        nextCursor: page.nextCursor,
+      });
+    } catch (e) {
+      setMoreError((e as Error).message);
+    } finally {
+      setLoadingMore(false);
+    }
+  };
   const update = (next: MarketplaceFilters) => setParams(marketplaceQuery(next), { replace: true });
   const toggleStatus = (status: string, on: boolean) =>
     update({
@@ -90,6 +155,27 @@ export function Marketplace() {
         the contract pays.
       </p>
       <div className="filters">
+        <label>
+          Search tasks
+          <input
+            type="search"
+            value={filters.q}
+            onChange={(e) => update({ ...filters, q: e.target.value })}
+            maxLength={200}
+            aria-label="Search tasks"
+            placeholder="Search title, description, criteria, or prompt"
+          />
+        </label>
+        {filters.q && (
+          <button
+            type="button"
+            className="ghost"
+            onClick={() => update({ ...filters, q: "" })}
+            aria-label="Clear task search"
+          >
+            Clear search
+          </button>
+        )}
         <fieldset>
           <legend>Status</legend>
           {MARKETPLACE_STATUSES.map((s) => (
@@ -178,17 +264,17 @@ export function Marketplace() {
       </div>
       {loading && <Loading what="Loading tasks" />}
       {error && <ErrorBox message={error} />}
-      {data && data.length === 0 && <Empty>No tasks match these filters yet.</Empty>}
+      {data && tasks.length === 0 && <Empty>No tasks match these filters yet.</Empty>}
       {/* Live region announces result count on filter change. */}
       <p className="sr-only" role="status" aria-live="polite" aria-atomic="true">
         {loading
           ? "Loading tasks…"
           : data
-            ? `${data.length} task${data.length === 1 ? "" : "s"} match these filters`
+            ? `${tasks.length}${nextCursor ? " or more" : ""} task${tasks.length === 1 ? "" : "s"} match these filters`
             : ""}
       </p>
       <ul className="cards" aria-label="Tasks">
-        {data?.map((t) => (
+        {tasks.map((t) => (
           <li key={t.id} className="card">
             <div className="card-head">
               <Link to={`/tasks/${t.id}`}>{t.title}</Link>
@@ -198,6 +284,11 @@ export function Marketplace() {
               </span>
             </div>
             <p className="muted clamp">{t.description}</p>
+            {t.searchSnippet && (
+              <p className="muted">
+                Match: <SearchSnippet html={t.searchSnippet} />
+              </p>
+            )}
             <dl className="meta">
               <div>
                 <dt>Reward</dt>
@@ -229,6 +320,12 @@ export function Marketplace() {
           </li>
         ))}
       </ul>
+      {moreError && <ErrorBox message={moreError} />}
+      {nextCursor && !loading && (
+        <button type="button" className="ghost" onClick={loadMore} disabled={loadingMore}>
+          {loadingMore ? "Loading…" : "Load more"}
+        </button>
+      )}
     </section>
   );
 }

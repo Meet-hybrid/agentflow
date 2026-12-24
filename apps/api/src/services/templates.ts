@@ -1,6 +1,7 @@
 import {
   createTaskRequest,
   jsFunctionSpecSchema,
+  regexExtractSpecSchema,
   runCsvAggregate,
   substituteTaskTemplate,
   type TaskTemplateRequest,
@@ -35,6 +36,7 @@ export function templateView(row: TemplateRow) {
     title: row.title,
     description: row.description,
     acceptanceCriteria: row.acceptance_criteria,
+    category: row.category,
     spec: row.spec,
   };
   return {
@@ -57,6 +59,20 @@ function validate(config: Config, req: Partial<TaskTemplateRequest>) {
   if (req.spec && taskTemplateVariableNames(req.spec).length === 0) {
     if (req.spec.type === "js-function") {
       const result = jsFunctionSpecSchema.safeParse(req.spec);
+      if (!result.success) {
+        throw badRequest(
+          "task input is invalid",
+          result.error.issues.map((issue) => ({
+            path: issue.path.join("."),
+            message: issue.message,
+          })),
+        );
+      }
+      return;
+    }
+    if (req.spec.type === "regex-extract") {
+      // The pattern itself runs, isolated, when a task is created from the template.
+      const result = regexExtractSpecSchema.safeParse(req.spec);
       if (!result.success) {
         throw badRequest(
           "task input is invalid",
@@ -191,6 +207,7 @@ export async function instantiateTemplate(
     title: row.title,
     description: row.description,
     acceptanceCriteria: row.acceptance_criteria,
+    category: row.category,
     spec: row.spec as TaskTemplateRequest["spec"],
     reward: { asset: row.reward_asset, amount: row.reward_amount },
     deadlineLengthSeconds: row.deadline_length_seconds,
@@ -206,6 +223,7 @@ export async function instantiateTemplate(
     title: resolved.title,
     description: resolved.description,
     acceptanceCriteria: resolved.acceptanceCriteria,
+    category: resolved.category,
     spec: resolved.spec,
     reward: resolved.reward,
     deadline: new Date(

@@ -83,6 +83,7 @@ describe("Submissions view", () => {
     title: "Test task",
     description: "desc",
     acceptanceCriteria: "crit",
+    category: "general",
     taskType: "js-function",
     specSha256: "b".repeat(64),
     status: "under_review",
