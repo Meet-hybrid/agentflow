@@ -148,6 +148,12 @@ make_deploy_repo() {
   cp "$ROOT/scripts/deploy-testnet.sh" "$repo/scripts/"
   install_fake_tools "$bin"
   printf 'fixture secret\n' > "$WORK/sep10.secret"
+  # The deploy script records the commit it deploys.
+  "$GIT_BIN" -C "$repo" init -q
+  printf '// fixture contract\n' > "$repo/contracts/lib.rs"
+  "$GIT_BIN" -C "$repo" add -A
+  "$GIT_BIN" -C "$repo" -c user.name=fixture -c user.email=fixture@example.com \
+    -c commit.gpgsign=false commit -q -m fixture
 }
 
 run_deploy() {
@@ -191,11 +197,27 @@ contains "$deploy_log" "--tokens [\"CFAKEXLMASSETCONTRACTID"
       d.reviewWindowSeconds !== 321 ||
       d.assets.length !== 1 || d.assets[0].code !== "XLM" || d.assets[0].decimals !== 7 ||
       !/^\d{4}-\d\d-\d\dT\d\d:\d\d:\d\dZ$/.test(d.deployedAt) ||
-      !/^[0-9a-f]{64}$/.test(d.wasmSha256)) {
+      !/^[0-9a-f]{64}$/.test(d.wasmSha256) ||
+      d.sourceCommit !== process.argv[2]) {
     throw new Error("deployment file has an invalid shape");
   }
-' "$deploy_repo/deployments/testnet.json" || fail "successful deploy produced an invalid deployment file"
+' "$deploy_repo/deployments/testnet.json" "$("$GIT_BIN" -C "$deploy_repo" rev-parse HEAD)" || fail "successful deploy produced an invalid deployment file"
 pass "deploy-testnet.sh: successful fixture deploy and recorded contract upload/instantiate arguments"
+
+deploy_dirty="$WORK/deploy-dirty"
+dirty_bin="$WORK/deploy-dirty-bin"
+make_deploy_repo "$deploy_dirty" "$dirty_bin"
+printf '// not committed\n' >> "$deploy_dirty/contracts/lib.rs"
+if output="$(run_deploy "$deploy_dirty" "$dirty_bin" "$WORK/deploy-dirty.log" 0 600 2>&1)"; then
+  status=0
+else
+  status=$?
+fi
+assert_status "$status" 2 "$output"
+contains "$output" "contracts/ has uncommitted changes"
+[ ! -e "$deploy_dirty/deployments/testnet.json" ] || fail "uncommitted contract left a deployment file"
+[ ! -s "$WORK/deploy-dirty.log" ] || fail "uncommitted contract called stellar"
+pass "deploy-testnet.sh: uncommitted contract changes rejected before side effects"
 
 deploy_invalid="$WORK/deploy-invalid-config"
 invalid_bin="$WORK/deploy-invalid-bin"

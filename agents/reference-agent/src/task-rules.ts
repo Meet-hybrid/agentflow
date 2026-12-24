@@ -8,16 +8,21 @@
  *   "minRewardPerToken": { "XLM": "2", "USDC": "0.5" },
  *   "acceptedTaskTypes": ["csv-aggregate"],
  *   "minTimeBeforeDeadlineSeconds": 3600,
- *   "maxInputSizeBytes": 65536
+ *   "maxInputSizeBytes": 65536,
+ *   "defaultToolSpendingCap": {
+ *     "asset": "CBIELTK6YBZJU5UP2WWQEUCYKLPU6AUNZ2BQ4WWFEIE3USCIHMXQDAMA",
+ *     "amount": "0.05"
+ *   }
  * }
  * ```
  *
  * Every field is optional; an omitted field keeps the agent's previous
  * behaviour (the `AGENT_MIN_REWARD` floor for every token, every task type
  * it has an executor and a registered capability for, only the execution
- * margin before the deadline, and no extra input-size cap). The file is
- * validated with zod at start-up: a bad config stops the agent with a clear
- * message instead of silently taking the wrong tasks.
+ * margin before the deadline, and no extra input-size cap). Tool payment caps
+ * can be set globally and overridden per task UUID. The file is validated with
+ * zod at start-up: a bad config stops the agent with a clear message instead
+ * of silently taking the wrong tasks.
  */
 import { readFile } from "node:fs/promises";
 import { toBaseUnits } from "@agentflow/stellar";
@@ -27,6 +32,11 @@ import { z } from "zod";
 const decimalAmount = z
   .string()
   .regex(/^\d+(\.\d{1,7})?$/, "must be a decimal amount with at most 7 places");
+
+const toolSpendingCap = z.strictObject({
+  asset: z.string().regex(/^C[A-Z2-7]{55}$/, "must be a Stellar token contract address"),
+  amount: decimalAmount,
+});
 
 export const taskRulesSchema = z.strictObject({
   /**
@@ -57,6 +67,15 @@ export const taskRulesSchema = z.strictObject({
    * bytes.
    */
   maxInputSizeBytes: z.number().int().positive().optional(),
+  /** Default per-task tool budget. x402 amounts are paid in this token only. */
+  defaultToolSpendingCap: toolSpendingCap.optional(),
+  /** Per-task overrides keyed by AgentFlow task UUID. */
+  toolSpendingCapPerTask: z.record(z.uuid(), toolSpendingCap).optional(),
+  /**
+   * Directories containing external executor plugins (paths only; never
+   * secrets or environment maps).
+   */
+  pluginDirs: z.array(z.string().min(1)).optional(),
 });
 
 export type TaskRules = z.infer<typeof taskRulesSchema>;

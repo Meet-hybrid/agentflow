@@ -103,8 +103,15 @@ logs. Use a testnet-only key with only test funds.
 | `ANTHROPIC_API_KEY` | Model credential for `js-function`; not required for `csv-aggregate`. Alternatively, use the supported `ant auth login` profile. |
 
 The agent refuses to sign a transaction whose inspected contract, function,
-task, source account, or fee does not match its expectations. The fee cap is in
-stroops (10,000,000 stroops = 1 XLM).
+task, arguments (including destination, amount and payout split), source account,
+or fee does not match its expectations. The fee cap is in stroops (10,000,000
+stroops = 1 XLM).
+
+In an interactive terminal, a decoded mismatch is displayed with its reasons
+and full call arguments. The operator can type `SIGN` to approve that one
+transaction explicitly. Invalid XDR, unsupported operation shapes, and
+malformed contract arguments cannot be overridden. Non-interactive runs block
+every policy mismatch because no approval callback is available.
 
 ### Optional task rules
 
