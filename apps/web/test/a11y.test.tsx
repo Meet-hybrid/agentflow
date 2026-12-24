@@ -129,6 +129,9 @@ vi.mock("../src/api.ts", () => {
     postTaskMessage: vi.fn(async () => ({})),
     getDisputeCase: vi.fn(async () => null),
     saveDisputeCase: vi.fn(async () => ({})),
+    exportAccount: vi.fn(async () => ({})),
+    requestAccountDeletion: vi.fn(async () => ({})),
+    confirmAccountDeletion: vi.fn(async () => ({})),
     listTeams: vi.fn(async () => []),
     createTeam: vi.fn(async () => ({})),
     getTeam: vi.fn(async () => null),
@@ -253,6 +256,7 @@ afterEach(async () => {
   // cleanup() unmounts React trees and prevents setState-after-unmount errors
   // when useAsync resolves its promise after a test has ended.
   cleanup();
+  window.localStorage.clear(); // the task form autosaves here
   vi.resetAllMocks();
   const { api } = await import("../src/api.ts");
   vi.mocked(api).mockResolvedValue([]);
@@ -409,10 +413,31 @@ describe("a11y: CreateTask page", () => {
     );
     const title = screen.getByLabelText("Title");
     await user.clear(title);
-    await user.click(screen.getByRole("button", { name: "Create draft" }));
+    await user.click(screen.getByRole("button", { name: "Continue" }));
     expect(title).toHaveFocus();
     expect(title).toHaveAttribute("aria-invalid", "true");
     expect(screen.getByRole("alert")).toHaveTextContent("at least 3 characters");
+  });
+
+  it("moves focus to each step's heading and has no violations on any step", async () => {
+    const { useSession } = await import("../src/session.tsx");
+    vi.mocked(useSession).mockReturnValue({
+      ...baseSession,
+      me: { user: { id: "u1", address: `G${"A".repeat(55)}`, isArbiter: false }, agents: [] },
+    });
+    const user = userEvent.setup();
+    const { container } = render(
+      <MemoryRouter>
+        <CreateTask />
+      </MemoryRouter>,
+    );
+    for (const step of [2, 3, 4]) {
+      await user.click(screen.getByRole("button", { name: "Continue" }));
+      const heading = screen.getByRole("heading", { name: new RegExp(`Step ${step} of 4`) });
+      expect(heading).toHaveFocus();
+      expect(await axe(container, AXE_OPTIONS)).toHaveNoViolations();
+    }
+    expect(screen.getByRole("button", { name: "Save and continue to funding" })).toBeEnabled();
   });
 });
 

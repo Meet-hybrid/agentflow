@@ -10,6 +10,60 @@ const assetSchema = z.object({
 });
 export type AssetConfig = z.infer<typeof assetSchema>;
 
+const rateLimitRuleSchema = z.object({
+  max: z.number().int().min(1).max(100_000),
+  windowMs: z.number().int().min(1_000).max(3_600_000),
+});
+
+const endpointRateLimitSchema = z.object({
+  ip: rateLimitRuleSchema.optional(),
+  user: rateLimitRuleSchema.optional(),
+});
+
+const rateLimitsSchema = z
+  .object({
+    default: z.object({
+      ip: rateLimitRuleSchema,
+      user: rateLimitRuleSchema,
+    }),
+    routes: z.record(z.string(), endpointRateLimitSchema),
+  })
+  .superRefine(({ routes }, ctx) => {
+    for (const route of Object.keys(routes)) {
+      if (!/^(GET|HEAD|POST|PUT|PATCH|DELETE|OPTIONS) \/[^\s]*$/.test(route)) {
+        ctx.addIssue({
+          code: "custom",
+          message: `invalid route key "${route}"; use "METHOD /route/:param"`,
+        });
+      }
+    }
+  });
+
+const DEFAULT_RATE_LIMITS = JSON.stringify({
+  default: {
+    ip: { max: 300, windowMs: 60_000 },
+    user: { max: 300, windowMs: 60_000 },
+  },
+  routes: {
+    "POST /auth/challenge": {
+      ip: { max: 20, windowMs: 60_000 },
+      user: { max: 20, windowMs: 60_000 },
+    },
+    "POST /auth/token": {
+      ip: { max: 20, windowMs: 60_000 },
+      user: { max: 20, windowMs: 60_000 },
+    },
+    "POST /tasks/:id/sync": {
+      ip: { max: 30, windowMs: 60_000 },
+      user: { max: 30, windowMs: 60_000 },
+    },
+    "POST /tasks/:id/artifacts": {
+      ip: { max: 60, windowMs: 60_000 },
+      user: { max: 60, windowMs: 60_000 },
+    },
+  },
+});
+
 const envSchema = z.object({
   PORT: z.coerce.number().int().default(8787),
   HOST: z.string().default("127.0.0.1"),
@@ -71,6 +125,28 @@ const envSchema = z.object({
   LOG_LEVEL: z.enum(["fatal", "error", "warn", "info", "debug", "trace", "silent"]).default("info"),
   /** Optional admin key for querying audit logs (GET /admin/audit-logs). */
   ADMIN_API_KEY: z.string().min(16).optional(),
+  /** Per-IP and per-user request limits; endpoint keys are "METHOD /route/:param". */
+  API_RATE_LIMITS: z
+    .string()
+    .default(DEFAULT_RATE_LIMITS)
+    .transform((value, ctx) => {
+      let parsedJson: unknown;
+      try {
+        parsedJson = JSON.parse(value);
+      } catch (e) {
+        ctx.addIssue({ code: "custom", message: `must be valid JSON: ${String(e)}` });
+        return z.NEVER;
+      }
+      const parsed = rateLimitsSchema.safeParse(parsedJson);
+      if (!parsed.success) {
+        ctx.addIssue({
+          code: "custom",
+          message: parsed.error.issues.map((issue) => issue.message).join("; "),
+        });
+        return z.NEVER;
+      }
+      return parsed.data;
+    }),
 });
 
 export type Config = z.infer<typeof envSchema> & RuntimeKeys;

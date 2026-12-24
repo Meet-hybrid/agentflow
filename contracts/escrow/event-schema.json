@@ -1,0 +1,186 @@
+{
+  "contract": "TaskEscrow",
+  "events": [
+    {
+      "name": "funded",
+      "topics": ["event_name", "task_id"],
+      "payload": {
+        "client": "Address",
+        "token": "Address",
+        "amount": "i128",
+        "deadline": "u64"
+      }
+    },
+    {
+      "name": "reward_increased",
+      "topics": ["event_name", "task_id"],
+      "payload": {
+        "amount": "i128",
+        "total": "i128"
+      }
+    },
+    {
+      "name": "assigned",
+      "topics": ["event_name", "task_id"],
+      "payload": {
+        "payee": "Address"
+      }
+    },
+    {
+      "name": "submitted",
+      "topics": ["event_name", "task_id"],
+      "payload": {
+        "evidence": "BytesN<32>",
+        "submitted_at": "u64"
+      }
+    },
+    {
+      "name": "deadline_extended",
+      "topics": ["event_name", "task_id"],
+      "payload": {
+        "new_deadline": "u64"
+      }
+    },
+    {
+      "name": "rejected",
+      "topics": ["event_name", "task_id"],
+      "payload": {
+        "rejections": "u32"
+      }
+    },
+    {
+      "name": "abandoned",
+      "topics": ["event_name", "task_id"],
+      "payload": {
+        "payee": "Address"
+      }
+    },
+    {
+      "name": "released",
+      "topics": ["event_name", "task_id"],
+      "payload": {
+        "payee": "Address",
+        "amount": "i128",
+        "fee_amount": "i128",
+        "treasury": "Option<Address>",
+        "by_timeout": "bool"
+      }
+    },
+    {
+      "name": "refunded",
+      "topics": ["event_name", "task_id"],
+      "payload": {
+        "client": "Address",
+        "amount": "i128",
+        "fee_amount": "i128",
+        "treasury": "Option<Address>"
+      }
+    },
+    {
+      "name": "disputed",
+      "topics": ["event_name", "task_id"],
+      "payload": {
+        "by": "Address"
+      }
+    },
+    {
+      "name": "resolved",
+      "topics": ["event_name", "task_id"],
+      "payload": {
+        "payee_amount": "i128",
+        "client_amount": "i128",
+        "fee_amount": "i128",
+        "treasury": "Option<Address>",
+        "payee_bps": "u32",
+        "by_timeout": "bool"
+      }
+    },
+    {
+      "name": "task_migrated",
+      "topics": ["event_name", "task_id"],
+      "payload": {
+        "from_version": "u32",
+        "to_version": "u32"
+      }
+    },
+    {
+      "name": "tasks_migrated",
+      "topics": ["event_name"],
+      "payload": {
+        "batch_size": "u32",
+        "migrated": "u32",
+        "skipped": "u32",
+        "to_version": "u32"
+      }
+    },
+    {
+      "name": "contract_paused",
+      "topics": ["event_name"],
+      "payload": {
+        "admin": "Address"
+      }
+    },
+    {
+      "name": "contract_unpaused",
+      "topics": ["event_name"],
+      "payload": {
+        "admin": "Address"
+      }
+    },
+    {
+      "name": "admin_proposed",
+      "topics": ["event_name"],
+      "payload": {
+        "admin": "Address",
+        "proposed": "Address"
+      }
+    },
+    {
+      "name": "admin_cancelled",
+      "topics": ["event_name"],
+      "payload": {
+        "admin": "Address",
+        "proposed": "Address"
+      }
+    },
+    {
+      "name": "admin_accepted",
+      "topics": ["event_name"],
+      "payload": {
+        "previous": "Address",
+        "admin": "Address"
+      }
+    },
+    {
+      "name": "milestone_changed",
+      "topics": ["event_name", "task_id", "index"],
+      "payload": {
+        "stage": "Milestone"
+      }
+    },
+    {
+      "name": "batch_funded",
+      "topics": ["event_name", "task_id"],
+      "payload": {
+        "client": "Address",
+        "token": "Address",
+        "amount": "i128",
+        "deadline": "u64",
+        "batch_index": "u32",
+        "batch_size": "u32"
+      }
+    },
+    {
+      "name": "mutually_cancelled",
+      "topics": ["event_name", "task_id"],
+      "payload": {
+        "payee_amount": "i128",
+        "client_amount": "i128",
+        "fee_amount": "i128",
+        "treasury": "Option<Address>",
+        "payee_bps": "u32",
+        "state": "TaskState"
+      }
+    }
+  ]
+}

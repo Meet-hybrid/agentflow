@@ -1,7 +1,11 @@
 import deployment from "../../../../deployments/testnet.json";
 
 export const NETWORK_PASSPHRASE = "Test SDF Network ; September 2015";
-export const RPC_URL = "https://soroban-testnet.stellar.org";
+const testMode =
+  process.env.NODE_ENV !== "production" && process.env.NEXT_PUBLIC_BOARD_TEST_MODE === "1";
+const testRpcUrl = testMode ? process.env.NEXT_PUBLIC_BOARD_TEST_RPC_URL : undefined;
+if (testMode && !testRpcUrl) throw new Error("The board test RPC URL is not configured.");
+export const RPC_URL = testRpcUrl ?? "https://soroban-testnet.stellar.org";
 export const EXPLORER = "https://stellar.expert/explorer/testnet";
 
 export const ESCROW = deployment.contractId;

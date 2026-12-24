@@ -1,4 +1,8 @@
 import type {
+  AccountDeletionBlocker,
+  AccountDeletionConfirmResult,
+  AccountDeletionRequestResult,
+  AccountExport,
   Artifact,
   DisputeCaseSubmission,
   DisputeCaseView,
@@ -12,6 +16,10 @@ import type {
 } from "@agentflow/shared";
 
 export type {
+  AccountDeletionBlocker,
+  AccountDeletionConfirmResult,
+  AccountDeletionRequestResult,
+  AccountExport,
   Artifact,
   DisputeCaseSubmission,
   DisputeCaseView,
@@ -76,6 +84,7 @@ export interface Task {
   onchainId: string;
   title: string;
   description: string;
+  searchSnippet?: string;
   acceptanceCriteria: string;
   taskType: string;
   spec?: TaskSpec;
@@ -125,6 +134,28 @@ export interface AppConfig {
   arbiter: string;
   assets: { code: string; contractId: string; decimals: number }[];
   artifacts: ArtifactLimits;
+}
+
+export interface SpendingCapEntry {
+  asset: string;
+  period: "daily" | "weekly" | "total";
+  cap: string | null;
+  usage: string;
+  remaining: string | null;
+}
+
+export interface SpendingProjection {
+  asset: string;
+  amount: string;
+  allowed: boolean;
+  periods: {
+    period: SpendingCapEntry["period"];
+    cap: string | null;
+    usage: string;
+    projected: string;
+    remaining: string | null;
+    allowed: boolean;
+  }[];
 }
 
 // ----- Artifacts --------------------------------------------------------------
@@ -570,4 +601,16 @@ export function listTeamTasks(teamId: string): Promise<Task[]> {
 
 export function listTeamAgents(teamId: string): Promise<TeamAgent[]> {
   return api<TeamAgent[]>("GET", `/teams/${teamId}/agents`);
+}
+
+export function exportAccount(): Promise<AccountExport> {
+  return api<AccountExport>("GET", "/me/export");
+}
+
+export function requestAccountDeletion(): Promise<AccountDeletionRequestResult> {
+  return api<AccountDeletionRequestResult>("POST", "/me/delete-request", {});
+}
+
+export function confirmAccountDeletion(code: string): Promise<AccountDeletionConfirmResult> {
+  return api<AccountDeletionConfirmResult>("POST", "/me/delete-confirm", { code });
 }
