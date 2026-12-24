@@ -1,0 +1,9 @@
+{
+  "name": "sample-text-transform",
+  "version": "1.0.0",
+  "taskType": "text-transform",
+  "inputFormatVersion": 1,
+  "timeoutMs": 5000,
+  "command": "run.mjs",
+  "description": "sample external plugin that transforms text deterministically"
+}

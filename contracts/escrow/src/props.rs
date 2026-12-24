@@ -14,9 +14,9 @@
 //! to exactly the amount funded.
 //!
 //! **P2, exact model over arbitrary call sequences.** Random sequences of
-//! every lifecycle call (fund, assign, submit, reject, approve, claim, abandon,
-//! refund, dispute, resolve, settle after the dispute timeout, and the admin
-//! setters), across three task ids, three counterparties and
+//! every lifecycle call (fund, top up, assign, submit, reject, approve, claim,
+//! abandon, refund, dispute, resolve, settle after the dispute timeout, and
+//! the admin setters), across three task ids, three counterparties and
 //! moving time, are run against a plain Rust model of the rules. After every
 //! call:
 //! - the call succeeds exactly when the model says it should, and fails with
@@ -67,6 +67,10 @@ use soroban_sdk::{
 const START: u64 = 1_000_000;
 const MAX_AMOUNT: i128 = 1_000_000_000_000_000;
 const TASKS: usize = 3;
+/// Largest single top-up in P2, and the most ops in one P2 sequence; the
+/// client is minted enough for every fund plus a top-up on every step.
+const MAX_TOP_UP: i128 = 1_000_000_000;
+const MAX_OPS: usize = 80;
 
 fn quiet_env() -> Env {
     // Proptest runs hundreds of cases per test; don't write a snapshot file
@@ -201,6 +205,10 @@ enum Ending {
     TimeoutSettle {
         by_payee: bool,
     },
+    MutualCancel {
+        submitted: bool,
+        bps: u32,
+    },
 }
 
 fn ending() -> impl Strategy<Value = Ending> {
@@ -219,6 +227,16 @@ fn ending() -> impl Strategy<Value = Ending> {
         }),
         Just(Ending::Resolve {
             by_payee: false,
+            bps: BPS_DENOMINATOR
+        }),
+        (any::<bool>(), 0u32..=BPS_DENOMINATOR)
+            .prop_map(|(submitted, bps)| Ending::MutualCancel { submitted, bps }),
+        Just(Ending::MutualCancel {
+            submitted: false,
+            bps: 0
+        }),
+        Just(Ending::MutualCancel {
+            submitted: true,
             bps: BPS_DENOMINATOR
         }),
     ]
@@ -304,6 +322,12 @@ proptest! {
                         w.advance(1);
                         w.escrow.settle_dispute_after_timeout(&id);
                     }
+                    Ending::MutualCancel { submitted, bps } => {
+                        if submitted {
+                            w.escrow.submit(&id, &w.evidence(0xaa));
+                        }
+                        w.escrow.mutual_cancel(&id, &bps);
+                    }
                     Ending::RefundUnassigned => unreachable!(),
                 }
             }
@@ -329,7 +353,7 @@ proptest! {
                 let (net, fee) = split_fee(amount, fee_bps);
                 (0, net, fee)
             }
-            Ending::Resolve { bps, .. } => {
+            Ending::Resolve { bps, .. } | Ending::MutualCancel { bps, .. } => {
                 let gp = bps_of(amount, bps);
                 let gc = amount - gp;
                 let (np, fp) = split_fee(gp, fee_bps);
@@ -369,6 +393,135 @@ proptest! {
         prop_assert!(w.escrow.try_refund(&id).is_err());
         prop_assert!(w.escrow.try_resolve(&id, &0).is_err());
         prop_assert!(w.escrow.try_settle_dispute_after_timeout(&id).is_err());
+        prop_assert!(w.escrow.try_mutual_cancel(&id, &5_000).is_err());
+        prop_assert_eq!(w.held(), 0);
+    }
+
+    #[test]
+    fn p7_batch_fund_conserves_every_task_separately(
+        items in proptest::collection::vec(
+            (
+                prop_oneof![1 => 1i128..=50, 9 => 1i128..=1_000_000_000i128],
+                1u64..=MAX_DEADLINE_SECS,
+                ending(),
+            ),
+            1..=MAX_FUND_BATCH as usize,
+        ),
+        extra in 0i128..=1_000_000i128,
+        window in MIN_REVIEW_WINDOW_SECS..=7 * 24 * 3600,
+        fee_bps in prop_oneof![1 => Just(0u32), 1 => Just(MAX_FEE_BPS), 8 => 0u32..=MAX_FEE_BPS],
+    ) {
+        let total: i128 = items.iter().map(|(a, _, _)| *a).sum();
+        let w = World::new(window, total + extra);
+        if fee_bps > 0 {
+            w.escrow.set_treasury(&w.treasuries[0]);
+            w.escrow.set_fee_bps(&fee_bps);
+        }
+        let client = w.addr(Who::Client).clone();
+        let payee = w.addr(Who::PayeeA).clone();
+
+        let mut batch = soroban_sdk::Vec::new(&w.env);
+        for (idx, (amount, deadline_in, _)) in items.iter().enumerate() {
+            let mut raw = [0u8; 32];
+            raw[0] = (idx as u8) + 1;
+            let id = BytesN::from_array(&w.env, &raw);
+            batch.push_back(BatchFundInput {
+                task_id: id,
+                amount: *amount,
+                deadline: START + *deadline_in,
+            });
+        }
+        let funded = w.escrow.batch_fund(&client, &w.token.address, &batch);
+        prop_assert_eq!(funded.len() as usize, items.len());
+        prop_assert_eq!(w.held(), total);
+        prop_assert_eq!(w.balance(Who::Client), extra);
+
+        let mut expected_held = total;
+        let mut expected_payee_total = 0i128;
+        let mut expected_client_gain = 0i128;
+        let mut expected_treasury_total = 0i128;
+
+        // Phase 1: assign and submit at START before any time advances, so
+        // earlier tasks advancing time never cause later tasks' assign/submit
+        // deadlines to expire.
+        for (idx, (_, _, end)) in items.iter().enumerate() {
+            let id = funded.get(idx as u32).unwrap();
+            match end {
+                Ending::RefundUnassigned => {}
+                Ending::Approve | Ending::Claim => {
+                    w.escrow.assign(&id, &payee);
+                    w.escrow.submit(&id, &w.evidence(idx as u8));
+                }
+                Ending::RefundAfterDeadline => {
+                    w.escrow.assign(&id, &payee);
+                }
+                Ending::Resolve { by_payee, .. } | Ending::TimeoutSettle { by_payee } => {
+                    w.escrow.assign(&id, &payee);
+                    if *by_payee {
+                        w.escrow.submit(&id, &w.evidence(idx as u8));
+                    }
+                }
+                Ending::MutualCancel { submitted, .. } => {
+                    w.escrow.assign(&id, &payee);
+                    if *submitted {
+                        w.escrow.submit(&id, &w.evidence(idx as u8));
+                    }
+                }
+            }
+        }
+
+        for (idx, (amount, deadline_in, end)) in items.iter().enumerate() {
+            let id = funded.get(idx as u32).unwrap();
+            let deadline = START + *deadline_in;
+            match end {
+                Ending::RefundUnassigned => {
+                    w.escrow.refund(&id);
+                }
+                Ending::Approve => {
+                    w.escrow.approve(&id);
+                }
+                Ending::Claim => {
+                    w.advance(window);
+                    w.escrow.claim(&id);
+                }
+                Ending::RefundAfterDeadline => {
+                    let target = deadline + window + 1;
+                    if w.env.ledger().timestamp() < target {
+                        w.env.ledger().set_timestamp(target);
+                    }
+                    w.escrow.refund(&id);
+                }
+                Ending::Resolve { by_payee, bps } => {
+                    w.escrow.dispute(&id, if *by_payee { &payee } else { &client });
+                    w.escrow.resolve(&id, bps);
+                }
+                Ending::TimeoutSettle { by_payee } => {
+                    w.escrow.dispute(&id, if *by_payee { &payee } else { &client });
+                    w.advance(DEFAULT_DISPUTE_TIMEOUT_SECS);
+                    w.escrow.settle_dispute_after_timeout(&id);
+                }
+                Ending::MutualCancel { bps, .. } => {
+                    w.escrow.mutual_cancel(&id, bps);
+                }
+            }
+
+            let payout = w.escrow.get_task_payout(&id).unwrap();
+            prop_assert_eq!(
+                payout.payee_amount + payout.client_amount + payout.fee_amount,
+                *amount,
+                "per-task conservation failed for batch item {}",
+                idx
+            );
+            expected_held -= *amount;
+            expected_payee_total += payout.payee_amount;
+            expected_client_gain += payout.client_amount;
+            expected_treasury_total += payout.fee_amount;
+
+            prop_assert_eq!(w.held(), expected_held);
+            prop_assert_eq!(w.balance(Who::PayeeA), expected_payee_total);
+            prop_assert_eq!(w.balance(Who::Client) - extra, expected_client_gain);
+            prop_assert_eq!(w.treasury_balance(0), expected_treasury_total);
+        }
         prop_assert_eq!(w.held(), 0);
     }
 }
@@ -383,6 +536,10 @@ enum Op {
         task: usize,
         amount: i128,
         deadline_in: u64,
+    },
+    TopUp {
+        task: usize,
+        amount: i128,
     },
     Assign {
         task: usize,
@@ -474,6 +631,11 @@ fn op() -> impl Strategy<Value = Op> {
             ],
         )
             .prop_map(|(task, amount, deadline_in)| Op::Fund { task, amount, deadline_in }),
+        2 => (
+            task.clone(),
+            prop_oneof![1 => -5i128..=0, 9 => 1i128..=MAX_TOP_UP],
+        )
+            .prop_map(|(task, amount)| Op::TopUp { task, amount }),
         // Assigning the client must fail; the outsider is never assigned, so
         // it stays a non-party for disputes.
         3 => (
@@ -655,6 +817,22 @@ impl Model {
                     rejected_at: 0,
                     state: TaskState::Funded,
                 });
+                self.balances[Who::Client as usize] -= amount;
+                self.held += amount;
+                Ok(())
+            }
+            Op::TopUp { task, amount } => {
+                let t = self.task(task)?;
+                if t.state != TaskState::Funded {
+                    return Err(Error::InvalidState);
+                }
+                if now >= t.deadline {
+                    return Err(Error::DeadlinePassed);
+                }
+                if amount <= 0 {
+                    return Err(Error::InvalidAmount);
+                }
+                self.tasks[task].as_mut().unwrap().amount += amount;
                 self.balances[Who::Client as usize] -= amount;
                 self.held += amount;
                 Ok(())
@@ -867,6 +1045,7 @@ fn run(w: &World, op: &Op, step: u8) -> Result<(), Error> {
             &amount,
             &(w.now() + deadline_in),
         )),
+        Op::TopUp { task, amount } => outcome(e.try_top_up(&w.tid(task), &amount)),
         Op::Assign { task, to } => outcome(e.try_assign(&w.tid(task), w.addr(to))),
         Op::Submit { task } => outcome(e.try_submit(&w.tid(task), &w.evidence(step))),
         Op::Reject { task } => outcome(e.try_reject(&w.tid(task))),
@@ -897,11 +1076,11 @@ proptest! {
     #[test]
     fn p2_random_sequences_match_the_model(
         window in MIN_REVIEW_WINDOW_SECS..=7200,
-        ops in proptest::collection::vec(op(), 1..80),
+        ops in proptest::collection::vec(op(), 1..MAX_OPS),
     ) {
-        // Enough for every possible fund, so a failed transfer never hides
-        // a contract bug.
-        let start_balance = MAX_AMOUNT * TASKS as i128;
+        // Enough for every possible fund and top-up, so a failed transfer
+        // never hides a contract bug.
+        let start_balance = MAX_AMOUNT * TASKS as i128 + MAX_TOP_UP * MAX_OPS as i128;
         let w = World::new(window, start_balance);
         let mut m = Model {
             window,
@@ -1676,6 +1855,13 @@ proptest! {
                     w.advance(DEFAULT_DISPUTE_TIMEOUT_SECS);
                     w.escrow.settle_dispute_after_timeout(&id);
                 }
+                Ending::MutualCancel { submitted, bps } => {
+                    w.escrow.assign(&id, &payee);
+                    if submitted {
+                        w.escrow.submit(&id, &w.evidence(0xaa));
+                    }
+                    w.escrow.mutual_cancel(&id, &bps);
+                }
             }
 
             (
@@ -1784,5 +1970,58 @@ proptest! {
         prop_assert!(fee >= 0 && net >= 0);
         prop_assert_eq!(bps_of(amount, 10_000), amount);
         prop_assert_eq!(bps_of(amount, 0), 0);
+    }
+}
+proptest! {
+ #![proptest_config(ProptestConfig::with_cases(32))]
+ #[test]
+ fn milestone_conservation(amounts in proptest::collection::vec(1i128..100000,1..=10), count in 0usize..=10, rate in 0u32..=MAX_FEE_BPS, split in 0u32..=10000) {
+    let total=amounts.iter().sum::<i128>();
+    let w=World::new(MIN_REVIEW_WINDOW_SECS,total);
+    let c=&w.escrow;
+    let id=BytesN::from_array(&w.env,&[9;32]);
+    c.set_treasury(&w.treasuries[0]);
+    c.set_fee_bps(&rate);
+    let mut terms=soroban_sdk::Vec::new(&w.env);
+    for value in &amounts { terms.push_back((*value,w.now()+3600)); }
+    c.fund_milestones(&id,w.addr(Who::Client),&w.token.address,&total,&terms);
+    c.assign(&id,w.addr(Who::PayeeA));
+    let balances=|| w.held()+w.balance(Who::Client)+w.balance(Who::PayeeA)+w.treasury_balance(0);
+    let mut paid=0;
+    for (index,value) in amounts.iter().take(count).enumerate(){
+        let i=index as u32;
+        c.submit_milestone(&id,&i,&id);
+        c.approve_milestone(&id,&i);
+        paid+=value;
+        prop_assert_eq!(c.get_schedule(&id).paid_total,paid);
+        prop_assert_eq!(w.held(),total-paid);
+        prop_assert_eq!(balances(),total);
+    }
+    if paid<total{
+        c.dispute(&id,w.addr(Who::Client));
+        c.resolve(&id,&split);
+    }
+    prop_assert_eq!(w.held(),0);
+    prop_assert_eq!(balances(),total);
+ }
+}
+
+proptest! {
+    #[test]
+    fn only_current_admin_can_configure(accepted in any::<bool>(),role in 0usize..3,window in MIN_REVIEW_WINDOW_SECS..=MAX_REVIEW_WINDOW_SECS){
+        use soroban_sdk::{IntoVal,testutils::{MockAuth,MockAuthInvoke}};
+        let w=World::new(MIN_REVIEW_WINDOW_SECS,100);
+        let c=&w.escrow;
+        let original=c.get_config().admin;
+        let next=w.addr(Who::PayeeA);
+        c.propose_admin(next);
+        if accepted { c.accept_admin(); }
+        let signer=[&original,next,w.addr(Who::Outsider)][role];
+        let allowed=signer==if accepted {next} else {&original};
+        w.env.mock_auths(&[MockAuth{address:signer,invoke:&MockAuthInvoke{
+            contract:&c.address,fn_name:"set_review_window",args:(window,).into_val(&w.env),sub_invokes:&[]
+        }}]);
+        prop_assert_eq!(c.try_set_review_window(&window).is_ok(),allowed);
+        prop_assert_eq!(c.get_config().review_window,if allowed {window} else {MIN_REVIEW_WINDOW_SECS});
     }
 }

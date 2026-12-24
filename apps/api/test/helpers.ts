@@ -31,8 +31,19 @@ export interface SetupOptions {
   artifactMaxBytes?: number;
   artifactMaxPerTask?: number;
   artifactContentTypes?: string;
+  assets?: { code: string; contractId: string; decimals: number }[];
   adminApiKey?: string;
+  /** API_RATE_LIMITS value; null uses the production defaults (tests get high limits). */
+  rateLimits?: string | null;
 }
+
+const TEST_RATE_LIMITS = JSON.stringify({
+  default: {
+    ip: { max: 100_000, windowMs: 60_000 },
+    user: { max: 100_000, windowMs: 60_000 },
+  },
+  routes: {},
+});
 
 export async function setup(options: SetupOptions = {}): Promise<Harness> {
   const db = createPool(DB_URL);
@@ -46,10 +57,11 @@ export async function setup(options: SetupOptions = {}): Promise<Harness> {
     DATABASE_URL: DB_URL,
     ESCROW_CONTRACT_ID: contractId,
     ARBITER_ADDRESS: arbiter.publicKey(),
-    ADMIN_ADDRESS: admin.publicKey(),
-    ASSETS: JSON.stringify([
-      { code: "XLM", contractId: StrKey.encodeContract(Buffer.alloc(32, 1)), decimals: 7 },
-    ]),
+    ASSETS: JSON.stringify(
+      options.assets ?? [
+        { code: "XLM", contractId: StrKey.encodeContract(Buffer.alloc(32, 1)), decimals: 7 },
+      ],
+    ),
     SEP10_SERVER_SECRET: Keypair.random().secret(),
     LOG_LEVEL: "silent",
     ARTIFACT_DIR: artifactDir,
@@ -61,6 +73,9 @@ export async function setup(options: SetupOptions = {}): Promise<Harness> {
     ...(options.artifactContentTypes
       ? { ARTIFACT_ALLOWED_CONTENT_TYPES: options.artifactContentTypes }
       : {}),
+    ...(options.rateLimits === null
+      ? {}
+      : { API_RATE_LIMITS: options.rateLimits ?? TEST_RATE_LIMITS }),
   });
   const chain = new FakeChain(contractId, PASS);
   const app = buildApp({ config, db, chain });

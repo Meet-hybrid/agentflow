@@ -24,7 +24,12 @@
     "db:migrate": "pnpm --filter @agentflow/api run migrate"
   },
   "pnpm": {
-    "onlyBuiltDependencies": []
+    "onlyBuiltDependencies": [],
+    "overrides": {
+      "axios@>=1.7.6 <1.21.0": "^1.21.0",
+      "es-toolkit@>=1.26.0 <1.53.1": "^1.53.1",
+      "zod@<4.6.6": "4.6.7"
+    }
   },
   "devDependencies": {
     "@biomejs/biome": "2.6.8",

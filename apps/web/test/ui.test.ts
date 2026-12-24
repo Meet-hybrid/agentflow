@@ -1,5 +1,5 @@
 import { describe, expect, it } from "vitest";
-import { parseSseFrames } from "../src/api.ts";
+import { ApiError, parseSseFrames } from "../src/api.ts";
 import { explorer, short } from "../src/components/ui.tsx";
 import {
   readPendingChainOps,
@@ -24,21 +24,38 @@ describe("explorer links", () => {
   });
 });
 
-import { marketplaceQuery, parseMarketplaceFilters } from "../src/pages/Marketplace.tsx";
+import {
+  marketplaceQuery,
+  parseMarketplaceFilters,
+  searchSnippetParts,
+} from "../src/pages/Marketplace.tsx";
 
 describe("marketplace filters (#86)", () => {
   it("defaults to open and round-trips through the URL query", () => {
     expect(parseMarketplaceFilters(new URLSearchParams()).status).toEqual(["open"]);
     const f = parseMarketplaceFilters(
-      new URLSearchParams("status=open&status=paid&taskType=js-function&minReward=2&maxReward=9"),
+      new URLSearchParams(
+        "q=hello+world&status=open&status=paid&taskType=js-function&minReward=2&maxReward=9",
+      ),
     );
     expect(f).toEqual({
+      q: "hello world",
       status: ["open", "paid"],
       taskType: "js-function",
       minReward: "2",
       maxReward: "9",
     });
     expect(parseMarketplaceFilters(marketplaceQuery(f))).toEqual(f);
+  });
+  it("keeps search and filters together and removes q when cleared", () => {
+    const filters = parseMarketplaceFilters(
+      new URLSearchParams("q=needle&status=paid&taskType=js-function"),
+    );
+    expect(marketplaceQuery(filters).get("q")).toBe("needle");
+    const cleared = marketplaceQuery({ ...filters, q: "" });
+    expect(cleared.has("q")).toBe(false);
+    expect(cleared.get("status")).toBe("paid");
+    expect(cleared.get("taskType")).toBe("js-function");
   });
   it("keeps a non-default sort in the URL query", () => {
     const f = parseMarketplaceFilters(new URLSearchParams("sort=reward_desc"));
@@ -49,6 +66,13 @@ describe("marketplace filters (#86)", () => {
       expect(parsed.sort, qs).toBeUndefined();
       expect(marketplaceQuery(parsed).has("sort"), qs).toBe(false);
     }
+  });
+  it("shows search matches as text, never as markup from a task", () => {
+    expect(searchSnippetParts("&lt;img src=x&gt; <mark>cobalt</mark> &amp;lt;")).toEqual([
+      { text: "<img src=x> ", match: false },
+      { text: "cobalt", match: true },
+      { text: " &lt;", match: false },
+    ]);
   });
   it("ignores unknown statuses and types", () => {
     const f = parseMarketplaceFilters(new URLSearchParams("status=bogus&taskType=nope"));
@@ -75,7 +99,15 @@ describe("agent profile states (#89)", () => {
   });
 });
 
-import { templateToForm } from "../src/pages/CreateTask.tsx";
+import {
+  draftResumePath,
+  draftSaveTarget,
+  fundingHandoffPath,
+  isStaleDraftConflict,
+  TASK_CREATION_STEPS,
+  templateToForm,
+  validateCreationStep,
+} from "../src/pages/CreateTask.tsx";
 
 describe("loading a template into the form (#92)", () => {
   it("fills the form and sets the deadline from the stored length", () => {
@@ -138,6 +170,56 @@ describe("loading a template into the form (#92)", () => {
     expect(f.title).toBe("Sales for eu");
     expect(f.csv).toContain("eu,10");
     expect(f.amount).toBe("2.5");
+  });
+
+  describe("draft creation wizard (#130)", () => {
+    const now = Date.UTC(2026, 11, 19, 12, 0, 0);
+    const values = {
+      title: "Create a report",
+      description: "Summarize records.",
+      acceptanceCriteria: "Output is accurate.",
+      spec: {
+        type: "csv-aggregate" as const,
+        version: 1 as const,
+        csv: "region,value\neu,2\n",
+        groupBy: "region",
+        metrics: [{ column: "value", op: "sum" as const }],
+        decimals: 2,
+      },
+      reward: { asset: "XLM", amount: "1.0000001" },
+      deadline: new Date(now + 3_600_000).toISOString(),
+    };
+    it("validates the ordered basics, specification, and reward steps", () => {
+      expect(TASK_CREATION_STEPS).toHaveLength(4);
+      expect(validateCreationStep(0, { ...values, title: "" }, now)).toHaveLength(1);
+      expect(validateCreationStep(0, values, now)).toEqual([]);
+      expect(validateCreationStep(1, values, now)).toEqual([]);
+      expect(validateCreationStep(2, values, now)).toEqual([]);
+      expect(
+        validateCreationStep(
+          2,
+          { ...values, reward: { ...values.reward, amount: "1.12345678" } },
+          now,
+        ),
+      ).toHaveLength(1);
+    });
+
+    it("builds save, resume, conflict-reload, and funding handoff routes", () => {
+      expect(draftSaveTarget(null, null)).toEqual({
+        method: "POST",
+        path: "/tasks",
+        updatedAt: null,
+      });
+      expect(draftSaveTarget("draft-1", "2026-01-01T00:00:00.000000Z")).toEqual({
+        method: "PATCH",
+        path: "/tasks/draft-1",
+        updatedAt: "2026-01-01T00:00:00.000000Z",
+      });
+      expect(draftResumePath("draft-1")).toBe("/tasks/draft-1");
+      expect(fundingHandoffPath("draft-1")).toBe("/tasks/draft-1");
+      expect(isStaleDraftConflict(new ApiError(409, "DRAFT_STALE", "stale"))).toBe(true);
+      expect(isStaleDraftConflict(new Error("network"))).toBe(false);
+    });
   });
 });
 
