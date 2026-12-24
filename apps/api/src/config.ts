@@ -141,7 +141,16 @@ const envSchema = z.object({
       }
       return types;
     }),
-  LOG_LEVEL: z.enum(["fatal", "error", "warn", "info", "debug", "trace", "silent"]).default("info"),
+  LOG_LEVEL: z
+    .enum(["fatal", "error", "warn", "info", "debug", "trace", "silent"], {
+      error: "must be one of fatal, error, warn, info, debug, trace, silent",
+    })
+    .default("info"),
+  /** Run the background worker in-process with the API (set to 0 to disable). */
+  RUN_WORKER: z
+    .enum(["0", "1"], { error: "must be 0 or 1" })
+    .default("1")
+    .transform((v) => v === "1"),
   /** Optional admin key for querying audit logs (GET /admin/audit-logs). */
   ADMIN_API_KEY: z.string().min(16).optional(),
 });
