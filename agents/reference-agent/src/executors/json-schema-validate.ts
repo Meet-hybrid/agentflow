@@ -1,18 +1,24 @@
+import { fileURLToPath } from "node:url";
 import {
   hashJson,
   type JsonSchemaValidateSpec,
   jsonSchemaValidateSpecSchema,
 } from "@agentflow/shared";
-import type { TaskExecutor } from "./index.ts";
+import { runSandboxed } from "../sandbox.ts";
+import type { ExecutorSandboxOptions, TaskExecutor } from "./index.ts";
 
-/** Build the executor with a caller-provided execution adapter. */
-export function jsonSchemaValidateExecutor(
-  execute: (spec: JsonSchemaValidateSpec, timeoutMs: number) => Promise<unknown>,
-): TaskExecutor {
+const ENTRY = fileURLToPath(new URL("./json-schema-validate-entry.ts", import.meta.url));
+
+/**
+ * The json-schema-validate executor. Validation runs in the same locked-down
+ * sandbox as csv-aggregate (the process sandbox by default, or a container
+ * when selected for this executor).
+ */
+export function jsonSchemaValidateExecutorFor(sandbox: ExecutorSandboxOptions = {}): TaskExecutor {
   return {
     taskType: "json-schema-validate",
     id: "agentflow-reference/json-schema-validate@1",
-    description: "deterministic JSON Schema validation",
+    description: "deterministic JSON Schema validation running in a sandbox",
     verifiedClaim: "matches the platform's deterministic recomputation",
 
     evaluate(spec) {
@@ -26,9 +32,9 @@ export function jsonSchemaValidateExecutor(
     },
 
     async execute(spec, { timeoutMs }) {
-      const parsed = jsonSchemaValidateSpecSchema.parse(spec);
+      const parsed: JsonSchemaValidateSpec = jsonSchemaValidateSpecSchema.parse(spec);
       const started = new Date();
-      const output = await execute(parsed, timeoutMs);
+      const output = await runSandboxed(ENTRY, { spec: parsed }, { timeoutMs, ...sandbox });
       const finished = new Date();
       return {
         output,
@@ -49,3 +55,5 @@ export function jsonSchemaValidateExecutor(
     },
   };
 }
+
+export const jsonSchemaValidateExecutor: TaskExecutor = jsonSchemaValidateExecutorFor();
