@@ -1,6 +1,7 @@
 import {
   createTaskRequest,
   jsFunctionSpecSchema,
+  regexExtractSpecSchema,
   runCsvAggregate,
   substituteTaskTemplate,
   type TaskTemplateRequest,
@@ -56,6 +57,20 @@ function validate(config: Config, req: Partial<TaskTemplateRequest>) {
   if (req.spec && taskTemplateVariableNames(req.spec).length === 0) {
     if (req.spec.type === "js-function") {
       const result = jsFunctionSpecSchema.safeParse(req.spec);
+      if (!result.success) {
+        throw badRequest(
+          "task input is invalid",
+          result.error.issues.map((issue) => ({
+            path: issue.path.join("."),
+            message: issue.message,
+          })),
+        );
+      }
+      return;
+    }
+    if (req.spec.type === "regex-extract") {
+      // The pattern itself runs, isolated, when a task is created from the template.
+      const result = regexExtractSpecSchema.safeParse(req.spec);
       if (!result.success) {
         throw badRequest(
           "task input is invalid",

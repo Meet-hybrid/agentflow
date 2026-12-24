@@ -5,7 +5,8 @@
   "type": "module",
   "exports": {
     ".": "./src/index.ts",
-    "./js-function-runner": "./src/js-function-runner.ts"
+    "./js-function-runner": "./src/js-function-runner.ts",
+    "./regex-extract-runner": "./src/regex-extract-runner.ts"
   },
   "scripts": {
     "typecheck": "tsc -p tsconfig.json",
@@ -14,6 +15,7 @@
   "dependencies": {
     "@jitl/quickjs-wasmfile-release-sync": "0.32.0",
     "quickjs-emscripten-core": "0.32.0",
+    "safe-regex2": "5.1.2",
     "zod": "4.6.7"
   },
   "devDependencies": {
