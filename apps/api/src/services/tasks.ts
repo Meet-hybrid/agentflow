@@ -180,6 +180,26 @@ export async function recordEvent(
     ]);
     if (e.to && e.to !== e.from) {
       await enqueueWebhookDeliveries(q, e.taskId, eventId, e.from ?? null, e.to, e.action);
+    } else if (e.action === "apply") {
+      await enqueueWebhookDeliveries(
+        q,
+        e.taskId,
+        eventId,
+        null,
+        null,
+        e.action,
+        "task.application_received",
+      );
+    } else if (e.action === "extend_deadline_confirmed") {
+      await enqueueWebhookDeliveries(
+        q,
+        e.taskId,
+        eventId,
+        null,
+        null,
+        e.action,
+        "task.deadline_extended",
+      );
     }
   }
 }
@@ -285,6 +305,8 @@ export async function createTask(
       to: "draft",
       detail: req.isPrivate ? { isPrivate: true } : {},
     });
+    // A receipt for the client, so the usual "skip the actor" rule does not apply.
+    await notify(tx, id, "created", id, [user.id], null);
     const created = await getTask(tx, id);
     if (req.invitedAddresses?.length) {
       await insertInvitesTx(tx, created, user, req.invitedAddresses);
@@ -1633,6 +1655,9 @@ export function redactHiddenTests<T>(value: T): T {
 }
 
 const titles: Record<NotificationType, string> = {
+  created: "Task created",
+  funded: "Task funded",
+  deadline_extended: "Deadline extended",
   application: "New application",
   assignment: "Task assigned",
   submission: "Submission ready for review",
@@ -1660,6 +1685,18 @@ export async function notify(
  where t.id=$1 and u.id=any($5::uuid[]) and u.id is distinct from $6::uuid
  and not exists (select 1 from notification_preferences p where p.user_id=u.id and p.type=$2::text and not p.in_app)
  on conflict(recipient_id,dedupe_key) do nothing`,
+    [taskId, type, titles[type], [taskId, type, eventId].join(":"), recipients, actor],
+  );
+  // Email is a separate channel: it needs a confirmed address and has its own toggle.
+  await tx.query(
+    `insert into email_deliveries (user_id, task_id, type, title, body, dedupe_key)
+     select distinct e.user_id, t.id, $2::text, $3::text, t.title, $4::text
+     from notification_emails e cross join tasks t
+     where t.id = $1 and e.user_id = any($5::uuid[]) and e.user_id is distinct from $6::uuid
+       and e.verified_at is not null
+       and not exists (select 1 from notification_preferences p
+                       where p.user_id = e.user_id and p.type = $2::text and not p.email)
+     on conflict (user_id, dedupe_key) do nothing`,
     [taskId, type, titles[type], [taskId, type, eventId].join(":"), recipients, actor],
   );
 }

@@ -605,6 +605,9 @@ export const createAgentKeyRequest = z
   })
   .strict();
 export const notificationTypes = [
+  "created",
+  "funded",
+  "deadline_extended",
   "application",
   "assignment",
   "submission",
@@ -626,11 +629,32 @@ export const notificationQuery = z.object({
   limit: z.coerce.number().int().min(1).max(100).default(20),
 });
 export const notificationPreferenceRequest = z
-  .object({ type: z.enum(notificationTypes), inApp: z.boolean() })
+  .object({
+    type: z.enum(notificationTypes),
+    inApp: z.boolean().optional(),
+    email: z.boolean().optional(),
+  })
+  .strict()
+  .refine((p) => p.inApp !== undefined || p.email !== undefined, "set inApp, email or both");
+export const notificationEmailRequest = z
+  .object({ address: z.string().trim().max(254).pipe(z.email()) })
   .strict();
+export const notificationEmailVerifyRequest = z
+  .object({ code: z.string().trim().min(1).max(32) })
+  .strict();
+export const deadLetterQuery = z.object({
+  limit: z.coerce.number().int().min(1).max(100).default(50),
+});
 export interface NotificationPreference {
   type: NotificationType;
   inApp: boolean;
+  email: boolean;
+}
+export interface NotificationPreferences {
+  preferences: NotificationPreference[];
+  /** False when this deployment has no email provider configured. */
+  emailAvailable: boolean;
+  email: { address: string; verified: boolean } | null;
 }
 export interface TaskNotification {
   id: string;

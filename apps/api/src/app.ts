@@ -13,13 +13,15 @@ import {
   createTaskInvitesRequest,
   createTaskRequest,
   createTeamRequest,
+  deadLetterQuery,
   disputeCaseSubmissionSchema,
   historyQuery,
   instantiateTaskTemplateRequest,
+  notificationEmailRequest,
+  notificationEmailVerifyRequest,
   notificationId,
   notificationPreferenceRequest,
   notificationQuery,
-  notificationTypes,
   prepareChainOpRequest,
   registerAgentRequest,
   reputationReviewsQuery,
@@ -119,6 +121,15 @@ import {
   submitSigned,
   syncTask,
 } from "./services/chain.ts";
+import {
+  getPreferences,
+  listDeadLetters,
+  removeEmailAddress,
+  retryDeadLetter,
+  setEmailAddress,
+  setPreference,
+  verifyEmailAddress,
+} from "./services/email.ts";
 import {
   createInvites,
   listInvites,
@@ -345,7 +356,7 @@ export function buildApp({ config, db, chain }: AppDeps) {
   app.addHook("onRequest", async (req) => {
     const url = req.routeOptions.url ?? "";
     const authHeader = req.headers.authorization;
-    const isAdminRoute = url === "/admin/audit-logs";
+    const isAdminRoute = url.startsWith("/admin/");
     if (
       !isAdminRoute ||
       authHeader?.startsWith("Bearer afs_") ||
@@ -564,6 +575,18 @@ export function buildApp({ config, db, chain }: AppDeps) {
     requireAdmin(config, req);
     return listAuditLogs(db, parse(auditLogQuery, req.query));
   });
+  app.get("/admin/dead-letters", async (req) => {
+    requireAdmin(config, req);
+    return listDeadLetters(db, parse(deadLetterQuery, req.query).limit);
+  });
+  app.post("/admin/dead-letters/:channel/:id/retry", async (req) => {
+    requireAdmin(config, req);
+    const { channel, id } = parse(
+      z.object({ channel: z.enum(["email", "webhook"]), id: notificationId }),
+      req.params,
+    );
+    return retryDeadLetter(db, channel, id);
+  });
 
   // ----- Auth -----------------------------------------------------------------
 
@@ -657,23 +680,19 @@ export function buildApp({ config, db, chain }: AppDeps) {
     return confirmAccountDeletion(db, config, who, code);
   });
 
-  app.get("/notifications/preferences", async (req) => {
-    const { rows } = await db.query<{ type: string; in_app: boolean }>(
-      "select type, in_app from notification_preferences where user_id = $1",
-      [user(req).id],
-    );
-    const off = new Set(rows.filter((r) => !r.in_app).map((r) => r.type));
-    return { preferences: notificationTypes.map((type) => ({ type, inApp: !off.has(type) })) };
-  });
-  app.put("/notifications/preferences", async (req) => {
-    const { type, inApp } = parse(notificationPreferenceRequest, req.body);
-    await db.query(
-      `insert into notification_preferences (user_id, type, in_app) values ($1, $2, $3)
-       on conflict (user_id, type) do update set in_app = excluded.in_app, updated_at = now()`,
-      [user(req).id, type, inApp],
-    );
-    return { type, inApp };
-  });
+  app.get("/notifications/preferences", async (req) => getPreferences(db, config, user(req).id));
+  app.put("/notifications/preferences", async (req) =>
+    setPreference(db, user(req).id, parse(notificationPreferenceRequest, req.body)),
+  );
+  // Sends mail to an address nobody has confirmed yet, so keep it scarce.
+  const emailLimit = { config: { rateLimit: { max: 5, timeWindow: "1 hour" } } };
+  app.put("/notifications/email", emailLimit, async (req) =>
+    setEmailAddress(db, config, user(req).id, parse(notificationEmailRequest, req.body).address),
+  );
+  app.post("/notifications/email/verify", async (req) =>
+    verifyEmailAddress(db, user(req).id, parse(notificationEmailVerifyRequest, req.body).code),
+  );
+  app.delete("/notifications/email", async (req) => removeEmailAddress(db, user(req).id));
   app.get("/notifications", async (req) => {
     const who = user(req);
     const { cursor, limit } = parse(notificationQuery, req.query);

@@ -146,7 +146,7 @@ jobs:
       - name: Run hostile samples in the container
         env:
           AGENTFLOW_EXECUTOR_IMAGE: agentflow-executor
-        run: pnpm --filter @agentflow/shared exec vitest run test/js-function-container.test.ts
+        run: pnpm --filter @agentflow/shared run test test/js-function-container.test.ts
 
   board:
     name: Board
