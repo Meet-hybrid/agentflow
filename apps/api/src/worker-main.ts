@@ -37,6 +37,7 @@ const stop = startWorker({
   events: chain.client,
   log,
   arbiterAddress: config.ARBITER_ADDRESS,
+  email: config,
 });
 log.info({}, "worker started");
 process.on("SIGTERM", async () => {

@@ -155,6 +155,16 @@ const envSchema = z.object({
     .min(1, "must be between 1 and 720")
     .max(720, "must be between 1 and 720")
     .default(24),
+  /**
+   * Where js-function submissions are verified: `process` is a locked-down
+   * child process (cannot block the network); `container` is a container with
+   * no network (#214).
+   */
+  EXECUTOR_MODE: z.enum(["process", "container"]).default("process"),
+  /** Executor image, built from services/executor/Dockerfile. */
+  EXECUTOR_IMAGE: z.string().min(1, "must not be empty").default("agentflow-executor"),
+  /** Container CLI used for `container` mode. */
+  EXECUTOR_CLI: z.string().min(1, "must not be empty").default("docker"),
   /** Local directory holding content-addressed artifact files (named by SHA-256). */
   ARTIFACT_DIR: z.string().min(1, "must not be empty").default(".agentflow/artifacts"),
   /** Largest single artifact upload, in bytes. */
@@ -195,6 +205,11 @@ const envSchema = z.object({
       }
       return types;
     }),
+  /** HTTP email API that accepts {from, to, subject, text} with a bearer key (#217). */
+  EMAIL_API_URL: z.url({ protocol: /^https$/, error: "must be an https URL" }).optional(),
+  EMAIL_API_KEY: z.string().min(1, "must not be empty").optional(),
+  /** Sender, for example "AgentFlow <notices@example.com>". */
+  EMAIL_FROM: z.string().min(3, "must not be empty").optional(),
   LOG_LEVEL: z
     .enum(["fatal", "error", "warn", "info", "debug", "trace", "silent"], {
       error: "must be one of fatal, error, warn, info, debug, trace, silent",
@@ -281,6 +296,10 @@ export async function loadWorkerConfig(env: NodeJS.ProcessEnv = process.env) {
     STELLAR_NETWORK_PASSPHRASE: true,
     ESCROW_CONTRACT_ID: true,
     ARBITER_ADDRESS: true,
+    WEB_ORIGIN: true,
+    EMAIL_API_URL: true,
+    EMAIL_API_KEY: true,
+    EMAIL_FROM: true,
   });
   const parsed = schema.safeParse({
     ...env,

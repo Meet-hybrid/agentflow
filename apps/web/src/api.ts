@@ -504,6 +504,8 @@ export interface SubmissionRevision {
     hiddenTestsPassed?: boolean;
     failures?: { test: number; error?: string; actual?: unknown; expected?: unknown }[];
   };
+  /** Only in the client's view: how many hidden tests passed. */
+  hiddenTestCounts?: { passed: number; total: number };
   created_at: string;
 }
 
