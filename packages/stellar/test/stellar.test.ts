@@ -250,6 +250,7 @@ describe("inspectEscrowTx", () => {
     taskId: TASK,
     source: signer.publicKey(),
     maxFee: 10_000_000n,
+    args: [TASK],
   };
 
   it("decodes the invocation and accepts the expected call", async () => {
@@ -289,5 +290,16 @@ describe("inspectEscrowTx", () => {
       .setTimeout(300)
       .build();
     expect(() => inspectEscrowTx(tx.toXdr(), PASS)).toThrow(/1 operation/);
+  });
+
+  it("refuses decoded calls whose complete argument list differs from expectations", async () => {
+    const { assertEscrowTx, inspectEscrowTx } = await import("../src/index.ts");
+    const invocation = inspectEscrowTx(buildTx(signer).toXdr(), PASS);
+    expect(() => assertEscrowTx(invocation, { ...expected, args: ["cd".repeat(32)] })).toThrow(
+      /argument 1 does not match/,
+    );
+    expect(() => assertEscrowTx(invocation, { ...expected, args: [TASK, "unexpected"] })).toThrow(
+      /argument count/,
+    );
   });
 });

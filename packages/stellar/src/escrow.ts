@@ -51,7 +51,16 @@ export const ESCROW_ERRORS: Record<number, string> = {
   13: "InvalidConfig",
   14: "ReviewWindowClosed",
   15: "DisputeTimeoutNotPassed",
-  16: "BatchTooLarge",
+  16: "TreasuryNotSet",
+  17: "UnsupportedSchemaVersion",
+  18: "InvalidTaskRecord",
+  19: "NoPendingAdmin",
+  20: "InvalidAdmin",
+  21: "InvalidSchedule",
+  22: "InvalidMilestoneState",
+  23: "InvalidMilestoneIndex",
+  24: "Paused",
+  25: "BatchTooLarge",
 };
 
 /** Maximum number of IDs accepted by the contract's get_tasks view. */
@@ -91,7 +100,8 @@ export type EscrowCall =
   | { fn: "submit"; taskId: string; evidence: string }
   | { fn: "reject" | "approve" | "claim" | "abandon" | "refund"; taskId: string }
   | { fn: "dispute"; taskId: string; by: string }
-  | { fn: "resolve"; taskId: string; payeeBps: number };
+  | { fn: "resolve"; taskId: string; payeeBps: number }
+  | { fn: "extend_deadline"; taskId: string; deadline: number };
 
 export function encodeArgs(call: EscrowCall): xdr.ScVal[] {
   const id = bytes32(call.taskId);
@@ -106,6 +116,8 @@ export function encodeArgs(call: EscrowCall): xdr.ScVal[] {
       return [id, addr(call.by)];
     case "resolve":
       return [id, u32(call.payeeBps)];
+    case "extend_deadline":
+      return [id, u64(call.deadline)];
     default:
       return [id];
   }
@@ -331,4 +343,5 @@ export const CHAIN_FN_SIGNER: Record<ChainFn, "client" | "payee" | "arbiter" | "
   refund: "client",
   dispute: "party",
   resolve: "arbiter",
+  extend_deadline: "client",
 };

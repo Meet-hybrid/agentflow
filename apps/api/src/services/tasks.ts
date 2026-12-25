@@ -1,34 +1,46 @@
-import { randomBytes } from "node:crypto";
+import { randomBytes, randomUUID } from "node:crypto";
 import {
   applyOffchain,
   type CreateTaskRequest,
   type CsvAggregateSpec,
   checkAction,
+  createTaskRequest,
+  type HistoryQuery,
   hashJson,
   type JsFunctionSpec,
   jsHiddenTestsSchema,
+  type NotificationType,
   OUTPUT_SCHEMAS,
+  type RegexExtractSpec,
   type Role,
   runCsvAggregate,
   submissionDigest,
   type submissionRequest,
+  type TaskSort,
   type TaskStatus,
   type TaskType,
   type taskListQuery,
+  type UpdateTaskRequest,
 } from "@agentflow/shared";
 import { runJsFunctionTestsIsolated } from "@agentflow/shared/js-function-runner";
+import { runRegexExtractIsolated } from "@agentflow/shared/regex-extract-runner";
 import { fromBaseUnits, toBaseUnits } from "@agentflow/stellar";
 import type { z } from "zod";
 import type { AgentPrincipal, Principal, UserPrincipal } from "../auth.ts";
 import type { Config } from "../config.ts";
 import { type Db, isUniqueViolation, type Tx, withTx } from "../db/pool.ts";
 import { badRequest, conflict, forbidden, notFound } from "../errors.ts";
+import { type CursorValue, decodeCursor, encodeCursor, timeText } from "./cursor.ts";
+import { canViewTask as canViewPrivateTask, insertInvitesTx } from "./invites.ts";
+import { getActiveTeamRole, requireActiveTeamRole } from "./teams.ts";
+import { enqueueWebhookDeliveries } from "./webhooks.ts";
 
 export interface TaskRow {
   id: string;
   onchain_id: string;
   client_id: string;
   client_address: string;
+  team_id: string | null;
   title: string;
   description: string;
   acceptance_criteria: string;
@@ -45,19 +57,32 @@ export interface TaskRow {
   status: TaskStatus;
   assigned_agent_id: string | null;
   assigned_agent_name: string | null;
+  assigned_agent_operator_id: string | null;
   payee_address: string | null;
   rejections: number;
   review_window_seconds: number | null;
   submitted_at: Date | null;
+  is_private: boolean;
+  latest_revision?: number | null;
+  revision_count?: number;
+  created_at_text?: string;
+  deadline_text?: string;
   created_at: Date;
   updated_at: Date;
+  updated_at_token?: string;
 }
 
-export const TASK_SELECT = `
-  select t.*, u.stellar_address as client_address, a.name as assigned_agent_name
-  from tasks t
+const TASK_COLUMNS = `t.*, case when u.deleted_at is not null then 'deleted-account' else u.stellar_address end as client_address, a.name as assigned_agent_name,
+         a.operator_id as assigned_agent_operator_id,
+         to_char(t.updated_at at time zone 'UTC', 'YYYY-MM-DD"T"HH24:MI:SS.US"Z"') as updated_at_token,
+         ${timeText("t.created_at")} as created_at_text,
+         ${timeText("t.deadline")} as deadline_text,
+         (select max(s.revision)::int from submissions s where s.task_id = t.id) as latest_revision,
+         (select count(*)::int from submissions s where s.task_id = t.id) as revision_count`;
+const TASK_FROM = `from tasks t
   join users u on u.id = t.client_id
   left join agents a on a.id = t.assigned_agent_id`;
+export const TASK_SELECT = `select ${TASK_COLUMNS} ${TASK_FROM}`;
 
 export function assetFor(config: Config, code: string) {
   const asset = config.ASSETS.find((a) => a.code === code);
@@ -100,6 +125,7 @@ export function taskView(
     deadline: row.deadline.toISOString(),
     constraints: { maxDurationSeconds: row.max_duration_seconds },
     client: { id: row.client_id, address: row.client_address },
+    teamId: row.team_id,
     assignedAgent: row.assigned_agent_id
       ? {
           id: row.assigned_agent_id,
@@ -110,9 +136,12 @@ export function taskView(
     rejections: row.rejections,
     reviewWindowSeconds: row.review_window_seconds,
     submittedAt: row.submitted_at?.toISOString() ?? null,
+    isPrivate: row.is_private,
+    latestRevision: row.latest_revision ?? null,
+    revisionCount: row.revision_count ?? 0,
     escrow: { contractId: config.ESCROW_CONTRACT_ID, network: config.STELLAR_NETWORK_PASSPHRASE },
     createdAt: row.created_at.toISOString(),
-    updatedAt: row.updated_at.toISOString(),
+    updatedAt: row.updated_at_token ?? row.updated_at.toISOString(),
   };
 }
 
@@ -127,9 +156,9 @@ export async function recordEvent(
     detail?: Record<string, unknown>;
   },
 ) {
-  await q.query(
+  const { rows } = await q.query<{ id: string }>(
     `insert into task_events (task_id, actor_type, actor_id, action, from_status, to_status, detail)
-     values ($1, $2, $3, $4, $5, $6, $7)`,
+     values ($1, $2, $3, $4, $5, $6, $7) returning id`,
     [
       e.taskId,
       e.actor.type,
@@ -140,6 +169,16 @@ export async function recordEvent(
       e.detail ?? {},
     ],
   );
+  const eventId = rows[0]?.id;
+  if (eventId) {
+    await q.query("select pg_notify($1, $2)", [
+      "task_changes",
+      JSON.stringify({ taskId: e.taskId, eventId, action: e.action }),
+    ]);
+    if (e.to && e.to !== e.from) {
+      await enqueueWebhookDeliveries(q, e.taskId, eventId, e.from ?? null, e.to, e.action);
+    }
+  }
 }
 
 export async function lockTask(tx: Tx, taskId: string): Promise<TaskRow> {
@@ -161,6 +200,7 @@ export function roleOn(config: Config, task: TaskRow, who: Principal): Role | nu
   if (who.kind === "agent") return task.assigned_agent_id === who.id ? "agent" : null;
   // A client is never the arbiter of their own task, even if the addresses match.
   if (who.id === task.client_id) return "client";
+  if (task.assigned_agent_operator_id === who.id) return "agent";
   if (who.address === config.ARBITER_ADDRESS) return "arbiter";
   return null;
 }
@@ -172,6 +212,7 @@ export async function createTask(
   config: Config,
   user: UserPrincipal,
   req: CreateTaskRequest,
+  taskId: string = randomUUID(),
 ) {
   const asset = assetFor(config, req.reward.asset);
   const amount = toBaseUnits(req.reward.amount, asset.decimals);
@@ -192,18 +233,28 @@ export async function createTask(
       throw badRequest(`task input is not executable: ${(e as Error).message}`);
     }
   }
+  if (req.spec.type === "regex-extract") {
+    // Isolated and time-limited: a client's pattern must never block the API.
+    const result = await runRegexExtractIsolated(req.spec, { timeoutMs: REGEX_TIMEOUT_MS });
+    if ("error" in result) throw badRequest(`task input is not executable: ${result.error}`);
+  }
+
+  if (req.teamId) {
+    await requireActiveTeamRole(db, req.teamId, user.id);
+  }
 
   const onchainId = randomBytes(32).toString("hex");
   const specSha256 = await hashJson(req.spec);
   return withTx(db, async (tx) => {
     const { rows } = await tx.query<{ id: string }>(
-      `insert into tasks (onchain_id, client_id, title, description, acceptance_criteria, task_type,
+      `insert into tasks (id,onchain_id, client_id, team_id, title, description, acceptance_criteria, task_type,
          spec, hidden_tests, spec_sha256, asset_code, asset_contract, amount, deadline,
-         max_duration_seconds, status)
-       values ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,'draft') returning id`,
+         max_duration_seconds, status, is_private)
+       values ($17,$1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,$15,'draft',$16) returning id`,
       [
         onchainId,
         user.id,
+        req.teamId ?? null,
         req.title,
         req.description,
         req.acceptanceCriteria,
@@ -218,6 +269,8 @@ export async function createTask(
         amount.toString(),
         deadline,
         req.constraints.maxDurationSeconds,
+        req.isPrivate,
+        taskId,
       ],
     );
     const id = (rows[0] as { id: string }).id;
@@ -226,10 +279,148 @@ export async function createTask(
       actor: { type: "user", id: user.id },
       action: "create",
       to: "draft",
+      detail: req.isPrivate ? { isPrivate: true } : {},
     });
-    return getTask(tx, id);
+    const created = await getTask(tx, id);
+    if (req.invitedAddresses?.length) {
+      await insertInvitesTx(tx, created, user, req.invitedAddresses);
+    }
+    return created;
   });
 }
+
+export async function updateDraft(
+  db: Db,
+  config: Config,
+  user: UserPrincipal,
+  taskId: string,
+  patch: UpdateTaskRequest,
+) {
+  return withTx(db, async (tx) => {
+    const task = await lockTask(tx, taskId);
+    if (task.client_id !== user.id) throw notFound("task");
+    if (task.status !== "draft") throw conflict("INVALID_STATE", "only drafts can be edited");
+    if (patch.updatedAt !== task.updated_at_token) {
+      throw conflict("DRAFT_STALE", "this draft changed since it was loaded; reload before saving");
+    }
+    const activeFunding = await tx.query(
+      `select 1 from chain_ops where task_id = $1 and action = 'fund'
+         and status in ('submitted', 'confirmed') limit 1`,
+      [task.id],
+    );
+    if (activeFunding.rowCount) {
+      throw conflict("TX_IN_FLIGHT", "a funding transaction is already submitted for this draft");
+    }
+
+    const currentAsset = assetFor(config, task.asset_code);
+    const hiddenTests = jsHiddenTestsSchema.safeParse(task.hidden_tests);
+    const merged = createTaskRequest.safeParse({
+      title: patch.title ?? task.title,
+      description: patch.description ?? task.description,
+      acceptanceCriteria: patch.acceptanceCriteria ?? task.acceptance_criteria,
+      spec: patch.spec ?? task.spec,
+      ...(patch.hiddenTests !== undefined
+        ? { hiddenTests: patch.hiddenTests }
+        : hiddenTests.success && hiddenTests.data.length
+          ? { hiddenTests: hiddenTests.data }
+          : {}),
+      reward: {
+        asset: patch.reward?.asset ?? task.asset_code,
+        amount: patch.reward?.amount ?? fromBaseUnits(BigInt(task.amount), currentAsset.decimals),
+      },
+      deadline: patch.deadline ?? task.deadline.toISOString(),
+      constraints: patch.constraints ?? { maxDurationSeconds: task.max_duration_seconds },
+    });
+    if (!merged.success) {
+      throw badRequest(
+        "invalid merged task draft",
+        merged.error.issues.map((issue) => ({
+          path: issue.path.join("."),
+          message: issue.message,
+        })),
+      );
+    }
+    const value = merged.data;
+    const asset = assetFor(config, value.reward.asset);
+    let amount: bigint;
+    try {
+      amount = toBaseUnits(value.reward.amount, asset.decimals);
+    } catch (error) {
+      throw badRequest((error as Error).message);
+    }
+    const deadline = new Date(value.deadline);
+    if (deadline.getTime() < Date.now() + 10 * 60_000) {
+      throw badRequest("deadline must be at least 10 minutes away");
+    }
+    if (deadline.getTime() > Date.now() + 89 * 86_400_000) {
+      throw badRequest("deadline must be within 89 days");
+    }
+    if (value.spec.type === "csv-aggregate") {
+      try {
+        runCsvAggregate(value.spec);
+      } catch (error) {
+        throw badRequest(`task input is not executable: ${(error as Error).message}`);
+      }
+    }
+    if (value.spec.type === "regex-extract") {
+      const result = await runRegexExtractIsolated(value.spec, { timeoutMs: REGEX_TIMEOUT_MS });
+      if ("error" in result) throw badRequest(`task input is not executable: ${result.error}`);
+    }
+    const specSha256 = await hashJson(value.spec);
+    await tx.query(
+      `update tasks set title=$2, description=$3, acceptance_criteria=$4, task_type=$5,
+         spec=$6, hidden_tests=$7, spec_sha256=$8, asset_code=$9, asset_contract=$10,
+         amount=$11, deadline=$12, max_duration_seconds=$13,
+         updated_at=greatest(clock_timestamp(), $14::timestamptz + interval '1 microsecond')
+       where id=$1 and updated_at=$14::timestamptz`,
+      [
+        task.id,
+        value.title,
+        value.description,
+        value.acceptanceCriteria,
+        value.spec.type,
+        JSON.stringify(value.spec),
+        value.hiddenTests?.length ? JSON.stringify(value.hiddenTests) : null,
+        specSha256,
+        asset.code,
+        asset.contractId,
+        amount.toString(),
+        deadline,
+        value.constraints.maxDurationSeconds,
+        patch.updatedAt,
+      ],
+    );
+    await tx.query(
+      "update chain_ops set status='superseded', updated_at=now() where task_id=$1 and status='prepared'",
+      [task.id],
+    );
+    await recordEvent(tx, {
+      taskId: task.id,
+      actor: { type: "user", id: user.id },
+      action: "edit_draft",
+      from: "draft",
+      to: "draft",
+    });
+    return getTask(tx, task.id);
+  });
+}
+
+const TASK_ORDER: Record<
+  TaskSort,
+  { column: "created_at" | "amount" | "deadline"; direction: "asc" | "desc" }
+> = {
+  newest: { column: "created_at", direction: "desc" },
+  oldest: { column: "created_at", direction: "asc" },
+  reward_desc: { column: "amount", direction: "desc" },
+  reward_asc: { column: "amount", direction: "asc" },
+  deadline_asc: { column: "deadline", direction: "asc" },
+  deadline_desc: { column: "deadline", direction: "desc" },
+};
+const TASK_CURSOR = {
+  created_at: { type: "time", cast: "timestamptz", key: "created_at_text" },
+  amount: { type: "amount", cast: "numeric", key: "amount" },
+  deadline: { type: "time", cast: "timestamptz", key: "deadline_text" },
+} as const;
 
 export async function listTasks(
   db: Db,
@@ -243,17 +434,59 @@ export async function listTasks(
     args.push(v);
     return `$${args.length}`;
   };
+  const searchParameter = q.q ? arg(q.q) : null;
+  const searchMarkers = searchParameter
+    ? {
+        start: `AFSTART${randomBytes(16).toString("hex")}AF`,
+        stop: `AFSTOP${randomBytes(16).toString("hex")}AF`,
+      }
+    : null;
   if (q.mine === "client") {
     if (who?.kind !== "user") throw forbidden("sign in as a client to list your tasks");
-    where.push(`t.client_id = ${arg(who.id)}`);
+    const uid = arg(who.id);
+    where.push(
+      `(t.client_id = ${uid} or t.team_id in (select team_id from team_members where user_id = ${uid} and status = 'active'))`,
+    );
   } else if (q.mine === "agent") {
     if (who?.kind !== "agent") throw forbidden("authenticate as an agent to list its tasks");
     where.push(`t.assigned_agent_id = ${arg(who.id)}`);
   } else {
-    // Drafts are private to their client.
-    where.push(
-      `(t.status <> 'draft' ${who?.kind === "user" ? `or t.client_id = ${arg(who.id)}` : ""})`,
-    );
+    // Drafts are private to their client (or active team members).
+    if (who?.kind === "user") {
+      const uid = arg(who.id);
+      where.push(
+        `(t.status <> 'draft' or t.client_id = ${uid} or t.team_id in (select team_id from team_members where user_id = ${uid} and status = 'active'))`,
+      );
+    } else {
+      where.push("t.status <> 'draft'");
+    }
+    // Private tasks are visible only to the client, invited agents, assigned agent/operator, and arbiter.
+    if (!who) {
+      where.push("t.is_private = false");
+    } else if (who.kind === "user") {
+      if (who.address !== config.ARBITER_ADDRESS) {
+        const uid = arg(who.id);
+        const uaddr = arg(who.address);
+        where.push(
+          `(t.is_private = false or t.client_id = ${uid} or a.operator_id = ${uid} or exists (
+            select 1 from task_invitations ti
+            where ti.task_id = t.id and ti.status <> 'revoked'
+              and (ti.agent_address = ${uaddr} or exists (
+                select 1 from agents ag where ag.operator_id = ${uid} and ag.payout_address = ti.agent_address
+              ))
+          ))`,
+        );
+      }
+    } else {
+      const aid = arg(who.id);
+      const paddr = arg(who.payoutAddress);
+      where.push(
+        `(t.is_private = false or t.assigned_agent_id = ${aid} or exists (
+          select 1 from task_invitations ti
+          where ti.task_id = t.id and ti.agent_address = ${paddr} and ti.status <> 'revoked'
+        ))`,
+      );
+    }
   }
   if (q.status?.length) where.push(`t.status = any(${arg(q.status)})`);
   if (q.taskType) where.push(`t.task_type = ${arg(q.taskType)}`);
@@ -265,17 +498,116 @@ export async function listTasks(
     if (q.maxReward)
       where.push(`t.amount <= ${arg(toBaseUnits(q.maxReward, asset.decimals).toString())}`);
   }
-  const { rows } = await db.query<TaskRow>(
-    `${TASK_SELECT} where ${where.join(" and ")} order by t.created_at desc limit ${arg(q.limit)}`,
+  if (searchParameter) {
+    where.push(`t.search_vector @@ websearch_to_tsquery('english', ${searchParameter})`);
+  }
+  const selectSearch = searchParameter
+    ? `, ts_rank_cd(t.search_vector, websearch_to_tsquery('english', ${searchParameter})) as search_rank,
+       ts_headline(
+         'english',
+         concat_ws(' ', t.title, t.description, t.acceptance_criteria,
+           case when t.task_type = 'js-function' then t.spec ->> 'prompt' end),
+         websearch_to_tsquery('english', ${searchParameter}),
+         ${arg(
+           `StartSel=${searchMarkers?.start},StopSel=${searchMarkers?.stop},MaxFragments=1,MaxWords=24,MinWords=8`,
+         )}
+       ) as search_snippet`
+    : "";
+  // The id tiebreaker keeps the order stable when the sort keys are equal.
+  const sorts = q.sort ?? (["newest"] as const);
+  const keys = sorts.map((sort) => TASK_ORDER[sort]);
+  const order = searchParameter
+    ? ["search_rank desc", "t.created_at desc", "t.id asc"]
+    : [...keys.map((key) => `t.${key.column} ${key.direction}`), "t.id asc"];
+  let offset = q.offset;
+  if (q.cursor && searchParameter) {
+    // Relevance is not a column to continue from, so a search cursor holds its position.
+    offset = Number(decodeCursor(q.cursor, "search", [], "integer").id);
+  } else if (q.cursor) {
+    const cursor = decodeCursor(
+      q.cursor,
+      sorts.join(","),
+      keys.map((key) => TASK_CURSOR[key.column].type),
+      "uuid",
+    );
+    // Rows after the cursor: equal on the first keys and past it on the next one.
+    const equal: string[] = [];
+    const after: string[] = [];
+    for (const [i, key] of keys.entries()) {
+      const value = `${arg(cursor.values[i])}::${TASK_CURSOR[key.column].cast}`;
+      const past = `t.${key.column} ${key.direction === "asc" ? ">" : "<"} ${value}`;
+      after.push([...equal, past].join(" and "));
+      equal.push(`t.${key.column} = ${value}`);
+    }
+    after.push([...equal, `t.id > ${arg(cursor.id)}::uuid`].join(" and "));
+    where.push(`(${after.map((clause) => `(${clause})`).join(" or ")})`);
+  }
+  const paged = q.cursor !== undefined;
+  const { rows } = await db.query<TaskRow & { search_snippet?: string; search_rank?: number }>(
+    `select ${TASK_COLUMNS} ${selectSearch} ${TASK_FROM}
+     where ${where.join(" and ")} order by ${order.join(", ")}
+     limit ${arg(paged ? q.limit + 1 : q.limit)} offset ${arg(offset)}`,
     args,
   );
-  return rows.map((r) => taskView(config, r, { includeSpec: false }));
+  const items = rows.slice(0, q.limit).map((r) => ({
+    ...taskView(config, r, { includeSpec: false }),
+    ...(searchParameter
+      ? {
+          searchSnippet: safeSearchSnippet(
+            r.search_snippet ?? "",
+            searchMarkers?.start ?? "",
+            searchMarkers?.stop ?? "",
+          ),
+        }
+      : {}),
+  }));
+  if (!paged) return items;
+  const last = rows.length > q.limit ? rows[q.limit - 1] : undefined;
+  if (searchParameter) {
+    const id = String(offset + q.limit);
+    return { items, nextCursor: last ? encodeCursor({ sort: "search", values: [], id }) : null };
+  }
+  return {
+    items,
+    nextCursor: last
+      ? encodeCursor({
+          sort: sorts.join(","),
+          values: keys.map((key) => String(last[TASK_CURSOR[key.column].key])),
+          id: last.id,
+        })
+      : null,
+  };
+}
+
+function safeSearchSnippet(value: string, start: string, stop: string) {
+  const escapeHtml = (text: string) =>
+    text
+      .replace(/&/g, "&amp;")
+      .replace(/</g, "&lt;")
+      .replace(/>/g, "&gt;")
+      .replace(/"/g, "&quot;")
+      .replace(/'/g, "&#39;");
+  return value
+    .split(new RegExp(`(${start}|${stop})`))
+    .map((part) => (part === start ? "<mark>" : part === stop ? "</mark>" : escapeHtml(part)))
+    .join("");
+}
+
+export async function canViewTask(db: Db | Tx, task: TaskRow, who: Principal | null) {
+  if (task.status !== "draft") return true;
+  if (who?.kind !== "user") return false;
+  if (task.team_id) return (await getActiveTeamRole(db, task.team_id, who.id)) !== null;
+  return who.id === task.client_id;
 }
 
 export async function cancelDraft(db: Db, user: UserPrincipal, taskId: string) {
   return withTx(db, async (tx) => {
     const task = await lockTask(tx, taskId);
-    if (task.client_id !== user.id) throw forbidden("only the client can cancel this task");
+    if (task.team_id) {
+      await requireActiveTeamRole(tx, task.team_id, user.id, ["owner", "admin"]);
+    } else if (task.client_id !== user.id) {
+      throw forbidden("only the client can cancel this task");
+    }
     const inflight = await tx.query(
       "select 1 from chain_ops where task_id = $1 and status = 'submitted'",
       [taskId],
@@ -323,6 +655,15 @@ export async function apply(db: Db, agent: AgentPrincipal, taskId: string, messa
   const existing = await selectExisting();
   if (existing.rows[0]) return existing.rows[0];
   const task = await getTask(db, taskId);
+  if (task.is_private) {
+    const invited = await db.query(
+      `select 1 from task_invitations
+       where task_id = $1 and agent_address = $2 and status in ('pending', 'accepted')
+       limit 1`,
+      [taskId, agent.payoutAddress],
+    );
+    if (!invited.rowCount) throw notFound("task");
+  }
   if (task.status !== "open") throw conflict("INVALID_STATE", `task is ${task.status}, not open`);
   if (!agent.capabilities.some((c) => c.taskType === task.task_type)) {
     throw forbidden(`agent has no ${task.task_type} capability`);
@@ -330,32 +671,105 @@ export async function apply(db: Db, agent: AgentPrincipal, taskId: string, messa
   if (task.client_id === agent.operatorId)
     throw forbidden("an operator cannot apply to their own task");
   try {
-    const { rows } = await db.query(
-      `insert into applications (task_id, agent_id, message) values ($1, $2, $3)
+    return await withTx(db, async (tx) => {
+      const { rows } = await tx.query(
+        `insert into applications (task_id, agent_id, message) values ($1, $2, $3)
        returning id, task_id, agent_id, message, status, created_at`,
-      [taskId, agent.id, message],
-    );
-    await recordEvent(db, { taskId, actor: { type: "agent", id: agent.id }, action: "apply" });
-    return rows[0];
+        [taskId, agent.id, message],
+      );
+      await recordEvent(tx, { taskId, actor: { type: "agent", id: agent.id }, action: "apply" });
+      await notify(tx, taskId, "application", rows[0].id, [task.client_id], agent.operatorId);
+      return rows[0];
+    });
   } catch (e) {
     if (isUniqueViolation(e)) return (await selectExisting()).rows[0];
     throw e;
   }
 }
 
-export async function listApplications(db: Db, who: Principal, taskId: string) {
+export async function listApplications(db: Db, config: Config, who: Principal, taskId: string) {
   const task = await getTask(db, taskId);
-  const isClient = who.kind === "user" && who.id === task.client_id;
+  if (!(await canViewPrivateTask(db, config, task, who))) throw notFound("task");
+  let isClient = who.kind === "user" && who.id === task.client_id;
+  if (!isClient && who.kind === "user" && task.team_id) {
+    const teamRole = await getActiveTeamRole(db, task.team_id, who.id);
+    isClient = teamRole === "owner" || teamRole === "admin";
+  }
+  const ownerFilter = isClient
+    ? ""
+    : who.kind === "agent"
+      ? "and ap.agent_id = $2"
+      : "and ag.operator_id = $2";
   const { rows } = await db.query(
     `select ap.id, ap.agent_id, ag.name as agent_name, ag.payout_address, ag.description as agent_description,
             ap.message, ap.status, ap.created_at
      from applications ap join agents ag on ag.id = ap.agent_id
-     where ap.task_id = $1 ${isClient ? "" : "and ap.agent_id = $2"} order by ap.created_at`,
-    isClient
-      ? [taskId]
-      : [taskId, who.kind === "agent" ? who.id : "00000000-0000-0000-0000-000000000000"],
+     where ap.task_id = $1 ${ownerFilter} order by ap.created_at`,
+    isClient ? [taskId] : [taskId, who.id],
   );
   return rows;
+}
+
+export async function withdrawApplication(
+  db: Db,
+  who: Principal,
+  taskId: string,
+  applicationId: string,
+) {
+  return withTx(db, async (tx) => {
+    const task = await lockTask(tx, taskId);
+    const { rows } = await tx.query<{
+      id: string;
+      agent_id: string;
+      operator_id: string;
+      status: string;
+    }>(
+      `select ap.id, ap.agent_id, ag.operator_id, ap.status
+       from applications ap join agents ag on ag.id = ap.agent_id
+       where ap.id = $1 and ap.task_id = $2
+       for update of ap`,
+      [applicationId, taskId],
+    );
+    const application = rows[0];
+    if (
+      !application ||
+      (who.kind === "agent" ? application.agent_id !== who.id : application.operator_id !== who.id)
+    ) {
+      throw notFound("application");
+    }
+    if (task.status !== "open") {
+      throw conflict("INVALID_STATE", `task is ${task.status}, not open`);
+    }
+    if (application.status !== "pending") {
+      throw conflict("INVALID_STATE", `application is ${application.status}`);
+    }
+
+    const accepting = await tx.query(
+      `select 1 from chain_ops
+       where task_id = $1 and action = 'accept_application'
+         and params ->> 'applicationId' = $2 and status in ('prepared', 'submitted')
+       limit 1`,
+      [taskId, applicationId],
+    );
+    if (accepting.rowCount) {
+      throw conflict("INVALID_STATE", "application acceptance is in progress");
+    }
+
+    const updated = await tx.query(
+      `update applications set status = 'withdrawn'
+       where id = $1 and task_id = $2 and status = 'pending'
+       returning id, task_id, agent_id, message, status, created_at`,
+      [applicationId, taskId],
+    );
+    if (!updated.rows[0]) throw conflict("INVALID_STATE", "application is no longer pending");
+    await recordEvent(tx, {
+      taskId,
+      actor: { type: "agent", id: application.agent_id },
+      action: "withdraw_application",
+      detail: { applicationId },
+    });
+    return updated.rows[0];
+  });
 }
 
 // ----- Execution --------------------------------------------------------------
@@ -474,6 +888,22 @@ export async function createSubmission(
       [taskId],
     );
     const attempt = (prev[0]?.attempt ?? 0) + 1;
+    const revision = attempt;
+    let runId: string | null = null;
+    if (req.runId !== undefined) {
+      const { rows: runRows } = await tx.query<{ id: string }>(
+        "select id::text from agent_runs where id = $1 and task_id = $2 and agent_id = $3",
+        [String(req.runId), taskId, agent.id],
+      );
+      if (!runRows[0]) throw badRequest("runId must belong to this task and agent");
+      runId = runRows[0].id;
+    } else {
+      const { rows: runRows } = await tx.query<{ id: string }>(
+        "select id::text from agent_runs where task_id = $1 and agent_id = $2 order by id desc limit 1",
+        [taskId, agent.id],
+      );
+      runId = runRows[0]?.id ?? null;
+    }
     const digest = await submissionDigest({
       taskId,
       attempt,
@@ -486,13 +916,15 @@ export async function createSubmission(
       [taskId],
     );
     const { rows } = await tx.query(
-      `insert into submissions (task_id, agent_id, attempt, idempotency_key, output, evidence,
+      `insert into submissions (task_id, agent_id, attempt, revision, run_id, idempotency_key, output, evidence,
          output_sha256, digest, verification)
-       values ($1,$2,$3,$4,$5,$6,$7,$8,$9) returning *`,
+       values ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11) returning *`,
       [
         taskId,
         agent.id,
         attempt,
+        revision,
+        runId,
         req.idempotencyKey,
         output,
         // The stored evidence always names the attached artifacts' hashes,
@@ -514,7 +946,7 @@ export async function createSubmission(
       taskId,
       actor: { type: "agent", id: agent.id },
       action: "submission_received",
-      detail: { attempt, matches: verification.matches, artifactSha256: hashes },
+      detail: { attempt, revision, runId, matches: verification.matches, artifactSha256: hashes },
     });
     return rows[0];
   });
@@ -565,6 +997,8 @@ function checkEvidenceArtifactHashes(
 
 /** Hard limit for running a js-function submission's tests. */
 const VERIFY_TIMEOUT_MS = 30_000;
+/** Creating a task runs its pattern once; keep the request short. */
+const REGEX_TIMEOUT_MS = 5_000;
 
 /**
  * Independent check of a submission, by task type:
@@ -600,6 +1034,29 @@ async function verify(task: TaskRow, output: unknown, outputSha256: string) {
       outputSha256,
     };
   }
+  if (task.task_type === "regex-extract") {
+    const started = Date.now();
+    const expected = await runRegexExtractIsolated(task.spec as RegexExtractSpec, {
+      timeoutMs: VERIFY_TIMEOUT_MS,
+    });
+    if ("error" in expected) {
+      return {
+        method: "deterministic-recompute",
+        matches: false,
+        error: expected.error,
+        outputSha256,
+        durationMs: Date.now() - started,
+      };
+    }
+    const expectedOutputSha256 = await hashJson(expected);
+    return {
+      method: "deterministic-recompute",
+      matches: expectedOutputSha256 === outputSha256,
+      expectedOutputSha256,
+      outputSha256,
+      durationMs: Date.now() - started,
+    };
+  }
   const started = Date.now();
   try {
     const expected = runCsvAggregate(task.spec as CsvAggregateSpec);
@@ -622,63 +1079,454 @@ async function verify(task: TaskRow, output: unknown, outputSha256: string) {
   }
 }
 
+// ----- Task Messages -----------------------------------------------------------
+
+export async function taskMessageAccess(db: Db, config: Config, who: Principal, taskId: string) {
+  const task = await getTask(db, taskId);
+  if (!task.assigned_agent_id || ["cancelled", "refunded"].includes(task.status))
+    throw notFound("task thread");
+  const role = roleOn(config, task, who);
+  if (role === "arbiter" && task.status !== "disputed") throw notFound("task thread");
+  if (role !== "client" && role !== "agent" && role !== "arbiter") throw notFound("task thread");
+  return { task, role };
+}
+
+export async function listTaskMessages(
+  db: Db,
+  config: Config,
+  who: Principal,
+  taskId: string,
+  cursor: number | undefined,
+  limit: number,
+) {
+  await taskMessageAccess(db, config, who, taskId);
+  const where = ["task_id = $1"];
+  const args: unknown[] = [taskId];
+  if (cursor) {
+    args.push(cursor);
+    where.push(`id > $${args.length}`);
+  }
+  args.push(limit + 1);
+  const { rows } = await db.query(
+    `select id, author_role, author_name, body, created_at
+     from task_messages where ${where.join(" and ")}
+     order by id asc limit $${args.length}`,
+    args,
+  );
+  const hasMore = rows.length > limit;
+  const items = rows.slice(0, limit);
+  return {
+    items: items.map((m: Record<string, unknown>) => ({
+      id: m.id,
+      authorRole: m.author_role,
+      authorName: m.author_name,
+      body: m.body,
+      createdAt: (m.created_at as Date).toISOString(),
+    })),
+    nextCursor: hasMore ? String(items.at(-1)?.id ?? "") : null,
+  };
+}
+
+export async function postTaskMessage(
+  db: Db,
+  config: Config,
+  who: Principal,
+  taskId: string,
+  body: string,
+) {
+  return withTx(db, async (tx) => {
+    const task = await lockTask(tx, taskId);
+    if (!task.assigned_agent_id || ["cancelled", "refunded"].includes(task.status))
+      throw notFound("task thread");
+    const role = roleOn(config, task, who);
+    if (role === "arbiter" && task.status !== "disputed") throw notFound("task thread");
+    if (role !== "client" && role !== "agent" && role !== "arbiter") throw notFound("task thread");
+    const authorName =
+      role === "agent"
+        ? (task.assigned_agent_name ?? "Agent")
+        : role === "arbiter"
+          ? "Arbiter"
+          : "Client";
+    const { rows } = await tx.query<{ id: string; created_at: Date }>(
+      `insert into task_messages (task_id, author_role, author_id, author_name, body)
+       values ($1,$2,$3,$4,$5) returning id, created_at`,
+      [task.id, role, who.id, authorName, body],
+    );
+    const inserted = rows[0];
+    if (!inserted) throw conflict("MESSAGE_FAILED", "could not create task message");
+    await recordEvent(tx, {
+      taskId: task.id,
+      actor: who.kind === "agent" ? { type: "agent", id: who.id } : { type: "user", id: who.id },
+      action: "message_posted",
+      detail: { messageId: inserted.id },
+    });
+    return {
+      id: inserted.id,
+      authorRole: role,
+      authorName,
+      body,
+      createdAt: inserted.created_at.toISOString(),
+    };
+  });
+}
+
+// ----- Reviews -----------------------------------------------------------
+
+export async function createOrEditAgentReview(
+  db: Db,
+  who: UserPrincipal,
+  taskId: string,
+  rating: number,
+  feedback: string,
+  edit: boolean,
+) {
+  return withTx(db, async (tx) => {
+    const task = await lockTask(tx, taskId);
+    if (task.status !== "paid") throw conflict("INVALID_STATE", "reviews require a paid task");
+    if (task.client_id !== who.id) throw notFound("review");
+    if (!task.assigned_agent_id) throw conflict("INVALID_STATE", "task has no assigned agent");
+    if (edit) {
+      const { rows } = await tx.query(
+        `update agent_reviews set rating=$3, feedback=$4, updated_at=now()
+         where task_id=$1 and reviewer_id=$2 returning id, rating, feedback, reply, reply_at, created_at, updated_at`,
+        [taskId, who.id, rating, feedback],
+      );
+      if (!rows[0]) throw notFound("review");
+      await recordEvent(tx, {
+        taskId,
+        actor: { type: "user", id: who.id },
+        action: "review_updated",
+        detail: { rating },
+      });
+      return reviewView(rows[0] as Record<string, unknown>);
+    }
+    try {
+      const { rows } = await tx.query(
+        `insert into agent_reviews (task_id, agent_id, reviewer_id, rating, feedback)
+         values ($1,$2,$3,$4,$5)
+         returning id, rating, feedback, reply, reply_at, created_at, updated_at`,
+        [taskId, task.assigned_agent_id, who.id, rating, feedback],
+      );
+      await recordEvent(tx, {
+        taskId,
+        actor: { type: "user", id: who.id },
+        action: "review_created",
+        detail: { rating },
+      });
+      return reviewView(rows[0] as Record<string, unknown>);
+    } catch (e) {
+      if (isUniqueViolation(e, "agent_reviews_task_id_key"))
+        throw conflict("DUPLICATE_REVIEW", "a review already exists for this task");
+      throw e;
+    }
+  });
+}
+
+export async function replyToAgentReview(
+  db: Db,
+  config: Config,
+  who: Principal,
+  taskId: string,
+  reply: string,
+) {
+  return withTx(db, async (tx) => {
+    const task = await lockTask(tx, taskId);
+    if (task.status !== "paid") throw conflict("INVALID_STATE", "replies require a paid task");
+    const role = roleOn(config, task, who);
+    if (role !== "agent") throw notFound("review");
+    const { rows } = await tx.query(
+      `update agent_reviews set reply=$2, reply_at=now(), updated_at=now()
+       where task_id=$1 and reply is null
+       returning id, rating, feedback, reply, reply_at, created_at, updated_at`,
+      [taskId, reply],
+    );
+    if (!rows[0]) {
+      const { rows: existing } = await tx.query("select 1 from agent_reviews where task_id=$1", [
+        taskId,
+      ]);
+      if (!existing[0]) throw notFound("review");
+      throw conflict("DUPLICATE_REPLY", "this review already has a reply");
+    }
+    await recordEvent(tx, {
+      taskId,
+      actor: who.kind === "agent" ? { type: "agent", id: who.id } : { type: "user", id: who.id },
+      action: "review_replied",
+    });
+    return reviewView(rows[0] as Record<string, unknown>);
+  });
+}
+
+export async function getTaskReview(db: Db, taskId: string) {
+  const { rows } = await db.query(
+    "select id, rating, feedback, reply, reply_at, created_at, updated_at from agent_reviews where task_id=$1",
+    [taskId],
+  );
+  return rows[0] ? reviewView(rows[0] as Record<string, unknown>) : null;
+}
+
+export async function agentReputation(
+  db: Db,
+  agentId: string,
+  cursor: string | undefined,
+  limit: number,
+) {
+  const { rows: agents } = await db.query("select id from agents where id=$1", [agentId]);
+  if (!agents[0]) throw notFound("agent");
+  const args: unknown[] = [agentId];
+  let cursorSql = "";
+  if (cursor) {
+    args.push(cursor);
+    cursorSql = ` and id < $${args.length}::uuid`;
+  }
+  args.push(limit + 1);
+  const { rows } = await db.query(
+    `select id, rating, feedback, reply, reply_at, created_at, updated_at
+     from agent_reviews where agent_id=$1${cursorSql}
+     order by created_at desc, id desc limit $${args.length}`,
+    args,
+  );
+  const counts = await db.query<{ rating: number; count: number }>(
+    "select rating, count(*)::int as count from agent_reviews where agent_id=$1 group by rating",
+    [agentId],
+  );
+  const aggregate = await db.query<{ rating_count: number; average_rating: number }>(
+    "select count(*)::int as rating_count, coalesce(round(avg(rating)::numeric,1),0)::float8 as average_rating from agent_reviews where agent_id=$1",
+    [agentId],
+  );
+  const distribution: Record<string, number> = { "1": 0, "2": 0, "3": 0, "4": 0, "5": 0 };
+  for (const c of counts.rows) distribution[String(c.rating)] = c.count;
+  const hasMore = rows.length > limit;
+  const items = rows.slice(0, limit);
+  return {
+    ratingCount: aggregate.rows[0]?.rating_count ?? 0,
+    averageRating: aggregate.rows[0]?.average_rating ?? 0,
+    distribution,
+    reviews: items.map((r) => reviewView(r as Record<string, unknown>)),
+    nextCursor: hasMore ? String(items.at(-1)?.id ?? "") : null,
+  };
+}
+
+function reviewView(row: Record<string, unknown>) {
+  return {
+    id: row.id,
+    rating: row.rating,
+    feedback: row.feedback,
+    ...(row.reply ? { reply: row.reply, replyAt: (row.reply_at as Date).toISOString() } : {}),
+    createdAt: (row.created_at as Date).toISOString(),
+    updatedAt: (row.updated_at as Date).toISOString(),
+  };
+}
+
 // ----- History ----------------------------------------------------------------
 
-export async function taskHistory(db: Db, config: Config, who: Principal | null, taskId: string) {
+/** One ordered page of a history list, read one row past the limit to see if more follow. */
+async function historyPage(
+  db: Db,
+  list: {
+    name: string;
+    columns: string;
+    from: string;
+    /** Sort column before the id, or null when the id alone orders the list. */
+    key: { column: "created_at" | "revision"; type: CursorValue; cast: string } | null;
+    idType: "uuid" | "integer";
+  },
+  taskId: string,
+  limit: number | undefined,
+  cursorText: string | undefined,
+) {
+  const { key, idType } = list;
+  const args: unknown[] = [taskId];
+  const arg = (v: unknown) => `$${args.push(v)}`;
+  const idCast = idType === "uuid" ? "uuid" : "bigint";
+  let after = "";
+  if (cursorText) {
+    const cursor = decodeCursor(cursorText, list.name, key ? [key.type] : [], idType);
+    after = key
+      ? `and (${key.column}, id) > (${arg(cursor.values[0])}::${key.cast}, ${arg(cursor.id)}::${idCast})`
+      : `and id > ${arg(cursor.id)}::${idCast}`;
+  }
+  const keyText = key?.type === "time" ? timeText(key.column) : `${key?.column ?? "id"}::text`;
+  const size = limit ?? (cursorText ? 50 : undefined);
+  const { rows } = await db.query(
+    `select ${list.columns}, ${keyText} as cursor_key from ${list.from} ${after}
+     order by ${key ? `${key.column}, id` : "id"} ${size ? `limit ${arg(size + 1)}` : ""}`,
+    args,
+  );
+  const page = size ? rows.slice(0, size) : rows;
+  const last = size && rows.length > size ? page.at(-1) : undefined;
+  return {
+    rows: page.map(({ cursor_key: _, ...row }) => row),
+    nextCursor: last
+      ? encodeCursor({
+          sort: list.name,
+          values: key ? [String(last.cursor_key)] : [],
+          id: String(last.id),
+        })
+      : null,
+  };
+}
+
+export async function taskHistory(
+  db: Db,
+  config: Config,
+  who: Principal | null,
+  taskId: string,
+  q: HistoryQuery = {},
+) {
   const task = await getTask(db, taskId);
+  if (!(await canViewPrivateTask(db, config, task, who))) throw notFound("task");
   const role = who ? roleOn(config, task, who) : null;
+  const byTime = { column: "created_at", type: "time", cast: "timestamptz" } as const;
   const [events, ops, submissions, reviews, disputes, runs] = await Promise.all([
-    db.query(
-      "select id, actor_type, actor_id, action, from_status, to_status, detail, created_at from task_events where task_id = $1 order by id",
-      [taskId],
+    historyPage(
+      db,
+      {
+        name: "events",
+        columns: "id, actor_type, actor_id, action, from_status, to_status, detail, created_at",
+        from: "task_events where task_id=$1",
+        key: null,
+        idType: "integer",
+      },
+      taskId,
+      q.limit,
+      q.eventsCursor,
     ),
-    db.query(
-      `select id, action, contract_fn, signer, status, tx_hash, error, ledger, created_at, submitted_at, finished_at
-       from chain_ops where task_id = $1 and status <> 'superseded' order by created_at`,
-      [taskId],
+    historyPage(
+      db,
+      {
+        name: "chainOps",
+        columns:
+          "id, action, contract_fn, signer, status, tx_hash, error, ledger, created_at, submitted_at, finished_at",
+        from: "chain_ops where task_id=$1 and status <> 'superseded'",
+        key: byTime,
+        idType: "uuid",
+      },
+      taskId,
+      q.limit,
+      q.chainOpsCursor,
     ),
-    db.query(
-      `select id, agent_id, attempt, status, output, evidence, output_sha256, digest, verification, created_at
-       from submissions where task_id = $1 order by attempt`,
-      [taskId],
+    historyPage(
+      db,
+      {
+        name: "submissions",
+        columns:
+          "id, agent_id, attempt, revision, run_id::text as run_id, status, output, evidence, output_sha256, digest, verification, created_at",
+        from: "submissions where task_id=$1",
+        key: { column: "revision", type: "integer", cast: "integer" },
+        idType: "uuid",
+      },
+      taskId,
+      q.limit,
+      q.submissionsCursor,
     ),
-    db.query(
-      "select id, submission_id, decision, reason, created_at from reviews where task_id = $1 order by created_at",
-      [taskId],
+    historyPage(
+      db,
+      {
+        name: "reviews",
+        columns: "id, submission_id, decision, reason, created_at",
+        from: "reviews where task_id=$1",
+        key: byTime,
+        idType: "uuid",
+      },
+      taskId,
+      q.limit,
+      q.reviewsCursor,
     ),
-    db.query(
-      `select id, opened_by_type, reason, status, payee_bps, resolution_reason, created_at, resolved_at
-       from disputes where task_id = $1 order by created_at`,
-      [taskId],
+    historyPage(
+      db,
+      {
+        name: "disputes",
+        columns:
+          "id, opened_by_type, reason, status, payee_bps, resolution_reason, created_at, resolved_at",
+        from: "disputes where task_id=$1",
+        key: byTime,
+        idType: "uuid",
+      },
+      taskId,
+      q.limit,
+      q.disputesCursor,
     ),
-    db.query(
-      "select id, agent_id, status, message, detail, created_at from agent_runs where task_id = $1 order by id",
-      [taskId],
+    historyPage(
+      db,
+      {
+        name: "agentRuns",
+        columns: "id, agent_id, status, message, detail, created_at",
+        from: "agent_runs where task_id=$1",
+        key: null,
+        idType: "integer",
+      },
+      taskId,
+      q.limit,
+      q.agentRunsCursor,
     ),
   ]);
-  // Outputs are visible to the parties and the arbiter; others see hashes only.
   const canSeeOutput = role !== null;
-  // Hidden tests are the client's alone. The stored verification report
-  // already carries only a pass/fail for the hidden set, but scrub any
-  // hidden-test payload out of event/run/submission detail as well, so no
-  // history route can leak them to agents, other users or anonymous callers.
   const isClient = role === "client";
   const scrub = <T>(rows: T[]): T[] => (isClient ? rows : rows.map(redactHiddenTests));
+  const latestRevision = task.latest_revision ?? undefined;
+  const visibleSubmissions = canSeeOutput
+    ? submissions.rows
+    : submissions.rows
+        .filter((s) => s.revision === latestRevision && s.status !== "rejected")
+        .map((s) => ({ ...s, output: undefined }));
   return {
     task: taskView(config, task, { includeSpec: true, viewer: who }),
     role,
     events: scrub(events.rows),
     chainOps: ops.rows,
-    submissions: scrub(
-      submissions.rows.map((s) => (canSeeOutput ? s : { ...s, output: undefined })),
-    ),
+    submissions: scrub(visibleSubmissions),
     reviews: scrub(reviews.rows),
     disputes: scrub(disputes.rows),
     agentRuns: scrub(runs.rows),
+    nextCursors: {
+      events: events.nextCursor,
+      chainOps: ops.nextCursor,
+      submissions: submissions.nextCursor,
+      reviews: reviews.nextCursor,
+      disputes: disputes.nextCursor,
+      agentRuns: runs.nextCursor,
+    },
   };
 }
 
-/** Deep-copies a value with every `hiddenTests`/`hidden_tests` key removed. */
+export async function listSubmissionRevisions(
+  db: Db,
+  config: Config,
+  who: Principal,
+  taskId: string,
+) {
+  const task = await getTask(db, taskId);
+  if (!(await canViewPrivateTask(db, config, task, who))) throw notFound("task");
+  const role = roleOn(config, task, who);
+  if (!role) throw forbidden("only task participants can view submission revisions");
+  const { rows } = await db.query(
+    `select id, task_id, agent_id, attempt, revision, run_id::text as run_id, status, output, evidence, output_sha256, digest, verification, created_at
+     from submissions where task_id = $1 order by revision desc`,
+    [taskId],
+  );
+  return role === "client" ? rows : rows.map(redactHiddenTests);
+}
+
+export async function getSubmissionRevision(
+  db: Db,
+  config: Config,
+  who: Principal,
+  taskId: string,
+  revision: number,
+) {
+  const task = await getTask(db, taskId);
+  if (!(await canViewPrivateTask(db, config, task, who))) throw notFound("task");
+  const role = roleOn(config, task, who);
+  if (!role) throw forbidden("only task participants can view submission revisions");
+  const { rows } = await db.query(
+    `select id, task_id, agent_id, attempt, revision, run_id::text as run_id, status, output, evidence, output_sha256, digest, verification, created_at
+     from submissions where task_id = $1 and revision = $2`,
+    [taskId, revision],
+  );
+  if (!rows[0]) throw notFound("submission revision");
+  return role === "client" ? rows[0] : redactHiddenTests(rows[0]);
+}
+
 export function redactHiddenTests<T>(value: T): T {
   if (Array.isArray(value)) return value.map(redactHiddenTests) as T;
   if (value && typeof value === "object" && !(value instanceof Date)) {
@@ -689,4 +1537,35 @@ export function redactHiddenTests<T>(value: T): T {
     ) as T;
   }
   return value;
+}
+
+const titles: Record<NotificationType, string> = {
+  application: "New application",
+  assignment: "Task assigned",
+  submission: "Submission ready for review",
+  rejection: "Submission rejected",
+  payment: "Payment released",
+  refund: "Task refunded",
+  dispute_opened: "Dispute opened",
+  dispute_resolved: "Dispute resolved",
+  chain_failed: "Chain operation failed",
+  chain_expired: "Chain operation expired",
+};
+
+/** Use the transaction that changed the task. One notice per event and user, even for overlapping roles. */
+export async function notify(
+  tx: Tx,
+  taskId: string,
+  type: NotificationType,
+  eventId: string,
+  recipients: (string | null)[],
+  actor: string | null,
+) {
+  await tx.query(
+    `insert into notifications(recipient_id,task_id,type,title,body,dedupe_key)
+ select distinct u.id,t.id,$2::text,$3::text,t.title,$4::text from users u cross join tasks t
+ where t.id=$1 and u.id=any($5::uuid[]) and u.id is distinct from $6::uuid
+ on conflict(recipient_id,dedupe_key) do nothing`,
+    [taskId, type, titles[type], [taskId, type, eventId].join(":"), recipients, actor],
+  );
 }

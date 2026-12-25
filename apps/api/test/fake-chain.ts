@@ -247,6 +247,13 @@ export class FakeChain implements ChainGateway {
         return;
       case "resolve":
         return need("Disputed", source);
+      case "extend_deadline":
+        if (source !== t.client) this.fail("Auth");
+        if (["Released", "Refunded", "Resolved", "Disputed"].includes(t.state))
+          this.fail("InvalidState");
+        if (call.deadline <= t.deadline) this.fail("InvalidDeadline");
+        if (call.deadline > this.now + 90 * 86_400) this.fail("InvalidDeadline");
+        return;
     }
   }
 
@@ -290,6 +297,9 @@ export class FakeChain implements ChainGateway {
         break;
       case "resolve":
         t.state = "Resolved";
+        break;
+      case "extend_deadline":
+        t.deadline = call.deadline;
         break;
     }
   }

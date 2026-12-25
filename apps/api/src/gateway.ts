@@ -4,7 +4,9 @@ import type { Config } from "./config.ts";
 import type { ChainGateway } from "./services/chain.ts";
 
 /** The network-backed ChainGateway used outside tests. */
-export function stellarGateway(config: Config): ChainGateway & { client: EscrowClient } {
+export function stellarGateway(
+  config: Pick<Config, "STELLAR_RPC_URL" | "STELLAR_NETWORK_PASSPHRASE" | "ESCROW_CONTRACT_ID">,
+): ChainGateway & { client: EscrowClient } {
   const client = new EscrowClient({
     rpcUrl: config.STELLAR_RPC_URL,
     networkPassphrase: config.STELLAR_NETWORK_PASSPHRASE,
