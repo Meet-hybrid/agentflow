@@ -1,6 +1,6 @@
 import { encodeArgs } from "@agentflow/stellar";
 import { Account, BASE_FEE, Contract, Keypair, TransactionBuilder } from "@stellar/stellar-sdk";
-import { afterAll, beforeAll, describe, expect, it } from "vitest";
+import { afterAll, beforeAll, describe, expect, it, vi } from "vitest";
 import { pollSubmittedOps, reconcileTasks, recordWorkerIteration } from "../src/worker.ts";
 import {
   buildSubmission,
@@ -620,6 +620,36 @@ describe("rejection, refunds and reconciliation", () => {
     await h.db.query("update tasks set last_synced_at = null where id = $1", [id]);
     await reconcileTasks({ db: h.db, chain: h.chain, log }, 0);
     expect((await call(h, "GET", `/tasks/${id}`)).body.status).toBe("refunded");
+  });
+
+  it("syncs multiple tasks in one chain lookup and preserves missing entries", async () => {
+    const first = await fundedTask();
+    const second = await fundedTask(first.client);
+    const read = vi.spyOn(h.chain, "readTasks");
+    const missing = crypto.randomUUID();
+    try {
+      const response = await call(h, "POST", "/tasks/sync", first.client, {
+        ids: [second.id, missing, first.id, second.id],
+      });
+      expect(response.status).toBe(200);
+      expect(response.body.results.map((r: { id: string }) => r.id)).toEqual([
+        second.id,
+        missing,
+        first.id,
+        second.id,
+      ]);
+      expect(response.body.results[1]).toMatchObject({ task: null, error: "NOT_FOUND" });
+      expect(read).toHaveBeenCalledTimes(1);
+      expect(
+        (
+          await call(h, "POST", "/tasks/sync", first.client, {
+            ids: Array(26).fill(first.id),
+          })
+        ).status,
+      ).toBe(400);
+    } finally {
+      read.mockRestore();
+    }
   });
 
   it("flags a submission whose output does not match recomputation", async () => {

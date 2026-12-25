@@ -22,14 +22,17 @@ import {
   type Role,
   statusFromChain,
   type TaskStatus,
+  uuid,
 } from "@agentflow/shared";
 import {
   type EscrowCall,
   EscrowError,
+  MAX_TASKS_PER_LOOKUP,
   type PreparedTx,
   type TxOutcome,
   verifySigned,
 } from "@agentflow/stellar";
+import { z } from "zod";
 import type { Principal } from "../auth.ts";
 import type { Config } from "../config.ts";
 import { type Db, isUniqueViolation, type Tx, withTx } from "../db/pool.ts";
@@ -42,6 +45,7 @@ import { getTask, lockTask, notify, recordEvent, roleOn, type TaskRow } from "./
 export interface ChainGateway {
   prepare(source: string, call: EscrowCall): Promise<PreparedTx>;
   readTask(onchainId: string): Promise<OnchainTask | null>;
+  readTasks(onchainIds: readonly string[]): Promise<(OnchainTask | null)[]>;
   send(signedXdr: string): Promise<{ status: string; error?: string }>;
   outcome(hash: string): Promise<TxOutcome>;
 }
@@ -677,6 +681,51 @@ export async function syncTask(db: Db, chain: ChainGateway, taskId: string) {
   } catch (e) {
     throw unavailable(`could not read escrow state: ${(e as Error).message}`);
   }
+  return applyTaskSync(db, taskId, onchain);
+}
+
+/** Body of `POST /tasks/sync`: 1 to MAX_TASKS_PER_LOOKUP task IDs. */
+export const syncTasksRequest = z.object({
+  ids: z.array(uuid).min(1).max(MAX_TASKS_PER_LOOKUP),
+});
+
+/** Reconcile multiple tasks using bounded chain reads, preserving per-task failures. */
+export async function syncTasks(db: Db, chain: ChainGateway, taskIds: readonly string[]) {
+  const results: PromiseSettledResult<TaskRow>[] = [];
+  for (let start = 0; start < taskIds.length; start += MAX_TASKS_PER_LOOKUP) {
+    const batch = taskIds.slice(start, start + MAX_TASKS_PER_LOOKUP);
+    const tasks = await Promise.allSettled(batch.map((id) => getTask(db, id)));
+    const found = tasks.flatMap((task) => (task.status === "fulfilled" ? [task.value] : []));
+    let states: (OnchainTask | null)[];
+    try {
+      states = found.length ? await chain.readTasks(found.map((task) => task.onchain_id)) : [];
+      if (states.length !== found.length) throw new Error("unexpected task count");
+    } catch {
+      // The batch read failed as a whole. Fall back to one read per task so
+      // a single bad task cannot stop the rest of the batch from syncing.
+      results.push(
+        ...(await Promise.allSettled(
+          tasks.map((task) =>
+            task.status === "rejected"
+              ? Promise.reject(task.reason)
+              : syncTask(db, chain, task.value.id),
+          ),
+        )),
+      );
+      continue;
+    }
+    let index = 0;
+    const updates = tasks.map((task) => {
+      if (task.status === "rejected") return Promise.reject(task.reason);
+      const state = states[index++] as OnchainTask | null;
+      return applyTaskSync(db, task.value.id, state);
+    });
+    results.push(...(await Promise.allSettled(updates)));
+  }
+  return results;
+}
+
+async function applyTaskSync(db: Db, taskId: string, onchain: OnchainTask | null) {
   return withTx(db, async (tx) => {
     const task = await lockTask(tx, taskId);
     const approving = await tx.query(

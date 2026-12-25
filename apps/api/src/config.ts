@@ -71,6 +71,10 @@ const DEFAULT_RATE_LIMITS = JSON.stringify({
       ip: { max: 20, windowMs: 60_000 },
       user: { max: 20, windowMs: 60_000 },
     },
+    "POST /tasks/sync": {
+      ip: { max: 30, windowMs: 60_000 },
+      user: { max: 30, windowMs: 60_000 },
+    },
     "POST /tasks/:id/sync": {
       ip: { max: 30, windowMs: 60_000 },
       user: { max: 30, windowMs: 60_000 },

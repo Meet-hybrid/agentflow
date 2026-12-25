@@ -53,7 +53,8 @@
 #![no_std]
 
 use soroban_sdk::{
-    contract, contracterror, contractevent, contractimpl, contracttype, token, Address, BytesN, Env,
+    contract, contracterror, contractevent, contractimpl, contracttype, token, Address, BytesN,
+    Env, Vec,
 };
 
 /// Basis points in 100%.
@@ -82,6 +83,8 @@ pub const MAX_DISPUTE_TIMEOUT_SECS: u64 = 90 * 24 * 60 * 60;
 pub const DEFAULT_DISPUTE_TIMEOUT_SECS: u64 = 30 * 24 * 60 * 60;
 /// Payee share, in basis points, of a dispute-timeout settlement (50/50).
 pub const TIMEOUT_PAYEE_BPS: u32 = 5_000;
+/// Maximum number of task IDs accepted by a single batch view.
+pub const MAX_TASKS_PER_LOOKUP: u32 = 25;
 
 // Ledgers close roughly every 5 seconds.
 const DAY_IN_LEDGERS: u32 = 17_280;
@@ -116,6 +119,7 @@ pub enum Error {
     InvalidMilestoneState = 22,
     InvalidMilestoneIndex = 23,
     Paused = 24,
+    BatchTooLarge = 25,
 }
 
 #[contracttype]
@@ -1351,6 +1355,23 @@ impl TaskEscrow {
 
     pub fn get_task(env: Env, task_id: BytesN<32>) -> Result<Task, Error> {
         load(&env, &task_id)
+    }
+
+    /// Read tasks in input order. Missing IDs produce `None` without extending TTL.
+    pub fn get_tasks(env: Env, task_ids: Vec<BytesN<32>>) -> Result<Vec<Option<Task>>, Error> {
+        if task_ids.len() > MAX_TASKS_PER_LOOKUP {
+            return Err(Error::BatchTooLarge);
+        }
+        storage::check_schema_version(&env)?;
+        let mut tasks = Vec::new(&env);
+        for id in task_ids.iter() {
+            match load(&env, &id) {
+                Ok(task) => tasks.push_back(Some(task)),
+                Err(Error::TaskNotFound) => tasks.push_back(None),
+                Err(e) => return Err(e),
+            }
+        }
+        Ok(tasks)
     }
 
     pub fn get_config(env: Env) -> Config {

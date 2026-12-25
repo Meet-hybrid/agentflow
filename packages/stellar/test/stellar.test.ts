@@ -11,14 +11,17 @@ import {
   TransactionBuilder,
   xdr,
 } from "@stellar/stellar-sdk";
-import { describe, expect, it } from "vitest";
+import { describe, expect, it, vi } from "vitest";
 import {
   bytes32,
   contractErrorFrom,
   createChallenge,
   decodeTask,
+  decodeTasks,
+  EscrowClient,
   encodeArgs,
   fromBaseUnits,
+  MAX_TASKS_PER_LOOKUP,
   toBaseUnits,
   verifyChallenge,
   verifySigned,
@@ -116,6 +119,38 @@ describe("decodeTask", () => {
       reviewWindow: 3600,
       amount: 5_000_000n,
     });
+  });
+});
+
+describe("batch task lookup", () => {
+  it("decodes tasks and absent entries in order", async () => {
+    const task = nativeToScVal({
+      amount: nativeToScVal(5n, { type: "i128" }),
+      payee: xdr.ScVal.scvVoid(),
+      rejections: nativeToScVal(0, { type: "u32" }),
+      review_window: nativeToScVal(3600n, { type: "u64" }),
+      state: nativeToScVal(0, { type: "u32" }),
+      submitted_at: nativeToScVal(0n, { type: "u64" }),
+      deadline: nativeToScVal(123n, { type: "u64" }),
+    });
+    const raw = xdr.ScVal.scvVec([task, xdr.ScVal.scvVoid(), task]);
+    const client = new EscrowClient({
+      rpcUrl: "http://localhost:8000",
+      networkPassphrase: PASS,
+      contractId: CONTRACT,
+    });
+    const view = vi.spyOn(client, "view").mockResolvedValue(raw);
+    const result = await client.getTasks([TASK, "cd".repeat(32), TASK]);
+    expect(result).toEqual([decodeTask(task), null, decodeTask(task)]);
+    expect(view).toHaveBeenCalledWith("get_tasks", [
+      xdr.ScVal.scvVec([bytes32(TASK), bytes32("cd".repeat(32)), bytes32(TASK)]),
+    ]);
+    expect(() => decodeTasks(raw, 2)).toThrow(/length/);
+    expect(() => decodeTasks(xdr.ScVal.scvVoid(), 0)).toThrow(/vector/);
+    await expect(client.getTasks(Array(MAX_TASKS_PER_LOOKUP + 1).fill(TASK))).rejects.toThrow(
+      /at most/,
+    );
+    expect(view).toHaveBeenCalledTimes(1);
   });
 });
 

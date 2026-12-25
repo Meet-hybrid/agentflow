@@ -70,6 +70,13 @@ describe("private tasks and wallet-addressed invitations (#141)", () => {
     const outsiderList = await call(h, "GET", "/tasks?status=open", outsider.token);
     expect(outsiderList.body.some((t: { id: string }) => t.id === taskId)).toBe(false);
 
+    // The batch sync hides it from outsiders too, and shows it to the client.
+    const outsiderBatch = await call(h, "POST", "/tasks/sync", outsider.token, { ids: [taskId] });
+    expect(outsiderBatch.status).toBe(200);
+    expect(outsiderBatch.body.results).toEqual([{ id: taskId, task: null, error: "NOT_FOUND" }]);
+    const clientBatch = await call(h, "POST", "/tasks/sync", client.token, { ids: [taskId] });
+    expect(clientBatch.body.results[0].task.id).toBe(taskId);
+
     // Client sees it via mine=client and direct id.
     const clientList = await call(h, "GET", "/tasks?mine=client", client.token);
     expect(clientList.body.some((t: { id: string }) => t.id === taskId)).toBe(true);

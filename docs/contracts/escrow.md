@@ -57,8 +57,14 @@ stateDiagram-v2
 | `set_arbiter`, `set_review_window`, `set_dispute_timeout`, `set_treasury`, `set_fee_bps`, `set_token_allowed`, `migrate_tasks` | admin | Settings affect **future** tasks only; `migrate_tasks` upgrades a bounded batch (≤ 50) of legacy task records to the current schema version |
 | `pause()`, `unpause()` | admin | Stop or resume new work: while paused, `fund`, `top_up`, `assign` and `submit` fail with `Paused`; every other call keeps working (see below) |
 | `get_task`, `get_config` (includes `paused`), `is_token_allowed`, `get_dispute_timeout`, `get_task_dispute_timeout`, `get_disputed_at`, `get_fee_bps`, `get_treasury`, `get_task_fee`, `get_task_payout`, `get_schema_version`, `get_task_version`, `bump` | anyone | Views; `bump` extends a task's storage TTL (including version, fee snapshot, and payout record) |
+| `get_tasks(task_ids)` | anyone | Returns one optional task per ID in input order, without extending TTL |
 
 Limits: deadline within 90 days of funding; extensions must stay within 90 days of now; review window between 60 seconds and 30 days; dispute timeout between 1 and 90 days (in seconds), defaulting to 30 days when the admin has never set it; protocol fee between 0 and 500 basis points (0% to 5%), defaulting to 0 (disabled). A treasury address must be set before enabling a non-zero fee, and the escrow contract's own address cannot be set as the treasury.
+
+`get_tasks` accepts at most `MAX_TASKS_PER_LOOKUP` (25) IDs. Larger batches return
+`BatchTooLarge` (25). Missing IDs return `None` in their corresponding positions.
+The API also supports `POST /tasks/sync` with an `{"ids": [...]}` body containing
+up to 25 task UUIDs. Results preserve input order and report individual failures.
 
 ## Authorization model
 
@@ -84,7 +90,7 @@ Limits: deadline within 90 days of funding; extensions must stay within 90 days 
 
 ## Errors
 
-`1 TaskExists · 2 TaskNotFound · 3 InvalidAmount · 4 TokenNotAllowed · 5 InvalidDeadline · 6 InvalidState · 7 DeadlinePassed · 8 DeadlineNotPassed · 9 ReviewWindowOpen · 10 InvalidBps · 11 NotParty · 12 InvalidPayee · 13 InvalidConfig · 14 ReviewWindowClosed · 15 DisputeTimeoutNotPassed · 16 TreasuryNotSet · 17 UnsupportedSchemaVersion · 18 InvalidTaskRecord · 19 NoPendingAdmin · 20 InvalidAdmin · 21 InvalidSchedule · 22 InvalidMilestoneState · 23 InvalidMilestoneIndex · 24 Paused`
+`1 TaskExists · 2 TaskNotFound · 3 InvalidAmount · 4 TokenNotAllowed · 5 InvalidDeadline · 6 InvalidState · 7 DeadlinePassed · 8 DeadlineNotPassed · 9 ReviewWindowOpen · 10 InvalidBps · 11 NotParty · 12 InvalidPayee · 13 InvalidConfig · 14 ReviewWindowClosed · 15 DisputeTimeoutNotPassed · 16 TreasuryNotSet · 17 UnsupportedSchemaVersion · 18 InvalidTaskRecord · 19 NoPendingAdmin · 20 InvalidAdmin · 21 InvalidSchedule · 22 InvalidMilestoneState · 23 InvalidMilestoneIndex · 24 Paused · 25 BatchTooLarge`
 
 ## Ledger lifetime and restoration
 
