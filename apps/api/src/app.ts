@@ -17,7 +17,9 @@ import {
   historyQuery,
   instantiateTaskTemplateRequest,
   notificationId,
+  notificationPreferenceRequest,
   notificationQuery,
+  notificationTypes,
   prepareChainOpRequest,
   registerAgentRequest,
   reputationReviewsQuery,
@@ -655,6 +657,23 @@ export function buildApp({ config, db, chain }: AppDeps) {
     return confirmAccountDeletion(db, config, who, code);
   });
 
+  app.get("/notifications/preferences", async (req) => {
+    const { rows } = await db.query<{ type: string; in_app: boolean }>(
+      "select type, in_app from notification_preferences where user_id = $1",
+      [user(req).id],
+    );
+    const off = new Set(rows.filter((r) => !r.in_app).map((r) => r.type));
+    return { preferences: notificationTypes.map((type) => ({ type, inApp: !off.has(type) })) };
+  });
+  app.put("/notifications/preferences", async (req) => {
+    const { type, inApp } = parse(notificationPreferenceRequest, req.body);
+    await db.query(
+      `insert into notification_preferences (user_id, type, in_app) values ($1, $2, $3)
+       on conflict (user_id, type) do update set in_app = excluded.in_app, updated_at = now()`,
+      [user(req).id, type, inApp],
+    );
+    return { type, inApp };
+  });
   app.get("/notifications", async (req) => {
     const who = user(req);
     const { cursor, limit } = parse(notificationQuery, req.query);
@@ -995,6 +1014,7 @@ export function buildApp({ config, db, chain }: AppDeps) {
       agent(req),
       parse(idParams, req.params).id,
       parse(submissionRequest, req.body),
+      config,
     );
     reply.status(201);
     return submission;

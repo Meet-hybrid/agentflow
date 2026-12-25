@@ -155,6 +155,16 @@ const envSchema = z.object({
     .min(1, "must be between 1 and 720")
     .max(720, "must be between 1 and 720")
     .default(24),
+  /**
+   * Where js-function submissions are verified: `process` is a locked-down
+   * child process (cannot block the network); `container` is a container with
+   * no network (#214).
+   */
+  EXECUTOR_MODE: z.enum(["process", "container"]).default("process"),
+  /** Executor image, built from services/executor/Dockerfile. */
+  EXECUTOR_IMAGE: z.string().min(1, "must not be empty").default("agentflow-executor"),
+  /** Container CLI used for `container` mode. */
+  EXECUTOR_CLI: z.string().min(1, "must not be empty").default("docker"),
   /** Local directory holding content-addressed artifact files (named by SHA-256). */
   ARTIFACT_DIR: z.string().min(1, "must not be empty").default(".agentflow/artifacts"),
   /** Largest single artifact upload, in bytes. */

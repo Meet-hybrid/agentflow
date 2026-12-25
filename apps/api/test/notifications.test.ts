@@ -132,3 +132,47 @@ it("rolls back notices and deduplicates repeated events", async () => {
   await record(false);
   expect(await types(client)).toEqual(["submission", "application"]);
 });
+it("lets a user turn off one event type without affecting others (#217)", async () => {
+  const { client, operator, act, submit } = await assigned();
+  const prefs = async (who: Who) => (await call(h, "GET", "/notifications/preferences", who)).body;
+  const all = await prefs(client);
+  expect(all.preferences).toHaveLength(10);
+  expect(all.preferences.every((p: { inApp: boolean }) => p.inApp)).toBe(true);
+
+  const off = await call(h, "PUT", "/notifications/preferences", client, {
+    type: "submission",
+    inApp: false,
+  });
+  expect(off.status).toBe(200);
+  expect(off.body).toEqual({ type: "submission", inApp: false });
+  expect(
+    (await prefs(client)).preferences.find((p: { type: string }) => p.type === "submission").inApp,
+  ).toBe(false);
+
+  await submit();
+  await act(client, { action: "approve" });
+  // The submission notice is skipped for the client; the operator's payment is not.
+  expect(await types(client)).toEqual(["application"]);
+  expect(await types(operator)).toEqual(["payment", "assignment"]);
+
+  // Turning it back on restores delivery of later events.
+  await call(h, "PUT", "/notifications/preferences", client, { type: "submission", inApp: true });
+  expect((await prefs(client)).preferences.every((p: { inApp: boolean }) => p.inApp)).toBe(true);
+});
+it("validates and isolates notification preferences (#217)", async () => {
+  const a = await signIn(h);
+  const b = await signIn(h);
+  const bad = await call(h, "PUT", "/notifications/preferences", a, { type: "nope", inApp: false });
+  expect(bad.status).toBe(400);
+  expect((await call(h, "PUT", "/notifications/preferences", a, { type: "payment" })).status).toBe(
+    400,
+  );
+  await call(h, "PUT", "/notifications/preferences", a, { type: "payment", inApp: false });
+  const other = await call(h, "GET", "/notifications/preferences", b);
+  expect(other.body.preferences.every((p: { inApp: boolean }) => p.inApp)).toBe(true);
+  expect((await call(h, "GET", "/notifications/preferences")).status).toBe(401);
+  expect(
+    (await call(h, "PUT", "/notifications/preferences", null, { type: "payment", inApp: true }))
+      .status,
+  ).toBe(401);
+});

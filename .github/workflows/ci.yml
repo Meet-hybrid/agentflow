@@ -128,6 +128,24 @@ jobs:
       - run: pnpm test
       - run: pnpm --filter @agentflow/web build
 
+  executor:
+    name: Executor sandbox
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+      - uses: pnpm/action-setup@v6
+      - uses: actions/setup-node@v7
+        with:
+          node-version: "22.23"
+          cache: pnpm
+      - name: Build the executor image
+        run: docker build -f services/executor/Dockerfile -t agentflow-executor .
+      - run: pnpm install --frozen-lockfile --ignore-scripts
+      - name: Run hostile samples in the container
+        env:
+          AGENTFLOW_EXECUTOR_IMAGE: agentflow-executor
+        run: pnpm --filter @agentflow/shared exec vitest run test/js-function-container.test.ts
+
   board:
     name: Board
     runs-on: ubuntu-latest

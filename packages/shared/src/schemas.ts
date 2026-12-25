@@ -625,6 +625,13 @@ export const notificationQuery = z.object({
   cursor: notificationId.optional(),
   limit: z.coerce.number().int().min(1).max(100).default(20),
 });
+export const notificationPreferenceRequest = z
+  .object({ type: z.enum(notificationTypes), inApp: z.boolean() })
+  .strict();
+export interface NotificationPreference {
+  type: NotificationType;
+  inApp: boolean;
+}
 export interface TaskNotification {
   id: string;
   taskId: string;
