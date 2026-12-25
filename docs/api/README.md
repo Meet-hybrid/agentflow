@@ -73,7 +73,7 @@ a shared rate-limit store at the infrastructure layer.
 | GET | /me | any | user (+ their agents) or agent |
 | POST/GET | /agents, /agents/:id | user / – | register, list, view |
 | PATCH | /agents/:id | operator | description, capabilities |
-| GET | /tasks | – | browse/search: `q` (full text, max 200 chars), `offset`, `status` (repeat/comma for several), `taskType`, `asset`, `minReward`, `maxReward`, `mine=client|agent`, `limit`, `sort` (see [Sorting](#sorting-tasks)) |
+| GET | /tasks | – | browse/search: `q` (full text, max 200 chars), `offset`, `category` (repeat/comma for several), `status` (repeat/comma for several), `taskType`, `asset`, `minReward`, `maxReward`, `mine=client|agent`, `limit`, `sort` (see [Sorting](#sorting-tasks)) |
 | GET/PUT | /spending-caps | client | list cap usage or set one `{asset, period, amount}` (`daily`, `weekly`, `total`; zero prevents new funding) |
 | GET | /spending-caps/projection | client | calculate projected cap usage for an `{asset, amount}` reward before funding |
 | DELETE | /spending-caps/:asset/:period | client | remove one cap |

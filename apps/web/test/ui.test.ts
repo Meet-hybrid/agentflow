@@ -35,13 +35,14 @@ describe("marketplace filters (#86)", () => {
     expect(parseMarketplaceFilters(new URLSearchParams()).status).toEqual(["open"]);
     const f = parseMarketplaceFilters(
       new URLSearchParams(
-        "q=hello+world&status=open&status=paid&taskType=js-function&minReward=2&maxReward=9",
+        "q=hello+world&status=open&status=paid&taskType=js-function&category=data&minReward=2&maxReward=9",
       ),
     );
     expect(f).toEqual({
       q: "hello world",
       status: ["open", "paid"],
       taskType: "js-function",
+      category: "data",
       minReward: "2",
       maxReward: "9",
     });
@@ -78,6 +79,21 @@ describe("marketplace filters (#86)", () => {
     const f = parseMarketplaceFilters(new URLSearchParams("status=bogus&taskType=nope"));
     expect(f.status).toEqual([]);
     expect(f.taskType).toBe("");
+    expect(f.category).toBe("");
+  });
+  it("keeps custom task categories so filters combine across facets (#161)", () => {
+    const f = parseMarketplaceFilters(
+      new URLSearchParams("status=open&category=machine-learning&minReward=5&maxReward=20"),
+    );
+    expect(f).toEqual({
+      q: "",
+      status: ["open"],
+      taskType: "",
+      category: "machine-learning",
+      minReward: "5",
+      maxReward: "20",
+    });
+    expect(parseMarketplaceFilters(marketplaceQuery(f))).toEqual(f);
   });
 });
 
@@ -118,6 +134,7 @@ describe("loading a template into the form (#92)", () => {
         title: "Weekly",
         description: "d",
         acceptanceCriteria: "c",
+        category: "data",
         taskType: "csv-aggregate",
         spec: {
           type: "csv-aggregate",
@@ -136,6 +153,7 @@ describe("loading a template into the form (#92)", () => {
       now,
     );
     expect(f.title).toBe("Weekly");
+    expect(f.category).toBe("data");
     expect(f.csv).toContain("eu,1");
     expect(f.metrics).toEqual([{ id: "m1", column: "amount", op: "sum" }]);
     expect(f.amount).toBe("12.5");
@@ -149,6 +167,7 @@ describe("loading a template into the form (#92)", () => {
         title: "Sales for {{region}}",
         description: "Sum {{amount}}",
         acceptanceCriteria: "Region {{region}} is processed",
+        category: "general",
         taskType: "csv-aggregate",
         spec: {
           type: "csv-aggregate",
@@ -178,6 +197,7 @@ describe("loading a template into the form (#92)", () => {
       title: "Create a report",
       description: "Summarize records.",
       acceptanceCriteria: "Output is accurate.",
+      category: "data",
       spec: {
         type: "csv-aggregate" as const,
         version: 1 as const,
@@ -192,6 +212,8 @@ describe("loading a template into the form (#92)", () => {
     it("validates the ordered basics, specification, and reward steps", () => {
       expect(TASK_CREATION_STEPS).toHaveLength(4);
       expect(validateCreationStep(0, { ...values, title: "" }, now)).toHaveLength(1);
+      expect(validateCreationStep(0, { ...values, category: "" }, now)).toHaveLength(1);
+      expect(validateCreationStep(0, { ...values, category: "x".repeat(51) }, now)).toHaveLength(1);
       expect(validateCreationStep(0, values, now)).toEqual([]);
       expect(validateCreationStep(1, values, now)).toEqual([]);
       expect(validateCreationStep(2, values, now)).toEqual([]);

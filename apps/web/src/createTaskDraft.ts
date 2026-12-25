@@ -4,6 +4,7 @@ export type CreateTaskDraft = {
   title: string;
   description: string;
   criteria: string;
+  category?: string;
   functionName: string;
   prompt: string;
   publicTests: { id: string; args: string; expected: string }[];
@@ -38,6 +39,7 @@ function isCreateTaskDraft(value: unknown): value is CreateTaskDraft {
     typeof value.title === "string" &&
     typeof value.description === "string" &&
     typeof value.criteria === "string" &&
+    (value.category === undefined || typeof value.category === "string") &&
     typeof value.functionName === "string" &&
     typeof value.prompt === "string" &&
     isTestRows(value.publicTests) &&

@@ -44,6 +44,7 @@ export interface TaskRow {
   title: string;
   description: string;
   acceptance_criteria: string;
+  category: string;
   task_type: string;
   spec: unknown;
   /** Client-only js-function tests; never exposed except to the client. */
@@ -109,6 +110,7 @@ export function taskView(
     title: row.title,
     description: row.description,
     acceptanceCriteria: row.acceptance_criteria,
+    category: row.category,
     taskType: row.task_type,
     ...(opts.includeSpec ? { spec: row.spec } : {}),
     ...(opts.includeSpec && isClient && hiddenTests.success && hiddenTests.data.length
@@ -247,10 +249,10 @@ export async function createTask(
   const specSha256 = await hashJson(req.spec);
   return withTx(db, async (tx) => {
     const { rows } = await tx.query<{ id: string }>(
-      `insert into tasks (id,onchain_id, client_id, team_id, title, description, acceptance_criteria, task_type,
+      `insert into tasks (id,onchain_id, client_id, team_id, title, description, acceptance_criteria, category, task_type,
          spec, hidden_tests, spec_sha256, asset_code, asset_contract, amount, deadline,
          max_duration_seconds, status, is_private)
-       values ($17,$1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,$15,'draft',$16) returning id`,
+       values ($18,$1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,$15,$16,'draft',$17) returning id`,
       [
         onchainId,
         user.id,
@@ -258,6 +260,7 @@ export async function createTask(
         req.title,
         req.description,
         req.acceptanceCriteria,
+        req.category,
         req.spec.type,
         req.spec,
         // Stringified: node-pg would otherwise send a JS array as a
@@ -318,6 +321,7 @@ export async function updateDraft(
       title: patch.title ?? task.title,
       description: patch.description ?? task.description,
       acceptanceCriteria: patch.acceptanceCriteria ?? task.acceptance_criteria,
+      category: patch.category ?? task.category,
       spec: patch.spec ?? task.spec,
       ...(patch.hiddenTests !== undefined
         ? { hiddenTests: patch.hiddenTests }
@@ -368,16 +372,17 @@ export async function updateDraft(
     }
     const specSha256 = await hashJson(value.spec);
     await tx.query(
-      `update tasks set title=$2, description=$3, acceptance_criteria=$4, task_type=$5,
-         spec=$6, hidden_tests=$7, spec_sha256=$8, asset_code=$9, asset_contract=$10,
-         amount=$11, deadline=$12, max_duration_seconds=$13,
-         updated_at=greatest(clock_timestamp(), $14::timestamptz + interval '1 microsecond')
-       where id=$1 and updated_at=$14::timestamptz`,
+      `update tasks set title=$2, description=$3, acceptance_criteria=$4, category=$5, task_type=$6,
+         spec=$7, hidden_tests=$8, spec_sha256=$9, asset_code=$10, asset_contract=$11,
+         amount=$12, deadline=$13, max_duration_seconds=$14,
+         updated_at=greatest(clock_timestamp(), $15::timestamptz + interval '1 microsecond')
+       where id=$1 and updated_at=$15::timestamptz`,
       [
         task.id,
         value.title,
         value.description,
         value.acceptanceCriteria,
+        value.category,
         value.spec.type,
         JSON.stringify(value.spec),
         value.hiddenTests?.length ? JSON.stringify(value.hiddenTests) : null,
@@ -490,6 +495,7 @@ export async function listTasks(
   }
   if (q.status?.length) where.push(`t.status = any(${arg(q.status)})`);
   if (q.taskType) where.push(`t.task_type = ${arg(q.taskType)}`);
+  if (q.category?.length) where.push(`t.category = any(${arg(q.category)})`);
   if (q.asset) where.push(`t.asset_code = ${arg(q.asset)}`);
   if (q.minReward || q.maxReward) {
     const asset = assetFor(config, q.asset ?? config.ASSETS[0]?.code ?? "XLM");
