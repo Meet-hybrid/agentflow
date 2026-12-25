@@ -9,35 +9,43 @@ const DB_URL =
   "postgres://agentflow:agentflow-dev@127.0.0.1:55432/agentflow_test";
 const MIGRATIONS_DIR = fileURLToPath(new URL("../src/db/migrations/", import.meta.url));
 
-const EXPECTED_UP = [
-  "001_init.sql",
-  "002_hidden_tests.sql",
-  "002_task_filters.sql",
-  "003_arbiter_decisions.sql",
-  "003_artifacts.sql",
-  "004_task_templates.sql",
-];
+const EXPECTED_UP = (await readdir(MIGRATIONS_DIR))
+  .filter((f) => f.endsWith(".sql") && !f.endsWith(".down.sql"))
+  .sort();
 
 const ALL_TABLES = [
+  "account_deletion_requests",
   "agent_keys",
+  "agent_reviews",
   "agent_runs",
   "agents",
   "applications",
   "arbiter_decisions",
   "artifacts",
+  "audit_logs",
   "chain_events",
   "chain_ops",
+  "dispute_cases",
   "disputes",
   "indexer_state",
+  "notifications",
   "reviews",
   "schema_migrations",
   "sessions",
+  "spending_caps",
   "submissions",
   "task_events",
+  "task_invitations",
+  "task_messages",
   "task_templates",
+  "task_webhooks",
   "tasks",
+  "team_members",
+  "teams",
   "used_challenges",
   "users",
+  "webhook_deliveries",
+  "webhook_delivery_attempts",
 ];
 
 const ADDRESS = `G${"A".repeat(55)}`;
@@ -77,6 +85,30 @@ async function indexNames(): Promise<string[]> {
     "select indexname from pg_indexes where schemaname = 'public' order by indexname",
   );
   return res.rows.map((r) => r.indexname);
+}
+
+async function functionNames(): Promise<string[]> {
+  const res = await db.query<{ proname: string }>(
+    "select proname from pg_proc where pronamespace = 'public'::regnamespace order by proname",
+  );
+  return res.rows.map((r) => r.proname);
+}
+
+async function schemaSnapshot(): Promise<{
+  tables: string[];
+  columns: string[];
+  indexes: string[];
+  functions: string[];
+}> {
+  const columns = await db.query<{ table_name: string; column_name: string }>(
+    "select table_name, column_name from information_schema.columns where table_schema = 'public' order by table_name, column_name",
+  );
+  return {
+    tables: await tableNames(),
+    columns: columns.rows.map((r) => `${r.table_name}.${r.column_name}`),
+    indexes: await indexNames(),
+    functions: await functionNames(),
+  };
 }
 
 async function appliedMigrations(): Promise<string[]> {
@@ -168,16 +200,14 @@ describe("database migrations", () => {
   it("rolls back only the latest migration and preserves existing data", async () => {
     await migrate(db);
     await seedData();
+    const before = await schemaSnapshot();
+    const latest = EXPECTED_UP.at(-1);
+    if (!latest) throw new Error("expected at least one migration");
 
-    expect(await rollback(db)).toEqual(["004_task_templates.sql"]);
-    expect(await tableNames()).not.toContain("task_templates");
-    expect(await appliedMigrations()).toEqual([
-      "001_init.sql",
-      "002_hidden_tests.sql",
-      "002_task_filters.sql",
-      "003_arbiter_decisions.sql",
-      "003_artifacts.sql",
-    ]);
+    expect(await rollback(db)).toEqual([latest]);
+    expect(await appliedMigrations()).toEqual(EXPECTED_UP.slice(0, -1));
+    expect(await schemaSnapshot()).not.toEqual(before);
+
     // Data in earlier migrations is untouched by the rollback.
     expect(await count("users")).toBe(1);
     expect(await count("tasks")).toBe(1);
@@ -189,9 +219,8 @@ describe("database migrations", () => {
     expect(hidden.rows[0]?.hidden_tests).toEqual([{ input: 1 }]);
 
     // Re-applying restores the schema without disturbing earlier data.
-    expect(await migrate(db)).toEqual(["004_task_templates.sql"]);
-    expect(await tableNames()).toContain("task_templates");
-    expect(await count("task_templates")).toBe(0);
+    expect(await migrate(db)).toEqual([latest]);
+    expect(await schemaSnapshot()).toEqual(before);
     expect(await count("users")).toBe(1);
     expect(await count("tasks")).toBe(1);
   });
@@ -200,33 +229,29 @@ describe("database migrations", () => {
     await migrate(db);
     await seedData();
 
-    expect(await rollback(db, { steps: 3 })).toEqual([
-      "004_task_templates.sql",
-      "003_artifacts.sql",
-      "003_arbiter_decisions.sql",
-    ]);
-    const tables = await tableNames();
-    expect(tables).not.toContain("task_templates");
-    expect(tables).not.toContain("artifacts");
-    expect(tables).not.toContain("arbiter_decisions");
-    expect(tables).toContain("tasks");
+    const firstSteps = Math.min(3, EXPECTED_UP.length);
+    const firstRolledBack = EXPECTED_UP.slice(-firstSteps).reverse();
+    expect(await rollback(db, { steps: firstSteps })).toEqual(firstRolledBack);
+    let remaining = EXPECTED_UP.slice(0, -firstSteps);
+    expect(await appliedMigrations()).toEqual(remaining);
     expect(await count("tasks")).toBe(1);
+    expect(await count("artifacts")).toBe(1);
+    expect(await count("arbiter_decisions")).toBe(1);
 
-    expect(await rollback(db, { steps: 2 })).toEqual([
-      "002_task_filters.sql",
-      "002_hidden_tests.sql",
-    ]);
-    expect(await columnNames("tasks")).not.toContain("hidden_tests");
-    const indexes = await indexNames();
-    expect(indexes).not.toContain("tasks_filter_idx");
-    expect(indexes).not.toContain("tasks_type_amount_idx");
+    const secondSteps = Math.min(2, remaining.length);
+    const secondRolledBack = remaining.slice(-secondSteps).reverse();
+    expect(await rollback(db, { steps: secondSteps })).toEqual(secondRolledBack);
+    remaining = remaining.slice(0, -secondSteps);
+    expect(await appliedMigrations()).toEqual(remaining);
     expect(await count("tasks")).toBe(1);
 
     // Rolling back the initial schema removes every table but preserves the data
     // that still existed until the final step.
-    expect(await rollback(db)).toEqual(["001_init.sql"]);
+    const beforeFinal = await schemaSnapshot();
+    expect(await rollback(db, { all: true })).toEqual([...remaining].reverse());
     expect(await tableNames()).toEqual(["schema_migrations"]);
     expect(await appliedMigrations()).toEqual([]);
+    expect(await schemaSnapshot()).not.toEqual(beforeFinal);
   });
 
   it("rolls back all migrations, restores a fresh schema, and reapplies cleanly", async () => {
@@ -235,6 +260,8 @@ describe("database migrations", () => {
 
     expect(await rollback(db, { all: true })).toEqual([...EXPECTED_UP].reverse());
     expect(await tableNames()).toEqual(["schema_migrations"]);
+    expect(await indexNames()).toEqual(["schema_migrations_pkey"]);
+    expect(await functionNames()).toEqual([]);
     expect(await appliedMigrations()).toEqual([]);
 
     // A clean migrate on the rolled-back database recreates the full schema.

@@ -1,5 +1,5 @@
 import { vaultReader } from "../services/secretsManager.ts";
-import { migrate } from "./migrate.ts";
+import { migrate, rollback } from "./migrate.ts";
 import { createPool } from "./pool.ts";
 
 const vault = vaultReader(process.env);
