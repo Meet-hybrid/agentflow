@@ -222,6 +222,12 @@ export function TaskDetail() {
           <p className="muted">
             Posted by <span className="mono">{short(task.client.address)}</span> ·{" "}
             {fmtDate(task.createdAt)}
+            {task.category && (
+              <>
+                {" "}
+                · category <strong>{task.category}</strong>
+              </>
+            )}
             {role && (
               <>
                 {" "}

@@ -137,7 +137,7 @@ const routes: [string, string, string, Auth, z.ZodType?, QueryParam[]?][] = [
   [
     "get",
     "/tasks",
-    "Browse tasks (filters: q, offset, status, taskType, asset, minReward, maxReward, mine, limit, sort); hidden tests are never included",
+    "Browse tasks (filters: q, offset, category, status, taskType, asset, minReward, maxReward, mine, limit, sort); hidden tests are never included",
     "none",
     undefined,
     [
@@ -166,6 +166,11 @@ const routes: [string, string, string, Auth, z.ZodType?, QueryParam[]?][] = [
         name: "taskType",
         description: "csv-aggregate, js-function or regex-extract",
         schema: { type: "string", enum: ["csv-aggregate", "js-function", "regex-extract"] },
+      },
+      {
+        name: "category",
+        description: "Task category; repeat or comma-separate for several",
+        schema: { type: "string" },
       },
       { name: "asset", description: "Reward asset code", schema: { type: "string" } },
       { name: "minReward", description: "Minimum reward (decimal)", schema: { type: "string" } },

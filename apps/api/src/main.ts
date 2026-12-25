@@ -20,16 +20,15 @@ const chain = stellarGateway(config);
 const app = buildApp({ config, db, chain });
 
 // The worker runs in-process by default; set RUN_WORKER=0 to run it separately.
-const stopWorker =
-  process.env.RUN_WORKER === "0"
-    ? () => {}
-    : startWorker({
-        db,
-        chain,
-        events: chain.client,
-        log: app.log,
-        arbiterAddress: config.ARBITER_ADDRESS,
-      });
+const stopWorker = config.RUN_WORKER
+  ? startWorker({
+      db,
+      chain,
+      events: chain.client,
+      log: app.log,
+      arbiterAddress: config.ARBITER_ADDRESS,
+    })
+  : () => {};
 
 const shutdown = async () => {
   clearInterval(rotation);
