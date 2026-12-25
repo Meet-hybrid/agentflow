@@ -126,6 +126,8 @@ jobs:
       - run: pnpm typecheck
       - run: pnpm --filter @agentflow/board exec playwright install --with-deps chromium
       - run: pnpm test
+      - name: Migration up/down tests
+        run: pnpm test:migrations
       - run: pnpm --filter @agentflow/web build
 
   board:
