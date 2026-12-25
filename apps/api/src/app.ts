@@ -144,6 +144,7 @@ import {
   recordRun,
   replyToAgentReview,
   startTask,
+  taskFacets,
   taskHistory,
   taskView,
   updateDraft,
@@ -829,6 +830,10 @@ export function buildApp({ config, db, chain }: AppDeps) {
 
   app.get("/tasks", async (req) =>
     listTasks(db, config, req.principal, parse(taskListQuery, req.query)),
+  );
+
+  app.get("/tasks/facets", async (req) =>
+    taskFacets(db, config, req.principal, parse(taskListQuery, req.query)),
   );
 
   app.get("/spending-caps", async (req) => listSpendingCaps(db, config, user(req)));

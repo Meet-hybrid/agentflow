@@ -427,12 +427,15 @@ const TASK_CURSOR = {
   deadline: { type: "time", cast: "timestamptz", key: "deadline_text" },
 } as const;
 
-export async function listTasks(
-  db: Db,
-  config: Config,
-  who: Principal | null,
-  q: z.infer<typeof taskListQuery>,
-) {
+type TaskListQuery = z.infer<typeof taskListQuery>;
+type TaskFacet = "category" | "status" | "taskType";
+
+/**
+ * The visibility and filter clauses shared by the task list and its facet
+ * counts. `omit` leaves one filter out so a facet counts the tasks that would
+ * match if that filter were cleared.
+ */
+function taskFilters(config: Config, who: Principal | null, q: TaskListQuery, omit?: TaskFacet) {
   const where: string[] = [];
   const args: unknown[] = [];
   const arg = (v: unknown) => {
@@ -440,12 +443,6 @@ export async function listTasks(
     return `$${args.length}`;
   };
   const searchParameter = q.q ? arg(q.q) : null;
-  const searchMarkers = searchParameter
-    ? {
-        start: `AFSTART${randomBytes(16).toString("hex")}AF`,
-        stop: `AFSTOP${randomBytes(16).toString("hex")}AF`,
-      }
-    : null;
   if (q.mine === "client") {
     if (who?.kind !== "user") throw forbidden("sign in as a client to list your tasks");
     const uid = arg(who.id);
@@ -493,9 +490,9 @@ export async function listTasks(
       );
     }
   }
-  if (q.status?.length) where.push(`t.status = any(${arg(q.status)})`);
-  if (q.taskType) where.push(`t.task_type = ${arg(q.taskType)}`);
-  if (q.category?.length) where.push(`t.category = any(${arg(q.category)})`);
+  if (omit !== "status" && q.status?.length) where.push(`t.status = any(${arg(q.status)})`);
+  if (omit !== "taskType" && q.taskType) where.push(`t.task_type = ${arg(q.taskType)}`);
+  if (omit !== "category" && q.category?.length) where.push(`t.category = any(${arg(q.category)})`);
   if (q.asset) where.push(`t.asset_code = ${arg(q.asset)}`);
   if (q.minReward || q.maxReward) {
     const asset = assetFor(config, q.asset ?? config.ASSETS[0]?.code ?? "XLM");
@@ -507,6 +504,35 @@ export async function listTasks(
   if (searchParameter) {
     where.push(`t.search_vector @@ websearch_to_tsquery('english', ${searchParameter})`);
   }
+  return { where, args, arg, searchParameter };
+}
+
+/** Counts per category, status and task type for the current filters (#216). */
+export async function taskFacets(db: Db, config: Config, who: Principal | null, q: TaskListQuery) {
+  const columns = { category: "t.category", status: "t.status", taskType: "t.task_type" } as const;
+  const entries = await Promise.all(
+    (Object.keys(columns) as TaskFacet[]).map(async (facet) => {
+      const { where, args } = taskFilters(config, who, q, facet);
+      const { rows } = await db.query<{ value: string; count: number }>(
+        `select ${columns[facet]} as value, count(*)::int as count ${TASK_FROM}
+         where ${where.join(" and ")}
+         group by ${columns[facet]} order by count desc, value asc`,
+        args,
+      );
+      return [facet, rows.map((r) => ({ value: r.value, count: r.count }))] as const;
+    }),
+  );
+  return Object.fromEntries(entries) as Record<TaskFacet, { value: string; count: number }[]>;
+}
+
+export async function listTasks(db: Db, config: Config, who: Principal | null, q: TaskListQuery) {
+  const { where, args, arg, searchParameter } = taskFilters(config, who, q);
+  const searchMarkers = searchParameter
+    ? {
+        start: `AFSTART${randomBytes(16).toString("hex")}AF`,
+        stop: `AFSTOP${randomBytes(16).toString("hex")}AF`,
+      }
+    : null;
   const selectSearch = searchParameter
     ? `, ts_rank_cd(t.search_vector, websearch_to_tsquery('english', ${searchParameter})) as search_rank,
        ts_headline(

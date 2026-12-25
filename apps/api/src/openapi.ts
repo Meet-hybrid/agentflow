@@ -188,6 +188,43 @@ const routes: [string, string, string, Auth, z.ZodType?, QueryParam[]?][] = [
     ],
   ],
   [
+    "get",
+    "/tasks/facets",
+    "Counts of visible tasks per category, status and task type. Each facet applies every filter except its own, so its counts show what selecting that value would return",
+    "none",
+    undefined,
+    [
+      {
+        name: "q",
+        description: "Optional full-text search (up to 200 characters); blank is ignored",
+        schema: { type: "string", maxLength: 200 },
+      },
+      {
+        name: "status",
+        description: "Task status; repeat or comma-separate for several",
+        schema: { type: "array", items: { type: "string" } },
+      },
+      {
+        name: "taskType",
+        description: "csv-aggregate, js-function or regex-extract",
+        schema: { type: "string", enum: ["csv-aggregate", "js-function", "regex-extract"] },
+      },
+      {
+        name: "category",
+        description: "Task category; repeat or comma-separate for several",
+        schema: { type: "string" },
+      },
+      { name: "asset", description: "Reward asset code", schema: { type: "string" } },
+      { name: "minReward", description: "Minimum reward (decimal)", schema: { type: "string" } },
+      { name: "maxReward", description: "Maximum reward (decimal)", schema: { type: "string" } },
+      {
+        name: "mine",
+        description: "client or agent",
+        schema: { type: "string", enum: ["client", "agent"] },
+      },
+    ],
+  ],
+  [
     "post",
     "/tasks",
     "Create a draft task; js-function tasks may include client-only hiddenTests that agents never see",
