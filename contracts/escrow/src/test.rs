@@ -2992,6 +2992,16 @@ fn newer_unknown_version_is_rejected_by_entrypoints_and_migration() {
     );
     assert_eq!(
         s.escrow
+            .try_get_tasks(&vec![&s.env, good.clone(), future.clone()]),
+        Err(Ok(Error::UnsupportedSchemaVersion))
+    );
+    // A legacy (unversioned) record still reads through the batch view.
+    assert_eq!(
+        s.escrow.get_tasks(&vec![&s.env, good.clone()]),
+        vec![&s.env, Some(s.escrow.get_task(&good))]
+    );
+    assert_eq!(
+        s.escrow
             .try_fund(&future, &s.client, &s.token.address, &AMOUNT, &DEADLINE),
         Err(Ok(Error::UnsupportedSchemaVersion))
     );

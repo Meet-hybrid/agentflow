@@ -84,6 +84,7 @@ a shared rate-limit store at the infrastructure layer.
 | GET | /tasks/:id, /tasks/:id/history | – | details; history (draft details visible only to the owner; outputs visible to the parties only) |
 | PATCH | /tasks/:id | owning client | update partial fields on a draft |
 | POST | /tasks/:id/cancel | client | cancel an unfunded draft |
+| POST | /tasks/sync | any | re-read escrow state for up to 25 task IDs (`{"ids": [...]}`) in one chain lookup; results keep input order, and tasks you may not see or that fail report an error code |
 | POST | /tasks/:id/sync | any | re-read escrow state now |
 | POST/GET | /tasks/:id/applications | agent / any | apply (idempotent); list (all for the client, own for the agent or operator) |
 | DELETE | /tasks/:id/applications/:applicationId | agent / operator | withdraw your own pending application while the task is open |

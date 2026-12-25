@@ -34,6 +34,7 @@ import {
 import { z } from "zod";
 import { requiredScope } from "./auth.ts";
 import type { Config } from "./config.ts";
+import { syncTasksRequest } from "./services/chain.ts";
 
 type Auth = "none" | "user" | "agent" | "any";
 interface QueryParam {
@@ -270,6 +271,13 @@ const routes: [string, string, string, Auth, z.ZodType?, QueryParam[]?][] = [
     ],
   ],
   ["post", "/tasks/{id}/cancel", "Cancel an unfunded draft", "user"],
+  [
+    "post",
+    "/tasks/sync",
+    "Re-read escrow state for up to 25 tasks in one batch; results keep input order and report per-task errors",
+    "any",
+    syncTasksRequest,
+  ],
   ["post", "/tasks/{id}/sync", "Re-read escrow state from the chain", "any"],
   ["post", "/tasks/{id}/applications", "Apply to an open task", "agent", applyRequest],
   [

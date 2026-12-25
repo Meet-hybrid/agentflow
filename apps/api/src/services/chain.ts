@@ -22,6 +22,7 @@ import {
   type Role,
   statusFromChain,
   type TaskStatus,
+  uuid,
 } from "@agentflow/shared";
 import {
   type EscrowCall,
@@ -31,6 +32,7 @@ import {
   type TxOutcome,
   verifySigned,
 } from "@agentflow/stellar";
+import { z } from "zod";
 import type { Principal } from "../auth.ts";
 import type { Config } from "../config.ts";
 import { type Db, isUniqueViolation, type Tx, withTx } from "../db/pool.ts";
@@ -681,6 +683,11 @@ export async function syncTask(db: Db, chain: ChainGateway, taskId: string) {
   }
   return applyTaskSync(db, taskId, onchain);
 }
+
+/** Body of `POST /tasks/sync`: 1 to MAX_TASKS_PER_LOOKUP task IDs. */
+export const syncTasksRequest = z.object({
+  ids: z.array(uuid).min(1).max(MAX_TASKS_PER_LOOKUP),
+});
 
 /** Reconcile multiple tasks using bounded chain reads, preserving per-task failures. */
 export async function syncTasks(db: Db, chain: ChainGateway, taskIds: readonly string[]) {

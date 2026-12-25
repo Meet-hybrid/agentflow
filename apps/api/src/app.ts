@@ -40,12 +40,7 @@ import {
   updateTeamRequest,
   uuid,
 } from "@agentflow/shared";
-import {
-  createChallenge,
-  MAX_TASKS_PER_LOOKUP,
-  type Sep10Config,
-  verifyChallenge,
-} from "@agentflow/stellar";
+import { createChallenge, type Sep10Config, verifyChallenge } from "@agentflow/stellar";
 import cors from "@fastify/cors";
 import helmet from "@fastify/helmet";
 import rateLimit from "@fastify/rate-limit";
@@ -122,8 +117,10 @@ import {
   submitSigned,
   syncTask,
   syncTasks,
+  syncTasksRequest,
 } from "./services/chain.ts";
 import {
+  canViewTask,
   createInvites,
   listInvites,
   requireTaskView,
@@ -865,18 +862,13 @@ export function buildApp({ config, db, chain }: AppDeps) {
     return taskView(config, task, { includeSpec: true, viewer: client });
   });
 
-  app.post(
-    "/tasks/sync",
-    { config: { rateLimit: { max: 30, timeWindow: "1 minute" } } },
-    async (req) => {
-      const who = anyone(req);
-      const { ids } = parse(
-        z.object({ ids: z.array(uuid).min(1).max(MAX_TASKS_PER_LOOKUP) }),
-        req.body,
-      );
-      const results = await syncTasks(db, chain, ids);
-      return {
-        results: results.map((result, index) => {
+  app.post("/tasks/sync", async (req) => {
+    const who = anyone(req);
+    const { ids } = parse(syncTasksRequest, req.body);
+    const results = await syncTasks(db, chain, ids);
+    return {
+      results: await Promise.all(
+        results.map(async (result, index) => {
           const id = ids[index];
           if (result.status === "rejected") {
             const error = result.reason;
@@ -887,14 +879,16 @@ export function buildApp({ config, db, chain }: AppDeps) {
             };
           }
           const task = result.value;
-          if (task.status === "draft" && !(who.kind === "user" && who.id === task.client_id)) {
+          // Same visibility as GET /tasks/:id: drafts and private tasks
+          // read as not found to anyone who may not see them.
+          if (!(await canViewTask(db, config, task, who))) {
             return { id, task: null, error: "NOT_FOUND" };
           }
-          return { id, task: taskView(config, task, { includeSpec: true }) };
+          return { id, task: taskView(config, task, { includeSpec: true, viewer: who }) };
         }),
-      };
-    },
-  );
+      ),
+    };
+  });
 
   app.get("/tasks/:id", async (req) => {
     const task = await requireTaskView(db, config, req.principal, parse(idParams, req.params).id);
