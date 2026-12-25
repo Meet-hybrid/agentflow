@@ -26,6 +26,7 @@ describe("Private tasks and invitations UI", () => {
       title: "Private task",
       description: "desc",
       acceptanceCriteria: "crit",
+      category: "general",
       taskType: "csv-aggregate",
       specSha256: "b".repeat(64),
       status: "open",
