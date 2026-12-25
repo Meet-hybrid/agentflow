@@ -1,6 +1,7 @@
 import { encodeArgs } from "@agentflow/stellar";
 import { Account, BASE_FEE, Contract, Keypair, TransactionBuilder } from "@stellar/stellar-sdk";
 import { afterAll, beforeAll, describe, expect, it } from "vitest";
+import { refreshKeys } from "../src/services/secretsManager.ts";
 import { pollSubmittedOps, reconcileTasks, recordWorkerIteration } from "../src/worker.ts";
 import {
   buildSubmission,
@@ -177,6 +178,39 @@ describe("auth", () => {
     });
     expect(res.status).toBe(200);
     expect(res.body.user.address).toBe(account.publicKey());
+  });
+
+  it("rejects a partial multisig signature when the challenge was signed with the previous server key", async () => {
+    const account = Keypair.random();
+    const cosigner = Keypair.random();
+    h.sep10Accounts.set(account.publicKey(), {
+      threshold: 2,
+      signers: [
+        { key: account.publicKey(), weight: 1, type: "ed25519_public_key" },
+        { key: cosigner.publicKey(), weight: 1, type: "ed25519_public_key" },
+      ],
+    });
+    const ch = await call(h, "POST", "/auth/challenge", null, { address: account.publicKey() });
+    const tx = TransactionBuilder.fromXDR(ch.body.transaction, PASS);
+    tx.sign(account);
+    const oldSecret = h.config.SEP10_SERVER_SECRET;
+    await refreshKeys(h.config, async () => ({ SEP10_SERVER_SECRET: Keypair.random().secret() }));
+    try {
+      const partial = await call(h, "POST", "/auth/token", null, { transaction: tx.toXdr() });
+      expect(partial.status).toBe(401);
+      expect(
+        (await h.db.query("select 1 from users where stellar_address = $1", [account.publicKey()]))
+          .rowCount,
+      ).toBe(0);
+
+      tx.sign(cosigner);
+      const full = await call(h, "POST", "/auth/token", null, { transaction: tx.toXdr() });
+      expect(full.status).toBe(200);
+      expect(full.body.user.address).toBe(account.publicKey());
+    } finally {
+      h.config.SEP10_SERVER_SECRET = oldSecret;
+      delete h.config.previous;
+    }
   });
 
   it("rejects bad tokens and rotated agent keys", async () => {

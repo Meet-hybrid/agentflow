@@ -215,7 +215,7 @@ function parse<S extends z.ZodType>(schema: S, value: unknown): z.infer<S> {
 const idParams = z.object({ id: uuid });
 const applicationParams = z.object({ id: uuid, applicationId: uuid });
 
-export function buildApp({ config, db, chain }: AppDeps) {
+export function buildApp({ config, db, chain, sep10Accounts }: AppDeps) {
   const rateLimitsFor = (method: string, route: string) => {
     const endpoint = config.API_RATE_LIMITS.routes[`${method} ${route}`];
     return {
@@ -590,7 +590,7 @@ export function buildApp({ config, db, chain }: AppDeps) {
       const previous = previousKeys(config);
       if (!previous) throw unauthorized(`challenge rejected: ${(e as Error).message}`);
       try {
-        address = verifyChallenge(
+        address = await verifyChallengeWithAccountLookup(
           { ...sep10, serverSecret: previous.SEP10_SERVER_SECRET },
           transaction,
         );
