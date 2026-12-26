@@ -38,7 +38,7 @@ import { z } from "zod";
 import { requiredScope } from "./auth.ts";
 import type { Config } from "./config.ts";
 
-type Auth = "none" | "user" | "agent" | "any";
+type Auth = "none" | "user" | "agent" | "any" | "admin";
 interface QueryParam {
   name: string;
   description: string;
@@ -109,6 +109,12 @@ const routes: [string, string, string, Auth, z.ZodType?, QueryParam[]?][] = [
   ["get", "/openapi.json", "OpenAPI document for this API", "none"],
   ["get", "/health", "Database and worker health metrics", "none"],
   ["get", "/config", "Network, escrow contract, arbiter and supported assets", "none"],
+  [
+    "get",
+    "/admin/metrics",
+    "Platform health metrics: task, agent and worker counts and rates (admin only)",
+    "admin",
+  ],
   [
     "post",
     "/auth/challenge",
@@ -817,6 +823,22 @@ export function openApiDocument(
       },
     },
   };
+  const metricsPath = paths["/admin/metrics"] as Record<string, Record<string, unknown>>;
+  metricsPath.get = {
+    ...metricsPath.get,
+    responses: {
+      "200": {
+        description: "Platform task, agent and worker health metrics",
+        content: {
+          "application/json": { schema: { $ref: "#/components/schemas/PlatformMetrics" } },
+        },
+      },
+      default: {
+        description: "Error",
+        content: { "application/json": { schema: { $ref: "#/components/schemas/Error" } } },
+      },
+    },
+  };
   return {
     openapi: "3.1.0",
     info: { title: "AgentFlow API", version: "0.1.0" },
@@ -832,6 +854,7 @@ export function openApiDocument(
       },
       schemas: {
         Artifact: z.toJSONSchema(artifactSchema),
+        PlatformMetrics: z.toJSONSchema(platformMetricsSchema),
         Error: {
           type: "object",
           properties: {
