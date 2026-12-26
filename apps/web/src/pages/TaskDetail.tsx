@@ -104,6 +104,8 @@ export interface History {
       hiddenTestsPassed?: boolean;
       failures?: { test: number; error?: string; actual?: unknown; expected?: unknown }[];
     };
+    /** Only in the client's view: how many hidden tests passed. */
+    hiddenTestCounts?: { passed: number; total: number };
     created_at: string;
   }[];
   reviews: { id: string; decision: string; reason: string; created_at: string }[];
@@ -949,14 +951,18 @@ export function JsFunctionSpecView({
   );
 }
 
-export function verificationText(v: History["submissions"][number]["verification"]): string {
+export function verificationText(
+  v: History["submissions"][number]["verification"],
+  hiddenCounts?: { passed: number; total: number },
+): string {
   if (v.method === "test-suite") {
+    const verdict = v.hiddenTestsPassed ? "passed" : "failed";
     const hidden =
       v.hiddenTestsPassed === undefined
         ? ""
-        : v.hiddenTestsPassed
-          ? " Hidden tests: passed."
-          : " Hidden tests: failed.";
+        : hiddenCounts
+          ? ` Hidden tests: ${verdict} (${hiddenCounts.passed} of ${hiddenCounts.total}).`
+          : ` Hidden tests: ${verdict}.`;
     if (v.matches)
       return `Verified: passes all ${v.total} public tests, run by the platform.${hidden}`;
     const first = v.failures?.[0];
@@ -1195,7 +1201,7 @@ export function Submissions({ history }: { history: History }) {
               <StatusBadge status={s.status} />
             </div>
             <p className={s.verification.matches ? "ok-text" : "error-text"}>
-              {verificationText(s.verification)}
+              {verificationText(s.verification, s.hiddenTestCounts)}
             </p>
             <p className="muted small">
               {fmtDate(s.created_at)}

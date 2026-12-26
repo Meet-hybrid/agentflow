@@ -70,6 +70,51 @@ describe("task filters (#86)", () => {
     expect((await list("category=data&status=disputed")).got).toEqual([]);
     expect((await list("category=unknown")).got).toEqual([]);
   });
+  it("counts tasks per facet, each ignoring its own filter (#216)", async () => {
+    const facets = async (qs: string) => {
+      const res = await call(h, "GET", `/tasks/facets?${qs}`);
+      expect(res.status).toBe(200);
+      return res.body;
+    };
+    const all = await facets("");
+    expect(all.category).toEqual([
+      { value: "data", count: 2 },
+      { value: "coding", count: 1 },
+      { value: "writing", count: 1 },
+    ]);
+    expect(all.taskType).toEqual([
+      { value: "csv-aggregate", count: 2 },
+      { value: "js-function", count: 2 },
+    ]);
+    expect(all.status).toEqual([
+      { value: "open", count: 2 },
+      { value: "disputed", count: 1 },
+      { value: "paid", count: 1 },
+    ]);
+
+    // Other filters narrow a facet; its own filter does not.
+    const open = await facets("status=open");
+    expect(open.category).toEqual([
+      { value: "coding", count: 1 },
+      { value: "data", count: 1 },
+    ]);
+    expect(open.status.map((s: { value: string }) => s.value)).toEqual(
+      expect.arrayContaining(["open", "paid", "disputed"]),
+    );
+    const data = await facets("category=data&status=open");
+    expect(data.category.find((c: { value: string }) => c.value === "writing")).toBeUndefined();
+    expect(data.taskType).toEqual([{ value: "csv-aggregate", count: 1 }]);
+    expect(data.category).toEqual([
+      { value: "coding", count: 1 },
+      { value: "data", count: 1 },
+    ]);
+  });
+  it("returns empty facets when nothing matches and rejects bad filters", async () => {
+    const none = await call(h, "GET", "/tasks/facets?status=open&minReward=100");
+    expect(none.status).toBe(200);
+    expect(none.body).toEqual({ category: [], status: [], taskType: [] });
+    expect((await call(h, "GET", "/tasks/facets?status=nope")).status).toBe(400);
+  });
   it("rejects invalid filter values with the error shape", async () => {
     for (const qs of [
       "status=nope",
