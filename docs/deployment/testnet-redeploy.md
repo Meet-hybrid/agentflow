@@ -14,10 +14,14 @@ Run this on the computer that holds the admin and arbiter keys:
 ```bash
 stellar keys address agentflow-deployer
 stellar keys address agentflow-arbiter
+node -p 'const d = require("./deployments/testnet.json"); d.admin + "\n" + d.arbiter'
 ```
 
-**If either command fails, stop.** `scripts/deploy-testnet.sh` creates new keys
-without asking when it cannot find them, which changes who controls the contract.
+The first two addresses must match the last two, in the same order.
+
+**If either command fails, or the addresses differ, stop.** `scripts/deploy-testnet.sh`
+creates new keys without asking when it cannot find them, and deploys with whatever
+keys it finds, so a different computer changes who controls the contract.
 
 ## 2. Check the tools
 
