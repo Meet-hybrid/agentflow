@@ -43,7 +43,7 @@ Scope: the escrow contract, API and worker, web app, reference agent and reposit
 - The admin can set the protocol fee up to 5% and choose the treasury address for **future** tasks (including charging the fee on refunds); clients must verify `get_fee_bps` and `get_treasury` before funding if they do not want to accept the current fee terms. If a treasury account is later frozen or rejects transfers, payouts for tasks that snapshotted that treasury and owe a non-zero fee will fail atomically until the token issue is resolved.
 - Node 22's permission model does not restrict network access from the sandbox; the shipped executor never opens connections, but this is not enforced. Use `EXECUTOR_MODE=container` to enforce it.
 - Wallet users must still read what they sign; Freighter shows the contract call.
-- SEP-10 accepts only an account's master key (no multisig accounts).
+- SEP-10 trusts Horizon's view of account signers and thresholds; if Horizon is unavailable, authentication fails rather than falling back to the master key for existing accounts.
 - The SEP-10 signing key, if stolen, would allow forging sessions (not moving funds). Keep it in the keyring or a secrets manager and rotate on suspicion.
 - Client spending caps are enforced only by the API before it prepares a funding transaction. The contract does not enforce them; clients who call the contract directly bypass the caps.
 

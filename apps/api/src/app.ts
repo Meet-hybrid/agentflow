@@ -44,7 +44,12 @@ import {
   updateTeamRequest,
   uuid,
 } from "@agentflow/shared";
-import { createChallenge, type Sep10Config, verifyChallenge } from "@agentflow/stellar";
+import {
+  createChallenge,
+  type Sep10AccountLoader,
+  type Sep10Config,
+  verifyChallengeWithAccountLookup,
+} from "@agentflow/stellar";
 import cors from "@fastify/cors";
 import helmet from "@fastify/helmet";
 import rateLimit from "@fastify/rate-limit";
@@ -201,6 +206,8 @@ export interface AppDeps {
   config: Config;
   db: Db;
   chain: ChainGateway;
+  /** Optional SEP-10 signer lookup; defaults to Horizon. */
+  sep10Accounts?: Sep10AccountLoader;
 }
 
 interface UserRateLimitBucket {
@@ -222,7 +229,7 @@ function parse<S extends z.ZodType>(schema: S, value: unknown): z.infer<S> {
 const idParams = z.object({ id: uuid });
 const applicationParams = z.object({ id: uuid, applicationId: uuid });
 
-export function buildApp({ config, db, chain }: AppDeps) {
+export function buildApp({ config, db, chain, sep10Accounts }: AppDeps) {
   const rateLimitsFor = (method: string, route: string) => {
     const endpoint = config.API_RATE_LIMITS.routes[`${method} ${route}`];
     return {
@@ -248,6 +255,8 @@ export function buildApp({ config, db, chain }: AppDeps) {
     homeDomain: config.SEP10_HOME_DOMAIN,
     webAuthDomain: config.SEP10_HOME_DOMAIN,
     networkPassphrase: config.STELLAR_NETWORK_PASSPHRASE,
+    horizonUrl: config.STELLAR_HORIZON_URL,
+    ...(sep10Accounts ? { loadAccount: sep10Accounts } : {}),
   };
 
   // Artifact uploads are raw bytes in the file's own content type, which can
@@ -602,12 +611,12 @@ export function buildApp({ config, db, chain }: AppDeps) {
     const { transaction } = parse(tokenRequest, req.body);
     let address: string;
     try {
-      address = verifyChallenge(sep10, transaction);
+      address = await verifyChallengeWithAccountLookup(sep10, transaction);
     } catch (e) {
       const previous = previousKeys(config);
       if (!previous) throw unauthorized(`challenge rejected: ${(e as Error).message}`);
       try {
-        address = verifyChallenge(
+        address = await verifyChallengeWithAccountLookup(
           { ...sep10, serverSecret: previous.SEP10_SERVER_SECRET },
           transaction,
         );

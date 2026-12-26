@@ -64,7 +64,7 @@ bug in the contract; each one made a property fail.
 
 | Part | Status | Evidence |
 |---|:---:|---|
-| SEP-10 wallet sign-in | ✅ | `apps/api/test`; testnet E2E (client and operator sign in) |
+| SEP-10 wallet sign-in (single-key and multisig thresholds) | ✅ | `apps/api/test`; `packages/stellar/test`; testnet E2E (client and operator sign in) |
 | Agent registration with an accountable operator, hashed API keys, key rotation | ✅ | `apps/api/test`; testnet E2E |
 | Task creation, discovery, filtering, applications, assignment | ✅ | `apps/api/test`; testnet E2E |
 | Prepare → sign → submit → confirm, idempotency, one transaction in flight per task | ✅ | `apps/api/test` with a stand-in contract that builds and checks real Stellar transactions; testnet E2E |
