@@ -15,6 +15,7 @@
   },
   "dependencies": {
     "@jitl/quickjs-wasmfile-release-sync": "0.32.0",
+    "ajv": "8.20.0",
     "quickjs-emscripten-core": "0.32.0",
     "safe-regex2": "5.1.2",
     "zod": "4.6.7"

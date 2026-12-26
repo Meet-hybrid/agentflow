@@ -16,6 +16,10 @@ import {
   MAX_JS_SPEC_BYTES,
   MAX_JS_TESTS,
 } from "./js-function.ts";
+import {
+  jsonSchemaValidateOutputSchema,
+  jsonSchemaValidateSpecSchema,
+} from "./json-schema-validate.ts";
 import { TASK_STATUSES } from "./lifecycle.ts";
 import {
   REGEX_EXTRACT,
@@ -58,7 +62,12 @@ export const tokenRequest = z.object({ transaction: z.string().min(1).max(10_000
 
 // ----- Agents -----------------------------------------------------------------
 
-export const TASK_TYPES = ["csv-aggregate", "js-function", "regex-extract"] as const;
+export const TASK_TYPES = [
+  "csv-aggregate",
+  "js-function",
+  "regex-extract",
+  "json-schema-validate",
+] as const;
 export type TaskType = (typeof TASK_TYPES)[number];
 
 /** Suggested marketplace categories; task creators may also use their own. */
@@ -82,6 +91,7 @@ export const capabilitySchema = z.discriminatedUnion("taskType", [
   }),
   z.object({ taskType: z.literal("js-function") }),
   z.object({ taskType: z.literal("regex-extract") }),
+  z.object({ taskType: z.literal("json-schema-validate") }),
 ]);
 
 /** A task's input, by task type. */
@@ -89,6 +99,7 @@ export const taskSpecSchema = z.discriminatedUnion("type", [
   csvAggregateSpecSchema,
   jsFunctionSpecSchema,
   regexExtractSpecSchema,
+  jsonSchemaValidateSpecSchema,
 ]);
 export type TaskSpec = z.infer<typeof taskSpecSchema>;
 
@@ -103,6 +114,7 @@ export const OUTPUT_SCHEMAS = {
   "csv-aggregate": csvAggregateSubmissionOutput,
   "js-function": jsFunctionOutputSchema,
   "regex-extract": regexExtractOutputSchema,
+  "json-schema-validate": jsonSchemaValidateOutputSchema,
 } as const;
 
 export const registerAgentRequest = z.object({

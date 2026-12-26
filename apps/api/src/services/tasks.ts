@@ -8,12 +8,14 @@ import {
   type HistoryQuery,
   hashJson,
   type JsFunctionSpec,
+  type JsonSchemaValidateSpec,
   jsHiddenTestsSchema,
   type NotificationType,
   OUTPUT_SCHEMAS,
   type RegexExtractSpec,
   type Role,
   runCsvAggregate,
+  runJsonSchemaValidate,
   submissionDigest,
   type submissionRequest,
   type TaskSort,
@@ -249,9 +251,10 @@ export async function createTask(
   // Validate that the task can actually be executed before accepting it.
   // (js-function specs are fully checked by their schema; whether a solution
   // exists is up to the client.)
-  if (req.spec.type === "csv-aggregate") {
+  if (req.spec.type === "csv-aggregate" || req.spec.type === "json-schema-validate") {
     try {
-      runCsvAggregate(req.spec);
+      if (req.spec.type === "csv-aggregate") runCsvAggregate(req.spec);
+      else runJsonSchemaValidate(req.spec);
     } catch (e) {
       throw badRequest(`task input is not executable: ${(e as Error).message}`);
     }
@@ -382,9 +385,10 @@ export async function updateDraft(
     if (deadline.getTime() > Date.now() + 89 * 86_400_000) {
       throw badRequest("deadline must be within 89 days");
     }
-    if (value.spec.type === "csv-aggregate") {
+    if (value.spec.type === "csv-aggregate" || value.spec.type === "json-schema-validate") {
       try {
-        runCsvAggregate(value.spec);
+        if (value.spec.type === "csv-aggregate") runCsvAggregate(value.spec);
+        else runJsonSchemaValidate(value.spec);
       } catch (error) {
         throw badRequest(`task input is not executable: ${(error as Error).message}`);
       }
@@ -1170,7 +1174,10 @@ async function verify(
   }
   const started = Date.now();
   try {
-    const expected = runCsvAggregate(task.spec as CsvAggregateSpec);
+    const expected =
+      task.task_type === "json-schema-validate"
+        ? runJsonSchemaValidate(task.spec as JsonSchemaValidateSpec)
+        : runCsvAggregate(task.spec as CsvAggregateSpec);
     const expectedOutputSha256 = await hashJson(expected);
     return {
       method: "deterministic-recompute",
