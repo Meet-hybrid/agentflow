@@ -6,6 +6,7 @@
   "exports": {
     ".": "./src/index.ts",
     "./js-function-runner": "./src/js-function-runner.ts",
+    "./js-function-container": "./src/js-function-container.ts",
     "./regex-extract-runner": "./src/regex-extract-runner.ts"
   },
   "scripts": {

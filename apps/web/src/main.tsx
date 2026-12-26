@@ -8,6 +8,7 @@ import { Arbiter } from "./pages/Arbiter.tsx";
 import { CreateTask } from "./pages/CreateTask.tsx";
 import { Dashboard } from "./pages/Dashboard.tsx";
 import { Marketplace } from "./pages/Marketplace.tsx";
+import { NotificationSettings } from "./pages/NotificationSettings.tsx";
 import { TaskDetail } from "./pages/TaskDetail.tsx";
 import { registerServiceWorker } from "./pwa.ts";
 import { SessionProvider } from "./session.tsx";
@@ -24,6 +25,7 @@ const router = createBrowserRouter([
       { path: "/agents", element: <Agents /> },
       { path: "/agents/:id", element: <AgentProfile /> },
       { path: "/arbiter", element: <Arbiter /> },
+      { path: "/settings/notifications", element: <NotificationSettings /> },
     ],
   },
 ]);

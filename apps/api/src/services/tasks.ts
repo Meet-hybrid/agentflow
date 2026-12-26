@@ -22,6 +22,7 @@ import {
   type taskListQuery,
   type UpdateTaskRequest,
 } from "@agentflow/shared";
+import { runJsFunctionTestsInContainer } from "@agentflow/shared/js-function-container";
 import { runJsFunctionTestsIsolated } from "@agentflow/shared/js-function-runner";
 import { runRegexExtractIsolated } from "@agentflow/shared/regex-extract-runner";
 import { fromBaseUnits, toBaseUnits } from "@agentflow/stellar";
@@ -44,6 +45,7 @@ export interface TaskRow {
   title: string;
   description: string;
   acceptance_criteria: string;
+  category: string;
   task_type: string;
   spec: unknown;
   /** Client-only js-function tests; never exposed except to the client. */
@@ -109,6 +111,7 @@ export function taskView(
     title: row.title,
     description: row.description,
     acceptanceCriteria: row.acceptance_criteria,
+    category: row.category,
     taskType: row.task_type,
     ...(opts.includeSpec ? { spec: row.spec } : {}),
     ...(opts.includeSpec && isClient && hiddenTests.success && hiddenTests.data.length
@@ -177,6 +180,26 @@ export async function recordEvent(
     ]);
     if (e.to && e.to !== e.from) {
       await enqueueWebhookDeliveries(q, e.taskId, eventId, e.from ?? null, e.to, e.action);
+    } else if (e.action === "apply") {
+      await enqueueWebhookDeliveries(
+        q,
+        e.taskId,
+        eventId,
+        null,
+        null,
+        e.action,
+        "task.application_received",
+      );
+    } else if (e.action === "extend_deadline_confirmed") {
+      await enqueueWebhookDeliveries(
+        q,
+        e.taskId,
+        eventId,
+        null,
+        null,
+        e.action,
+        "task.deadline_extended",
+      );
     }
   }
 }
@@ -247,10 +270,10 @@ export async function createTask(
   const specSha256 = await hashJson(req.spec);
   return withTx(db, async (tx) => {
     const { rows } = await tx.query<{ id: string }>(
-      `insert into tasks (id,onchain_id, client_id, team_id, title, description, acceptance_criteria, task_type,
+      `insert into tasks (id,onchain_id, client_id, team_id, title, description, acceptance_criteria, category, task_type,
          spec, hidden_tests, spec_sha256, asset_code, asset_contract, amount, deadline,
          max_duration_seconds, status, is_private)
-       values ($17,$1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,$15,'draft',$16) returning id`,
+       values ($18,$1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,$15,$16,'draft',$17) returning id`,
       [
         onchainId,
         user.id,
@@ -258,6 +281,7 @@ export async function createTask(
         req.title,
         req.description,
         req.acceptanceCriteria,
+        req.category,
         req.spec.type,
         req.spec,
         // Stringified: node-pg would otherwise send a JS array as a
@@ -281,6 +305,8 @@ export async function createTask(
       to: "draft",
       detail: req.isPrivate ? { isPrivate: true } : {},
     });
+    // A receipt for the client, so the usual "skip the actor" rule does not apply.
+    await notify(tx, id, "created", id, [user.id], null);
     const created = await getTask(tx, id);
     if (req.invitedAddresses?.length) {
       await insertInvitesTx(tx, created, user, req.invitedAddresses);
@@ -318,6 +344,7 @@ export async function updateDraft(
       title: patch.title ?? task.title,
       description: patch.description ?? task.description,
       acceptanceCriteria: patch.acceptanceCriteria ?? task.acceptance_criteria,
+      category: patch.category ?? task.category,
       spec: patch.spec ?? task.spec,
       ...(patch.hiddenTests !== undefined
         ? { hiddenTests: patch.hiddenTests }
@@ -368,16 +395,17 @@ export async function updateDraft(
     }
     const specSha256 = await hashJson(value.spec);
     await tx.query(
-      `update tasks set title=$2, description=$3, acceptance_criteria=$4, task_type=$5,
-         spec=$6, hidden_tests=$7, spec_sha256=$8, asset_code=$9, asset_contract=$10,
-         amount=$11, deadline=$12, max_duration_seconds=$13,
-         updated_at=greatest(clock_timestamp(), $14::timestamptz + interval '1 microsecond')
-       where id=$1 and updated_at=$14::timestamptz`,
+      `update tasks set title=$2, description=$3, acceptance_criteria=$4, category=$5, task_type=$6,
+         spec=$7, hidden_tests=$8, spec_sha256=$9, asset_code=$10, asset_contract=$11,
+         amount=$12, deadline=$13, max_duration_seconds=$14,
+         updated_at=greatest(clock_timestamp(), $15::timestamptz + interval '1 microsecond')
+       where id=$1 and updated_at=$15::timestamptz`,
       [
         task.id,
         value.title,
         value.description,
         value.acceptanceCriteria,
+        value.category,
         value.spec.type,
         JSON.stringify(value.spec),
         value.hiddenTests?.length ? JSON.stringify(value.hiddenTests) : null,
@@ -422,12 +450,15 @@ const TASK_CURSOR = {
   deadline: { type: "time", cast: "timestamptz", key: "deadline_text" },
 } as const;
 
-export async function listTasks(
-  db: Db,
-  config: Config,
-  who: Principal | null,
-  q: z.infer<typeof taskListQuery>,
-) {
+type TaskListQuery = z.infer<typeof taskListQuery>;
+type TaskFacet = "category" | "status" | "taskType";
+
+/**
+ * The visibility and filter clauses shared by the task list and its facet
+ * counts. `omit` leaves one filter out so a facet counts the tasks that would
+ * match if that filter were cleared.
+ */
+function taskFilters(config: Config, who: Principal | null, q: TaskListQuery, omit?: TaskFacet) {
   const where: string[] = [];
   const args: unknown[] = [];
   const arg = (v: unknown) => {
@@ -435,12 +466,6 @@ export async function listTasks(
     return `$${args.length}`;
   };
   const searchParameter = q.q ? arg(q.q) : null;
-  const searchMarkers = searchParameter
-    ? {
-        start: `AFSTART${randomBytes(16).toString("hex")}AF`,
-        stop: `AFSTOP${randomBytes(16).toString("hex")}AF`,
-      }
-    : null;
   if (q.mine === "client") {
     if (who?.kind !== "user") throw forbidden("sign in as a client to list your tasks");
     const uid = arg(who.id);
@@ -488,8 +513,9 @@ export async function listTasks(
       );
     }
   }
-  if (q.status?.length) where.push(`t.status = any(${arg(q.status)})`);
-  if (q.taskType) where.push(`t.task_type = ${arg(q.taskType)}`);
+  if (omit !== "status" && q.status?.length) where.push(`t.status = any(${arg(q.status)})`);
+  if (omit !== "taskType" && q.taskType) where.push(`t.task_type = ${arg(q.taskType)}`);
+  if (omit !== "category" && q.category?.length) where.push(`t.category = any(${arg(q.category)})`);
   if (q.asset) where.push(`t.asset_code = ${arg(q.asset)}`);
   if (q.minReward || q.maxReward) {
     const asset = assetFor(config, q.asset ?? config.ASSETS[0]?.code ?? "XLM");
@@ -501,6 +527,35 @@ export async function listTasks(
   if (searchParameter) {
     where.push(`t.search_vector @@ websearch_to_tsquery('english', ${searchParameter})`);
   }
+  return { where, args, arg, searchParameter };
+}
+
+/** Counts per category, status and task type for the current filters (#216). */
+export async function taskFacets(db: Db, config: Config, who: Principal | null, q: TaskListQuery) {
+  const columns = { category: "t.category", status: "t.status", taskType: "t.task_type" } as const;
+  const entries = await Promise.all(
+    (Object.keys(columns) as TaskFacet[]).map(async (facet) => {
+      const { where, args } = taskFilters(config, who, q, facet);
+      const { rows } = await db.query<{ value: string; count: number }>(
+        `select ${columns[facet]} as value, count(*)::int as count ${TASK_FROM}
+         where ${where.join(" and ")}
+         group by ${columns[facet]} order by count desc, value asc`,
+        args,
+      );
+      return [facet, rows.map((r) => ({ value: r.value, count: r.count }))] as const;
+    }),
+  );
+  return Object.fromEntries(entries) as Record<TaskFacet, { value: string; count: number }[]>;
+}
+
+export async function listTasks(db: Db, config: Config, who: Principal | null, q: TaskListQuery) {
+  const { where, args, arg, searchParameter } = taskFilters(config, who, q);
+  const searchMarkers = searchParameter
+    ? {
+        start: `AFSTART${randomBytes(16).toString("hex")}AF`,
+        stop: `AFSTOP${randomBytes(16).toString("hex")}AF`,
+      }
+    : null;
   const selectSearch = searchParameter
     ? `, ts_rank_cd(t.search_vector, websearch_to_tsquery('english', ${searchParameter})) as search_rank,
        ts_headline(
@@ -826,6 +881,7 @@ export async function createSubmission(
   agent: AgentPrincipal,
   taskId: string,
   req: z.infer<typeof submissionRequest>,
+  executor: ExecutorConfig = { EXECUTOR_MODE: "process" },
 ) {
   const existing = await db.query(
     "select * from submissions where agent_id = $1 and idempotency_key = $2",
@@ -870,7 +926,12 @@ export async function createSubmission(
   }
   // The specification can't change after creation, so verifying outside the
   // transaction is safe and keeps the row lock short.
-  const verification = await verify(current, output, outputSha256);
+  const { hiddenCounts, ...verification } = (await verify(
+    current,
+    output,
+    outputSha256,
+    executor,
+  )) as Awaited<ReturnType<typeof verify>> & { hiddenCounts?: HiddenTestCounts };
 
   return withTx(db, async (tx) => {
     const task = await lockTask(tx, taskId);
@@ -936,6 +997,12 @@ export async function createSubmission(
       ],
     );
     const submission = rows[0] as { id: string };
+    if (hiddenCounts) {
+      await tx.query(
+        "insert into hidden_test_results (submission_id, passed, total) values ($1, $2, $3)",
+        [submission.id, hiddenCounts.passed, hiddenCounts.total],
+      );
+    }
     if (req.artifactIds.length) {
       await tx.query("update artifacts set submission_id = $1 where id = any($2::uuid[])", [
         submission.id,
@@ -995,6 +1062,29 @@ function checkEvidenceArtifactHashes(
   }
 }
 
+/** How many hidden tests a submission passed. Only the task's client may see it. */
+export interface HiddenTestCounts {
+  passed: number;
+  total: number;
+}
+
+/** Adds `hiddenTestCounts` to the client's view of submissions that ran hidden tests. */
+async function withHiddenTestCounts<T extends { id: string }>(
+  db: Db,
+  rows: T[],
+): Promise<(T & { hiddenTestCounts?: HiddenTestCounts })[]> {
+  if (!rows.length) return rows;
+  const { rows: counts } = await db.query<{ submission_id: string } & HiddenTestCounts>(
+    "select submission_id, passed, total from hidden_test_results where submission_id = any($1::uuid[])",
+    [rows.map((r) => r.id)],
+  );
+  const byId = new Map(counts.map((c) => [c.submission_id, c]));
+  return rows.map((r) => {
+    const c = byId.get(r.id);
+    return c ? { ...r, hiddenTestCounts: { passed: c.passed, total: c.total } } : r;
+  });
+}
+
 /** Hard limit for running a js-function submission's tests. */
 const VERIFY_TIMEOUT_MS = 30_000;
 /** Creating a task runs its pattern once; keep the request short. */
@@ -1005,13 +1095,34 @@ const REGEX_TIMEOUT_MS = 5_000;
  * - csv-aggregate: deterministic re-execution, compared by output hash;
  * - js-function: the client's tests, run in an isolated interpreter.
  */
-async function verify(task: TaskRow, output: unknown, outputSha256: string) {
+/** Which sandbox runs untrusted submission code (#214). */
+export type ExecutorConfig = Partial<Pick<Config, "EXECUTOR_IMAGE" | "EXECUTOR_CLI">> &
+  Pick<Config, "EXECUTOR_MODE">;
+
+function runJsTests(executor: ExecutorConfig, spec: JsFunctionSpec, code: string) {
+  const opts = { timeoutMs: VERIFY_TIMEOUT_MS };
+  if (executor.EXECUTOR_MODE === "container") {
+    return runJsFunctionTestsInContainer(spec, code, {
+      ...opts,
+      container: {
+        image: executor.EXECUTOR_IMAGE ?? "agentflow-executor",
+        cli: executor.EXECUTOR_CLI ?? "docker",
+      },
+    });
+  }
+  return runJsFunctionTestsIsolated(spec, code, opts);
+}
+
+async function verify(
+  task: TaskRow,
+  output: unknown,
+  outputSha256: string,
+  executor: ExecutorConfig,
+) {
   if (task.task_type === "js-function") {
     const spec = task.spec as JsFunctionSpec;
     const code = (output as { code: string }).code;
-    const report = await runJsFunctionTestsIsolated(spec, code, {
-      timeoutMs: VERIFY_TIMEOUT_MS,
-    });
+    const report = await runJsTests(executor, spec, code);
     if (task.hidden_tests == null) return { ...report, outputSha256 };
     const hidden = jsHiddenTestsSchema.safeParse(task.hidden_tests);
     if (!hidden.success) {
@@ -1023,15 +1134,15 @@ async function verify(task: TaskRow, output: unknown, outputSha256: string) {
     // Run the hidden set as its own suite and keep only the verdict: the
     // stored report is shown to the agent, so it must not carry hidden
     // inputs, expected values, counts or per-test failures.
-    const hiddenReport = await runJsFunctionTestsIsolated({ ...spec, tests: hidden.data }, code, {
-      timeoutMs: VERIFY_TIMEOUT_MS,
-    });
+    const hiddenReport = await runJsTests(executor, { ...spec, tests: hidden.data }, code);
     return {
       ...report,
       matches: report.matches && hiddenReport.matches,
       hiddenTestsPassed: hiddenReport.matches,
       durationMs: report.durationMs + hiddenReport.durationMs,
       outputSha256,
+      // Stored apart from the report, which the agent can read (#210).
+      hiddenCounts: { passed: hiddenReport.passed, total: hiddenReport.total },
     };
   }
   if (task.task_type === "regex-extract") {
@@ -1474,7 +1585,9 @@ export async function taskHistory(
     role,
     events: scrub(events.rows),
     chainOps: ops.rows,
-    submissions: scrub(visibleSubmissions),
+    submissions: isClient
+      ? await withHiddenTestCounts(db, visibleSubmissions)
+      : scrub(visibleSubmissions),
     reviews: scrub(reviews.rows),
     disputes: scrub(disputes.rows),
     agentRuns: scrub(runs.rows),
@@ -1504,7 +1617,7 @@ export async function listSubmissionRevisions(
      from submissions where task_id = $1 order by revision desc`,
     [taskId],
   );
-  return role === "client" ? rows : rows.map(redactHiddenTests);
+  return role === "client" ? withHiddenTestCounts(db, rows) : rows.map(redactHiddenTests);
 }
 
 export async function getSubmissionRevision(
@@ -1524,7 +1637,9 @@ export async function getSubmissionRevision(
     [taskId, revision],
   );
   if (!rows[0]) throw notFound("submission revision");
-  return role === "client" ? rows[0] : redactHiddenTests(rows[0]);
+  return role === "client"
+    ? (await withHiddenTestCounts(db, [rows[0]]))[0]
+    : redactHiddenTests(rows[0]);
 }
 
 export function redactHiddenTests<T>(value: T): T {
@@ -1540,6 +1655,9 @@ export function redactHiddenTests<T>(value: T): T {
 }
 
 const titles: Record<NotificationType, string> = {
+  created: "Task created",
+  funded: "Task funded",
+  deadline_extended: "Deadline extended",
   application: "New application",
   assignment: "Task assigned",
   submission: "Submission ready for review",
@@ -1565,7 +1683,20 @@ export async function notify(
     `insert into notifications(recipient_id,task_id,type,title,body,dedupe_key)
  select distinct u.id,t.id,$2::text,$3::text,t.title,$4::text from users u cross join tasks t
  where t.id=$1 and u.id=any($5::uuid[]) and u.id is distinct from $6::uuid
+ and not exists (select 1 from notification_preferences p where p.user_id=u.id and p.type=$2::text and not p.in_app)
  on conflict(recipient_id,dedupe_key) do nothing`,
+    [taskId, type, titles[type], [taskId, type, eventId].join(":"), recipients, actor],
+  );
+  // Email is a separate channel: it needs a confirmed address and has its own toggle.
+  await tx.query(
+    `insert into email_deliveries (user_id, task_id, type, title, body, dedupe_key)
+     select distinct e.user_id, t.id, $2::text, $3::text, t.title, $4::text
+     from notification_emails e cross join tasks t
+     where t.id = $1 and e.user_id = any($5::uuid[]) and e.user_id is distinct from $6::uuid
+       and e.verified_at is not null
+       and not exists (select 1 from notification_preferences p
+                       where p.user_id = e.user_id and p.type = $2::text and not p.email)
+     on conflict (user_id, dedupe_key) do nothing`,
     [taskId, type, titles[type], [taskId, type, eventId].join(":"), recipients, actor],
   );
 }
