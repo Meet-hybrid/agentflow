@@ -44,6 +44,7 @@ Rust stable (including `rustfmt`, `clippy`, and the `wasm32v1-none` target) is r
 | `pnpm contract:test` | contract unit tests (Rust toolchain required) |
 | `pnpm contract:build` | WASM build (Rust target and Stellar CLI required) |
 | `pnpm db:migrate` | apply SQL migrations (the API also migrates on start) |
+| `pnpm db:rollback` | revert the last migration (`-- --steps N` or `-- --all`) |
 
 ## Configuration
 

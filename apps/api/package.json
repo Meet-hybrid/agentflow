@@ -8,9 +8,11 @@
     "start": "node --env-file-if-exists=../../.env src/main.ts",
     "worker": "node --env-file-if-exists=../../.env src/worker-main.ts",
     "migrate": "node --env-file-if-exists=../../.env src/db/migrate-cli.ts",
+    "migrate:rollback": "node --env-file-if-exists=../../.env src/db/migrate-cli.ts down",
     "reconcile": "node --env-file-if-exists=../../.env src/reconcile-cmd.ts",
     "typecheck": "tsc -p tsconfig.json",
-    "test": "vitest run"
+    "test": "vitest run",
+    "test:migrations": "vitest run test/migrations.test.ts"
   },
   "dependencies": {
     "@agentflow/shared": "workspace:*",
