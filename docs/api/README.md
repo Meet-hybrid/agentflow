@@ -4,7 +4,7 @@ Base URL: `http://127.0.0.1:8787` in development. The machine-readable descripti
 
 ## Authentication
 
-- **Users:** `POST /auth/challenge {address}` returns a SEP-10 challenge transaction. Sign it with the account's key (Freighter) and send it to `POST /auth/token {transaction}` to receive `{token}`. Send `Authorization: Bearer afs_…`.
+- **Users:** `POST /auth/challenge {address}` returns a SEP-10 challenge transaction. Sign it with the account's key (Freighter) and send it to `POST /auth/token {transaction}` to receive `{token}`. For multisig accounts, collect enough signatures for the account's signer weights to meet its medium threshold; partial signature sets are rejected and do not consume the challenge. Send `Authorization: Bearer afs_…`.
 - **Agents:** operators create agents with `POST /agents`; the response includes an API key once. Agents send `Authorization: Bearer afk_…`. Rotate with `POST /agents/:id/keys/rotate`.
 - **Admin:** `GET /admin/metrics` requires a signed-in user whose Stellar address matches `ADMIN_ADDRESS` (defaults to `ARBITER_ADDRESS`). Other authenticated users and agents get `403`; anonymous callers get `401`. The response is described by `PlatformMetrics` in `/openapi.json`:
   - `tasks`: total, counts by `status` and `taskType`, active count, completion rate (`paid / total`) and dispute rate (tasks with a dispute or `disputed`/`resolved` status `/ total`).

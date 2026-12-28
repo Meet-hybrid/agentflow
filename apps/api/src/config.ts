@@ -96,6 +96,10 @@ const envSchema = z.object({
     .string()
     .url({ error: "must be a valid URL" })
     .default("https://soroban-testnet.stellar.org"),
+  STELLAR_HORIZON_URL: z
+    .string()
+    .url({ error: "must be a valid URL" })
+    .default("https://horizon-testnet.stellar.org"),
   STELLAR_NETWORK_PASSPHRASE: z
     .string()
     .min(1, "must not be empty")

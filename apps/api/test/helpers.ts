@@ -2,6 +2,7 @@ import { mkdtemp, rm } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { type CsvAggregateSpec, hashJson, runCsvAggregate } from "@agentflow/shared";
+import type { Sep10Account } from "@agentflow/stellar";
 import { Keypair, Networks, StrKey, TransactionBuilder } from "@stellar/stellar-sdk";
 import type { FastifyInstance } from "fastify";
 import { buildApp } from "../src/app.ts";
@@ -24,6 +25,8 @@ export interface Harness {
   admin: Keypair;
   /** Temporary artifact store for this harness; removed by close(). */
   artifactDir: string;
+  /** Signer data used by SEP-10 verification instead of Horizon. */
+  sep10Accounts: Map<string, Sep10Account>;
   close(): Promise<void>;
 }
 
@@ -78,7 +81,13 @@ export async function setup(options: SetupOptions = {}): Promise<Harness> {
       : { API_RATE_LIMITS: options.rateLimits ?? TEST_RATE_LIMITS }),
   });
   const chain = new FakeChain(contractId, PASS);
-  const app = buildApp({ config, db, chain });
+  const sep10Accounts = new Map<string, Sep10Account>();
+  const app = buildApp({
+    config,
+    db,
+    chain,
+    sep10Accounts: async (accountId) => sep10Accounts.get(accountId) ?? null,
+  });
   await app.ready();
   return {
     config,
@@ -88,6 +97,7 @@ export async function setup(options: SetupOptions = {}): Promise<Harness> {
     arbiter,
     admin,
     artifactDir,
+    sep10Accounts,
     async close() {
       await app.close();
       await db.end();
