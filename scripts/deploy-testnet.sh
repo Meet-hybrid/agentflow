@@ -95,6 +95,9 @@ cat > deployments/testnet.json <<JSON
   "deployedAt": "$(date -u +%Y-%m-%dT%H:%M:%SZ)"
 }
 JSON
+# Rewrite it in the layout the repository's formatter expects, so CI lint passes.
+node -e 'const fs = require("fs"); const f = process.argv[1];
+  fs.writeFileSync(f, JSON.stringify(JSON.parse(fs.readFileSync(f, "utf8")), null, 2) + "\n")' deployments/testnet.json
 
 cat <<ENV
 
