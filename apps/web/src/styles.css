@@ -211,7 +211,12 @@ legend {
   gap: 0.8rem;
   align-items: end;
 }
-.row > label {
+.field {
+  display: grid;
+  gap: 0.3rem;
+}
+.row > label,
+.row > .field {
   flex: 1 1 160px;
 }
 .filters {
@@ -454,4 +459,73 @@ td {
 }
 .artifact-upload progress {
   width: min(320px, 70vw);
+}
+
+/* ── Accessibility utilities ─────────────────────────────────────────────── */
+
+/* Visually hidden but available to screen readers. */
+.sr-only {
+  position: absolute;
+  width: 1px;
+  height: 1px;
+  padding: 0;
+  margin: -1px;
+  overflow: hidden;
+  clip: rect(0, 0, 0, 0);
+  white-space: nowrap;
+  border: 0;
+}
+
+/* Skip-to-main-content link: hidden until focused by keyboard. */
+.skip-link {
+  position: absolute;
+  top: -100%;
+  left: 0;
+  background: var(--accent);
+  color: var(--accent-text);
+  padding: 0.5rem 1rem;
+  font-weight: 600;
+  z-index: 999;
+  border-radius: 0 0 var(--radius) 0;
+  text-decoration: none;
+}
+.skip-link:focus {
+  top: 0;
+}
+
+/* Keep the skip-link target visibly focused after keyboard navigation. */
+main:focus {
+  outline: 2px solid var(--accent);
+  outline-offset: -2px;
+}
+
+/* Modal dialog backdrop and panel. */
+.dialog-backdrop {
+  position: fixed;
+  inset: 0;
+  background: rgba(0, 0, 0, 0.45);
+  display: grid;
+  place-items: center;
+  padding: 1rem;
+  z-index: 1000;
+}
+.dialog {
+  width: min(100%, 480px);
+  max-height: 90vh;
+  overflow: auto;
+  margin: 0;
+}
+
+/* Filter fieldset used in Marketplace without the default fieldset chrome. */
+.filters-group {
+  border: none;
+  padding: 0;
+  margin: 0;
+}
+.filters-group legend {
+  font-weight: 600;
+  font-size: 0.9rem;
+  color: var(--muted);
+  margin-bottom: 0.5rem;
+  padding: 0;
 }

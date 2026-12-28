@@ -1,7 +1,7 @@
 import { encodeArgs } from "@agentflow/stellar";
 import { Account, BASE_FEE, Contract, Keypair, TransactionBuilder } from "@stellar/stellar-sdk";
 import { afterAll, beforeAll, describe, expect, it } from "vitest";
-import { pollSubmittedOps, reconcileTasks } from "../src/worker.ts";
+import { pollSubmittedOps, reconcileTasks, recordWorkerIteration } from "../src/worker.ts";
 import {
   buildSubmission,
   call,
@@ -154,6 +154,45 @@ describe("task creation", () => {
 
     const cancelled = await call(h, "POST", `/tasks/${draft.body.id}/cancel`, client);
     expect(cancelled.body.status).toBe("cancelled");
+  });
+});
+
+describe("worker health", () => {
+  it("reports a healthy worker and indexer state", async () => {
+    await recordWorkerIteration(h.db);
+    await h.db.query(
+      `insert into indexer_state (key, cursor, ledger, updated_at)
+       values ('escrow', 'test-cursor', 1234, now())
+       on conflict (key) do update set cursor = excluded.cursor, ledger = excluded.ledger`,
+    );
+    const res = await call(h, "GET", "/health");
+    expect(res.status).toBe(200);
+    expect(res.body.ok).toBe(true);
+    expect(res.body.workerStale).toBe(false);
+    expect(res.body.workerLastSuccessAt).toBeTruthy();
+    expect(res.body.indexerLedger).toBe(1234);
+    expect(res.body.staleSubmittedOps).toBe(0);
+  });
+
+  it("reports stale worker progress and old submitted operations", async () => {
+    const t = await fundedTask();
+    await h.db.query(
+      `insert into indexer_state (key, cursor, ledger, updated_at)
+       values ('worker', $1, null, now())
+       on conflict (key) do update set cursor = excluded.cursor, updated_at = now()`,
+      [new Date(Date.now() - 5 * 60_000).toISOString()],
+    );
+    const res = await call(h, "GET", "/health");
+    expect(res.status).toBe(200);
+    expect(res.body.workerStale).toBe(true);
+
+    await h.db.query(
+      `update chain_ops set status = 'submitted', submitted_at = now() - interval '11 minutes'
+       where task_id = $1 and action = 'fund'`,
+      [t.id],
+    );
+    const stale = await call(h, "GET", "/health");
+    expect(stale.body.staleSubmittedOps).toBeGreaterThanOrEqual(1);
   });
 });
 
@@ -339,6 +378,58 @@ describe("transaction failures never become payments", () => {
 });
 
 describe("idempotency and races", () => {
+  it("extends deadlines for the client, enforces permissions/states, and reconciles idempotently", async () => {
+    const t = await fundedTask();
+    const task = (await call(h, "GET", `/tasks/${t.id}`, t.client)).body;
+    const newDeadline = new Date(new Date(task.deadline).getTime() + 86_400_000).toISOString();
+
+    const stranger = await signIn(h);
+    expect(
+      (
+        await call(h, "POST", `/tasks/${t.id}/chain-ops`, stranger, {
+          action: "extend_deadline",
+          newDeadline,
+        })
+      ).status,
+    ).toBe(403);
+
+    const first = await call(h, "POST", `/tasks/${t.id}/chain-ops`, t.client, {
+      action: "extend_deadline",
+      newDeadline,
+    });
+    expect(first.status).toBe(201);
+    const repeated = await call(h, "POST", `/tasks/${t.id}/chain-ops`, t.client, {
+      action: "extend_deadline",
+      newDeadline,
+    });
+    expect(repeated.body.id).toBe(first.body.id);
+
+    const sent = await call(h, "POST", `/chain-ops/${first.body.id}/signed`, t.client, {
+      signedXdr: sign(first.body.xdr, t.client.kp),
+    });
+    expect(sent.status).toBe(200);
+    await worker();
+    const updated = (await call(h, "GET", `/tasks/${t.id}`, t.client)).body;
+    expect(updated.deadline).toBe(newDeadline);
+  });
+
+  it("rejects deadline extension in terminal task states", async () => {
+    const t = await fundedTask();
+    const task = (await call(h, "GET", `/tasks/${t.id}`, t.client)).body;
+    h.chain.direct(t.client.kp.publicKey(), { fn: "refund", taskId: task.onchainId });
+    await h.db.query("update tasks set last_synced_at = null where id = $1", [t.id]);
+    await reconcileTasks({ db: h.db, chain: h.chain, log }, 0);
+    const newDeadline = new Date(new Date(task.deadline).getTime() + 86_400_000).toISOString();
+    expect(
+      (
+        await call(h, "POST", `/tasks/${t.id}/chain-ops`, t.client, {
+          action: "extend_deadline",
+          newDeadline,
+        })
+      ).status,
+    ).toBe(409);
+  });
+
   it("returns the same prepared transaction for a repeated request", async () => {
     const t = await submittedTask();
     const a = await call(h, "POST", `/tasks/${t.id}/chain-ops`, t.client, { action: "approve" });
@@ -415,6 +506,65 @@ describe("idempotency and races", () => {
     await worker();
     const apps = await call(h, "GET", `/tasks/${id}/applications`, client);
     expect(apps.body.filter((a: { status: string }) => a.status === "accepted")).toHaveLength(1);
+  });
+
+  it("serializes an application withdrawal against acceptance", async () => {
+    const { client, id } = await fundedTask();
+    const applicant = await registerAgent();
+    const application = await call(h, "POST", `/tasks/${id}/applications`, applicant.key, {});
+
+    const [accept, withdraw] = await Promise.all([
+      call(h, "POST", `/tasks/${id}/chain-ops`, client, {
+        action: "accept_application",
+        applicationId: application.body.id,
+      }),
+      call(h, "DELETE", `/tasks/${id}/applications/${application.body.id}`, applicant.key),
+    ]);
+
+    expect([accept.status, withdraw.status].sort((a, b) => a - b)).toEqual(
+      accept.status === 201 ? [201, 409] : [200, 409],
+    );
+    const saved = await call(h, "GET", `/tasks/${id}/applications`, client);
+    expect(saved.body[0].status).toBe(withdraw.status === 200 ? "withdrawn" : "pending");
+  });
+
+  it("rejects withdrawing an accepted application", async () => {
+    const { client, id } = await fundedTask();
+    const applicant = await registerAgent();
+    const application = await call(h, "POST", `/tasks/${id}/applications`, applicant.key, {});
+    await chainOp(h, id, client, {
+      action: "accept_application",
+      applicationId: application.body.id,
+    });
+    await worker();
+
+    const withdrawn = await call(
+      h,
+      "DELETE",
+      `/tasks/${id}/applications/${application.body.id}`,
+      applicant.key,
+    );
+    expect(withdrawn.status).toBe(409);
+    expect(withdrawn.body.error.code).toBe("INVALID_STATE");
+  });
+});
+
+describe("application withdrawal authorization", () => {
+  it("allows only the applicant or its operator to withdraw", async () => {
+    const { id } = await fundedTask();
+    const applicant = await registerAgent();
+    const other = await registerAgent();
+    const application = await call(h, "POST", `/tasks/${id}/applications`, applicant.key, {});
+    const path = `/tasks/${id}/applications/${application.body.id}`;
+
+    expect((await call(h, "DELETE", path, other.key)).status).toBe(404);
+    expect((await call(h, "DELETE", path, await signIn(h))).status).toBe(404);
+    expect(
+      (await call(h, "GET", `/tasks/${id}/applications`, applicant.operator)).body.map(
+        (entry: { id: string }) => entry.id,
+      ),
+    ).toEqual([application.body.id]);
+    expect((await call(h, "DELETE", path, applicant.operator)).body.status).toBe("withdrawn");
   });
 });
 

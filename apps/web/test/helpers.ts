@@ -26,8 +26,12 @@ export class FakeApi {
 
   install() {
     globalThis.fetch = (async (input: RequestInfo | URL, init?: RequestInit) => {
-      const url = typeof input === "string" ? input : input instanceof URL ? input.toString() : input.url;
-      const method = (init?.method ?? (typeof input !== "string" && !(input instanceof URL) ? input.method : "GET")).toUpperCase();
+      const url =
+        typeof input === "string" ? input : input instanceof URL ? input.toString() : input.url;
+      const method = (
+        init?.method ??
+        (typeof input !== "string" && !(input instanceof URL) ? input.method : "GET")
+      ).toUpperCase();
       const path = new URL(url).pathname + new URL(url).search;
       let body: unknown;
       if (init?.body) body = JSON.parse(String(init.body));
@@ -36,15 +40,17 @@ export class FakeApi {
       const reply = replies?.shift();
       if (!reply) {
         return new Response(
-          JSON.stringify({ error: { code: "NOT_FOUND", message: `No fake reply for ${method} ${path}` } }),
+          JSON.stringify({
+            error: { code: "NOT_FOUND", message: `No fake reply for ${method} ${path}` },
+          }),
           { status: 404 },
         );
       }
       const status = reply.status ?? 200;
-      return new Response(
-        reply.body === undefined ? "" : JSON.stringify(reply.body),
-        { status, headers: { "content-type": "application/json" } },
-      );
+      return new Response(reply.body === undefined ? "" : JSON.stringify(reply.body), {
+        status,
+        headers: { "content-type": "application/json" },
+      });
     }) as typeof fetch;
   }
 
@@ -74,10 +80,7 @@ export class FakeWallet implements WalletAdapter {
     return { network: this.network, networkPassphrase: this.networkPassphrase };
   }
 
-  async signTransaction(
-    xdr: string,
-    options: { networkPassphrase: string; address: string },
-  ) {
+  async signTransaction(xdr: string, options: { networkPassphrase: string; address: string }) {
     this.signCalls.push({ xdr, ...options });
     if (this.signError) return { signedTxXdr: "", error: this.signError };
     return { signedTxXdr: this.signedTxXdr, signerAddress: this.signerAddress };

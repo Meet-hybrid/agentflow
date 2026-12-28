@@ -15,7 +15,10 @@ describe("page-level test helpers", () => {
     try {
       await expect(api("GET", "/tasks?status=open")).resolves.toEqual([{ id: "task-1" }]);
       expect(fake.calls).toEqual([
-        expect.objectContaining({ method: "GET", url: expect.stringContaining("/tasks?status=open") }),
+        expect.objectContaining({
+          method: "GET",
+          url: expect.stringContaining("/tasks?status=open"),
+        }),
       ]);
     } finally {
       fake.restore();
@@ -27,7 +30,9 @@ describe("page-level test helpers", () => {
     wallet.install();
     try {
       await expect(connectWallet(wallet.networkPassphrase)).resolves.toBe("GFAKE");
-      await expect(signXdr("tx-xdr", wallet.networkPassphrase, "GFAKE")).resolves.toBe("signed-xdr");
+      await expect(signXdr("tx-xdr", wallet.networkPassphrase, "GFAKE")).resolves.toBe(
+        "signed-xdr",
+      );
       expect(wallet.signCalls).toEqual([
         {
           xdr: "tx-xdr",

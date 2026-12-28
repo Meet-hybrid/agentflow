@@ -3,11 +3,12 @@
 // complexity label. Assignment history is only available in bulk through
 // GitHub's GraphQL API, which needs GITHUB_TOKEN (read-only, public repos).
 
+import { githubApiBase } from "../../github-api";
 import { COMPLEXITY_POINTS, WAVE_BUDGET_POINTS, WAVES } from "../../issues/waves";
-
 import { REPO } from "../../repo";
 
 const [OWNER, NAME] = REPO.split("/");
+const GITHUB = githubApiBase();
 const CACHE_SECONDS = 600;
 
 const QUERY = `query($cursor: String) {
@@ -60,7 +61,7 @@ async function fetchIssues(token: string): Promise<Node[]> {
   const all: Node[] = [];
   let cursor: string | null = null;
   for (let page = 0; page < 20; page++) {
-    const response: Response = await fetch("https://api.github.com/graphql", {
+    const response: Response = await fetch(`${GITHUB}/graphql`, {
       method: "POST",
       headers: { Authorization: `Bearer ${token}`, "Content-Type": "application/json" },
       body: JSON.stringify({ query: QUERY, variables: { cursor } }),

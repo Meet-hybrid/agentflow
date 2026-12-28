@@ -21,6 +21,13 @@ GITHUB_TOKEN=... pnpm --filter @agentflow/board dev
 pnpm --filter @agentflow/board test
 ```
 
+The board test command runs the pure logic tests and browser integration tests. The integration
+suite starts a local Next.js server, an XDR-aware fake Stellar RPC and a fake GitHub API for the
+test file, injects a test wallet into Chromium, and shuts everything down afterward. It never
+connects to Stellar or GitHub and does not use real keys. Install the browser once with
+`pnpm --filter @agentflow/board exec playwright install chromium`; CI installs Chromium and runs
+both the build and test command.
+
 ## Deploy on Vercel
 
 New project from this repository, **Root Directory `apps/board`**, framework Next.js. Environment variables, all **Production only** (preview deployments build contributors' branches and must not see them):

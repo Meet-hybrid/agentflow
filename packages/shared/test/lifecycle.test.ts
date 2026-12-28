@@ -106,6 +106,7 @@ describe("statusFromChain", () => {
 
   it("maps every terminal on-chain state", () => {
     expect(statusFromChain("disputed", onchain("Resolved"), 0, false)).toBe("resolved");
+    expect(statusFromChain("under_review", onchain("Cancelled"), 0, false)).toBe("resolved");
     expect(statusFromChain("open", onchain("Refunded"), 0, false)).toBe("refunded");
     expect(statusFromChain("under_review", onchain("Disputed"), 0, false)).toBe("disputed");
   });
