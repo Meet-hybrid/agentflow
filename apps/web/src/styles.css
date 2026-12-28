@@ -493,9 +493,10 @@ td {
   top: 0;
 }
 
-/* main landmark receives programmatic focus (tabIndex=-1); suppress ring. */
+/* Keep the skip-link target visibly focused after keyboard navigation. */
 main:focus {
-  outline: none;
+  outline: 2px solid var(--accent);
+  outline-offset: -2px;
 }
 
 /* Modal dialog backdrop and panel. */

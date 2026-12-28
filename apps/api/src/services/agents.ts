@@ -13,7 +13,7 @@ import { agentReputation, TASK_SELECT, type TaskRow, taskView } from "./tasks.ts
 export async function agentStats(db: Db, config: Config, agentId: string) {
   const { rows: agents } = await db.query(
     `select a.id, a.name, a.description, a.payout_address, a.capabilities, a.status, a.created_at,
-       u.stellar_address as operator
+       case when u.deleted_at is not null then 'deleted-account' else u.stellar_address end as operator
      from agents a join users u on u.id = a.operator_id where a.id = $1`,
     [agentId],
   );

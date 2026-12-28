@@ -2,6 +2,7 @@ import { mkdtemp, rm } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { type CsvAggregateSpec, hashJson, runCsvAggregate } from "@agentflow/shared";
+import type { Sep10Account } from "@agentflow/stellar";
 import { Keypair, Networks, StrKey, TransactionBuilder } from "@stellar/stellar-sdk";
 import type { FastifyInstance } from "fastify";
 import { buildApp } from "../src/app.ts";
@@ -16,12 +17,15 @@ const DB_URL =
   "postgres://agentflow:agentflow-dev@127.0.0.1:55432/agentflow_test";
 
 export interface Harness {
+  config: ReturnType<typeof loadConfig>;
   app: FastifyInstance;
   db: Db;
   chain: FakeChain;
   arbiter: Keypair;
   /** Temporary artifact store for this harness; removed by close(). */
   artifactDir: string;
+  /** Signer data used by SEP-10 verification instead of Horizon. */
+  sep10Accounts: Map<string, Sep10Account>;
   close(): Promise<void>;
 }
 
@@ -29,8 +33,19 @@ export interface SetupOptions {
   artifactMaxBytes?: number;
   artifactMaxPerTask?: number;
   artifactContentTypes?: string;
+  assets?: { code: string; contractId: string; decimals: number }[];
   adminApiKey?: string;
+  /** API_RATE_LIMITS value; null uses the production defaults (tests get high limits). */
+  rateLimits?: string | null;
 }
+
+const TEST_RATE_LIMITS = JSON.stringify({
+  default: {
+    ip: { max: 100_000, windowMs: 60_000 },
+    user: { max: 100_000, windowMs: 60_000 },
+  },
+  routes: {},
+});
 
 export async function setup(options: SetupOptions = {}): Promise<Harness> {
   const db = createPool(DB_URL);
@@ -43,9 +58,11 @@ export async function setup(options: SetupOptions = {}): Promise<Harness> {
     DATABASE_URL: DB_URL,
     ESCROW_CONTRACT_ID: contractId,
     ARBITER_ADDRESS: arbiter.publicKey(),
-    ASSETS: JSON.stringify([
-      { code: "XLM", contractId: StrKey.encodeContract(Buffer.alloc(32, 1)), decimals: 7 },
-    ]),
+    ASSETS: JSON.stringify(
+      options.assets ?? [
+        { code: "XLM", contractId: StrKey.encodeContract(Buffer.alloc(32, 1)), decimals: 7 },
+      ],
+    ),
     SEP10_SERVER_SECRET: Keypair.random().secret(),
     LOG_LEVEL: "silent",
     ARTIFACT_DIR: artifactDir,
@@ -57,16 +74,27 @@ export async function setup(options: SetupOptions = {}): Promise<Harness> {
     ...(options.artifactContentTypes
       ? { ARTIFACT_ALLOWED_CONTENT_TYPES: options.artifactContentTypes }
       : {}),
+    ...(options.rateLimits === null
+      ? {}
+      : { API_RATE_LIMITS: options.rateLimits ?? TEST_RATE_LIMITS }),
   });
   const chain = new FakeChain(contractId, PASS);
-  const app = buildApp({ config, db, chain });
+  const sep10Accounts = new Map<string, Sep10Account>();
+  const app = buildApp({
+    config,
+    db,
+    chain,
+    sep10Accounts: async (accountId) => sep10Accounts.get(accountId) ?? null,
+  });
   await app.ready();
   return {
+    config,
     app,
     db,
     chain,
     arbiter,
     artifactDir,
+    sep10Accounts,
     async close() {
       await app.close();
       await db.end();

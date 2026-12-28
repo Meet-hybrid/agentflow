@@ -1,17 +1,24 @@
 import { type FormEvent, useId, useRef, useState } from "react";
 import { Link } from "react-router";
 import {
+  type AccountDeletionBlocker,
+  type AccountExport,
+  ApiError,
   acceptTeamMembership,
   addTeamMember,
   api,
+  confirmAccountDeletion,
   createTeam,
   deleteTeam,
+  exportAccount,
   getTeam,
   leaveTeam,
   listTeamAgents,
   listTeams,
   listTeamTasks,
   removeTeamMember,
+  requestAccountDeletion,
+  type SpendingCapEntry,
   type Task,
   type TeamAgent,
   type TeamDetail,
@@ -30,6 +37,7 @@ import {
   useAsync,
 } from "../components/ui.tsx";
 import { useSession } from "../session.tsx";
+import { draftEditorPath } from "./CreateTask.tsx";
 
 export function TeamSwitcher({
   teams,
@@ -240,6 +248,14 @@ export function TeamMembersPanel({
   );
 }
 
+export function validSpendingCapInput(value: string) {
+  return /^(?:0|[1-9]\d*)(?:\.\d{1,7})?$/.test(value);
+}
+
+export function spendingCapUsageLabel(entry: SpendingCapEntry) {
+  return `Used: ${entry.usage} · Remaining: ${entry.remaining ?? "uncapped"}`;
+}
+
 export function Dashboard() {
   const { me, refreshMe } = useSession();
   const [selectedTeamId, setSelectedTeamId] = useState<string | null>(null);
@@ -418,12 +434,17 @@ export function Dashboard() {
         {tasks.data?.map((t) => (
           <li key={t.id}>
             <Link to={`/tasks/${t.id}`}>{t.title}</Link>
+            {t.status === "draft" && !selectedTeamId && (
+              <Link to={draftEditorPath(t.id)}>Edit draft</Link>
+            )}
             <span>
               {t.reward.amount} {t.reward.asset} <StatusBadge status={t.status} />
             </span>
           </li>
         ))}
       </ul>
+
+      {!selectedTeamId && <SpendingCaps />}
 
       <h2>{selectedTeamId ? "Team agents" : "Your agents"}</h2>
       {selectedTeamId && teamAgents.loading && <Loading what="Loading team agents" />}
@@ -455,6 +476,257 @@ export function Dashboard() {
           }}
         />
       )}
+      <AccountPrivacyPanel
+        onExport={exportAccount}
+        onRequestDeletion={requestAccountDeletion}
+        onConfirmDeletion={async (code) => {
+          const res = await confirmAccountDeletion(code);
+          await refreshMe();
+          return res;
+        }}
+      />
+    </section>
+  );
+}
+
+export function AccountPrivacyPanel({
+  onExport,
+  onRequestDeletion,
+  onConfirmDeletion,
+}: {
+  onExport: () => Promise<AccountExport>;
+  onRequestDeletion: () => Promise<{ code: string; expiresAt: string }>;
+  onConfirmDeletion: (code: string) => Promise<{ deleted: true; anonymizedRecords: boolean }>;
+}) {
+  const [exporting, setExporting] = useState(false);
+  const [exportedData, setExportedData] = useState<AccountExport | null>(null);
+  const [exportError, setExportError] = useState<string | null>(null);
+
+  const [requesting, setRequesting] = useState(false);
+  const [confirming, setConfirming] = useState(false);
+  const [pendingCode, setPendingCode] = useState<{ code: string; expiresAt: string } | null>(null);
+  const [confirmInput, setConfirmInput] = useState("");
+  const [blockers, setBlockers] = useState<AccountDeletionBlocker[]>([]);
+  const [deleteError, setDeleteError] = useState<string | null>(null);
+  const [deletedSuccess, setDeletedSuccess] = useState(false);
+
+  const handleExport = async () => {
+    setExporting(true);
+    setExportError(null);
+    try {
+      const data = await onExport();
+      setExportedData(data);
+    } catch (err) {
+      setExportError((err as Error).message);
+    } finally {
+      setExporting(false);
+    }
+  };
+
+  const handleRequestDeletion = async () => {
+    setRequesting(true);
+    setDeleteError(null);
+    setBlockers([]);
+    try {
+      const res = await onRequestDeletion();
+      setPendingCode(res);
+      setConfirmInput("");
+    } catch (err) {
+      if (err instanceof ApiError && err.details && typeof err.details === "object") {
+        const d = err.details as { blockers?: AccountDeletionBlocker[] };
+        if (Array.isArray(d.blockers)) {
+          setBlockers(d.blockers);
+        }
+      }
+      setDeleteError((err as Error).message);
+    } finally {
+      setRequesting(false);
+    }
+  };
+
+  const handleConfirmDeletion = async (e: FormEvent) => {
+    e.preventDefault();
+    setConfirming(true);
+    setDeleteError(null);
+    setBlockers([]);
+    try {
+      await onConfirmDeletion(confirmInput);
+      setDeletedSuccess(true);
+      setPendingCode(null);
+    } catch (err) {
+      if (err instanceof ApiError && err.details && typeof err.details === "object") {
+        const d = err.details as { blockers?: AccountDeletionBlocker[] };
+        if (Array.isArray(d.blockers)) {
+          setBlockers(d.blockers);
+        }
+      }
+      setDeleteError((err as Error).message);
+    } finally {
+      setConfirming(false);
+    }
+  };
+
+  return (
+    <section className="panel" aria-label="Account data and deletion">
+      <h3>Account data &amp; deletion</h3>
+      <p className="muted">
+        Export your personal account data as JSON, or request account deletion. Financial and audit
+        records are retained as anonymized entries.
+      </p>
+      <div className="row">
+        <button type="button" onClick={handleExport} disabled={exporting || deletedSuccess}>
+          {exporting ? "Exporting..." : "Export account data"}
+        </button>
+        <button
+          type="button"
+          onClick={handleRequestDeletion}
+          disabled={requesting || deletedSuccess}
+        >
+          {requesting ? "Checking blockers..." : "Request account deletion"}
+        </button>
+      </div>
+
+      {exportError && <ErrorBox message={exportError} />}
+      {exportedData && (
+        <div className="alert success" role="status">
+          <p>
+            Export ready ({exportedData.tasks.length} tasks, {exportedData.agents.length} agents,{" "}
+            {exportedData.templates.length} templates).
+          </p>
+          <pre className="mono">{JSON.stringify(exportedData, null, 2)}</pre>
+        </div>
+      )}
+
+      {deleteError && <ErrorBox message={deleteError} />}
+      {blockers.length > 0 && (
+        <div className="panel" role="alert" aria-label="Deletion blockers">
+          <strong>Resolve these blockers before deleting your account:</strong>
+          <ul className="list">
+            {blockers.map((b) => (
+              <li key={`${b.type}-${b.resourceId}`}>
+                <span className="mono">{b.type}</span>: {b.reason}
+              </li>
+            ))}
+          </ul>
+        </div>
+      )}
+
+      {pendingCode && !deletedSuccess && (
+        <form className="form" onSubmit={handleConfirmDeletion}>
+          <p className="muted">
+            Confirmation code (expires {pendingCode.expiresAt}):{" "}
+            <code className="mono">{pendingCode.code}</code>
+          </p>
+          <div className="row">
+            <label>
+              Enter confirmation code
+              <input
+                value={confirmInput}
+                onChange={(e) => setConfirmInput(e.target.value)}
+                required
+                placeholder="Enter code"
+              />
+            </label>
+            <button type="submit" disabled={confirming}>
+              {confirming ? "Deleting..." : "Confirm account deletion"}
+            </button>
+          </div>
+        </form>
+      )}
+
+      {deletedSuccess && (
+        <div className="alert success" role="status">
+          Account deleted. Your sessions and API keys have been revoked and audit records
+          anonymized.
+        </div>
+      )}
+    </section>
+  );
+}
+
+function SpendingCaps() {
+  const caps = useAsync(() => api<SpendingCapEntry[]>("GET", "/spending-caps"), []);
+  const [values, setValues] = useState<Record<string, string>>({});
+  const [error, setError] = useState<string | null>(null);
+  const save = async (entry: SpendingCapEntry) => {
+    const key = `${entry.asset}:${entry.period}`;
+    const amount = values[key] ?? entry.cap ?? "";
+    if (!amount) {
+      if (entry.cap !== null) await remove(entry);
+      return;
+    }
+    if (!validSpendingCapInput(amount)) {
+      setError("Enter a non-negative decimal amount with at most seven decimal places.");
+      return;
+    }
+    setError(null);
+    try {
+      await api("PUT", "/spending-caps", { asset: entry.asset, period: entry.period, amount });
+      await caps.reload();
+      setValues((current) => ({ ...current, [key]: amount }));
+    } catch (e) {
+      setError((e as Error).message);
+    }
+  };
+  const remove = async (entry: SpendingCapEntry) => {
+    setError(null);
+    try {
+      await api("DELETE", `/spending-caps/${encodeURIComponent(entry.asset)}/${entry.period}`);
+      await caps.reload();
+      setValues((current) => ({ ...current, [`${entry.asset}:${entry.period}`]: "" }));
+    } catch (e) {
+      setError((e as Error).message);
+    }
+  };
+
+  return (
+    <section>
+      <h2>Reward spending caps</h2>
+      <p className="muted">
+        Caps cover task rewards, not network fees. The AgentFlow API enforces them before preparing
+        a funding transaction; the escrow contract does not enforce client spending caps.
+      </p>
+      {caps.loading && <Loading what="Loading spending caps" />}
+      {caps.error && <ErrorBox message={caps.error} />}
+      {error && <ErrorBox message={error} />}
+      {caps.data?.map((entry) => {
+        const key = `${entry.asset}:${entry.period}`;
+        const value = values[key] ?? entry.cap ?? "";
+        return (
+          <form
+            className="row panel"
+            key={key}
+            onSubmit={(event) => {
+              event.preventDefault();
+              void save(entry);
+            }}
+          >
+            <strong>
+              {entry.asset} · {entry.period}
+            </strong>
+            <span>{spendingCapUsageLabel(entry)}</span>
+            <label>
+              Cap amount
+              <input
+                inputMode="decimal"
+                aria-label={`${entry.asset} ${entry.period} cap`}
+                value={value}
+                onChange={(event) =>
+                  setValues((current) => ({ ...current, [key]: event.target.value }))
+                }
+                pattern="(?:0|[1-9]\d*)(?:\.\d{1,7})?"
+                placeholder="No cap"
+              />
+            </label>
+            <button type="submit">Save cap</button>
+            {entry.cap !== null && (
+              <button type="button" className="ghost" onClick={() => void remove(entry)}>
+                Remove
+              </button>
+            )}
+          </form>
+        );
+      })}
     </section>
   );
 }

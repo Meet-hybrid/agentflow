@@ -181,14 +181,23 @@ export interface IsolatedOptions {
   limits?: RunnerLimits;
 }
 
+/** How to start a worker that reads `{spec, code, limits}` on stdin and writes a report. */
+export interface WorkerCommand {
+  command: string;
+  args: string[];
+  /** Environment for the child; empty by default so no secrets reach it. */
+  env?: Record<string, string>;
+  /** Called when the time limit passes, after the child is killed. */
+  onTimeout?: () => void;
+}
+
 /**
- * Runs `runJsFunctionTests` in a separate Node process: an empty environment
- * (no API keys, database URL or signing keys), Node's permission model
- * (read-only access to the code, no file writes, child processes, workers or
- * native addons), a 64 MB JavaScript heap, and SIGKILL at `timeoutMs`. If the
- * process is killed or crashes, the report counts every test as failed.
+ * Runs a worker (a child process, or a container client) on one submission.
+ * Whatever goes wrong, a report comes back: if the worker is killed, crashes,
+ * writes too much or prints something unreadable, every test counts as failed.
  */
-export function runJsFunctionTestsIsolated(
+export function runJsFunctionWorker(
+  worker: WorkerCommand,
   spec: JsFunctionSpec,
   code: string,
   opts: IsolatedOptions,
@@ -204,17 +213,10 @@ export function runJsFunctionTestsIsolated(
   });
 
   return new Promise((resolve) => {
-    const child = spawn(
-      process.execPath,
-      [
-        "--permission",
-        `--allow-fs-read=${CODE_ROOT}`,
-        "--max-old-space-size=64",
-        "--disable-warning=ExperimentalWarning",
-        WORKER,
-      ],
-      { env: {}, stdio: ["pipe", "pipe", "pipe"] },
-    );
+    const child = spawn(worker.command, worker.args, {
+      env: worker.env ?? {},
+      stdio: ["pipe", "pipe", "pipe"],
+    });
     let stdout = "";
     let stderr = "";
     let settled = false;
@@ -226,6 +228,7 @@ export function runJsFunctionTestsIsolated(
     };
     const timer = setTimeout(() => {
       child.kill("SIGKILL");
+      worker.onTimeout?.();
       finish(failed(`time limit exceeded: the tests did not finish within ${opts.timeoutMs} ms`));
     }, opts.timeoutMs);
 
@@ -233,6 +236,7 @@ export function runJsFunctionTestsIsolated(
       stdout += chunk.toString("utf8");
       if (stdout.length > MAX_WORKER_OUTPUT) {
         child.kill("SIGKILL");
+        worker.onTimeout?.();
         finish(failed("test output too large"));
       }
     });
@@ -251,6 +255,41 @@ export function runJsFunctionTestsIsolated(
         finish(failed(`test runner exited with code ${exitCode}: ${stderr.trim().slice(0, 300)}`));
       }
     });
+    // A worker that exits before reading its input closes the pipe; that is
+    // reported through `close`, not as an unhandled error.
+    child.stdin.on("error", () => {});
     child.stdin.end(JSON.stringify({ spec, code, limits: opts.limits ?? DEFAULT_LIMITS }));
   });
+}
+
+/**
+ * Runs `runJsFunctionTests` in a separate Node process: an empty environment
+ * (no API keys, database URL or signing keys), Node's permission model
+ * (read-only access to the code, no file writes, child processes, workers or
+ * native addons), a 64 MB JavaScript heap, and SIGKILL at `timeoutMs`. If the
+ * process is killed or crashes, the report counts every test as failed.
+ *
+ * Node cannot block network access for this process; see
+ * `runJsFunctionTestsInContainer` for a runner that does.
+ */
+export function runJsFunctionTestsIsolated(
+  spec: JsFunctionSpec,
+  code: string,
+  opts: IsolatedOptions,
+): Promise<JsTestReport> {
+  return runJsFunctionWorker(
+    {
+      command: process.execPath,
+      args: [
+        "--permission",
+        `--allow-fs-read=${CODE_ROOT}`,
+        "--max-old-space-size=64",
+        "--disable-warning=ExperimentalWarning",
+        WORKER,
+      ],
+    },
+    spec,
+    code,
+    opts,
+  );
 }
