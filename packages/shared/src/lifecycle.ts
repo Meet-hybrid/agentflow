@@ -45,7 +45,8 @@ export type ChainFn =
   | "abandon"
   | "refund"
   | "dispute"
-  | "resolve";
+  | "resolve"
+  | "extend_deadline";
 
 export type Action =
   | "fund"
@@ -60,7 +61,8 @@ export type Action =
   | "abandon"
   | "refund"
   | "dispute"
-  | "resolve";
+  | "resolve"
+  | "extend_deadline";
 
 interface ActionRule {
   from: readonly TaskStatus[];
@@ -88,6 +90,11 @@ export const ACTIONS: Record<Action, ActionRule> = {
   claim: { from: AWAITING_REVIEW, roles: ["agent"], chain: "claim" },
   abandon: { from: [...ACTIVE_WORK, ...AWAITING_REVIEW], roles: ["agent"], chain: "abandon" },
   refund: { from: ["open", ...ACTIVE_WORK], roles: ["client"], chain: "refund" },
+  extend_deadline: {
+    from: ["open", ...ACTIVE_WORK, "submitted", "under_review"],
+    roles: ["client"],
+    chain: "extend_deadline",
+  },
   dispute: {
     from: [...ACTIVE_WORK, ...AWAITING_REVIEW],
     roles: ["client", "agent"],
@@ -143,6 +150,7 @@ export const ONCHAIN_STATES = [
   "Refunded",
   "Disputed",
   "Resolved",
+  "Cancelled",
 ] as const;
 export type OnchainState = (typeof ONCHAIN_STATES)[number];
 
@@ -197,6 +205,8 @@ export function statusFromChain(
     case "Disputed":
       return current === "disputed" ? null : "disputed";
     case "Resolved":
+    // Client and payee agreed a split (`mutual_cancel`): settled, like a ruling.
+    case "Cancelled":
       return current === "resolved" ? null : "resolved";
   }
 }

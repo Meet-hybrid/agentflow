@@ -16,6 +16,7 @@ import {
   pollOp,
   syncTask,
 } from "./services/chain.ts";
+import { deliverEmails, type EmailConfig } from "./services/email.ts";
 import { metrics, withSpan } from "./services/metrics.ts";
 import { recordEvent } from "./services/tasks.ts";
 import {
@@ -54,7 +55,18 @@ export interface WorkerDeps {
   events?: Pick<EscrowClient, "events" | "latestLedger">;
   /** Configured arbiter; Resolved events are recorded against this address. */
   arbiterAddress?: string;
+  /** Email provider settings; without them the email channel is off. */
+  email?: EmailConfig;
   log: Pick<FastifyBaseLogger, "info" | "warn" | "error">;
+}
+
+export async function recordWorkerIteration(db: Db, at = new Date()) {
+  await db.query(
+    `insert into indexer_state (key, cursor, ledger, updated_at)
+     values ('worker', $1, null, now())
+     on conflict (key) do update set cursor = excluded.cursor, updated_at = now()`,
+    [at.toISOString()],
+  );
 }
 
 export async function pollSubmittedOps({ db, chain, log }: WorkerDeps) {
@@ -191,8 +203,10 @@ export function startWorker(deps: WorkerDeps, intervalMs = 4000) {
         await pollSubmittedOps(deps);
         await withSpan(deps.log, "worker.expire_prepared_ops", () => expirePreparedOps(deps));
         await withSpan(deps.log, "worker.deliver_webhooks", () => deliverWebhooks(deps));
+        await withSpan(deps.log, "worker.deliver_emails", () => deliverEmails(deps));
         if (tick % 3 === 0) await indexEvents(deps);
         if (tick % 5 === 0) await reconcileTasks(deps);
+        await recordWorkerIteration(deps.db);
       } catch (e) {
         deps.log.error({ err: String(e) }, "worker iteration failed");
       }

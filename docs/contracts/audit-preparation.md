@@ -12,12 +12,13 @@ compiler, Stellar CLI version and resulting digest. Use the checksum-verified St
 CLI 28.0.0 archive specified in [CI](../../.github/workflows/ci.yml).
 
 ```sh
+git switch --detach "$(node -p "require('./deployments/testnet.json').sourceCommit")"
 cd contracts
 rustup toolchain install 1.96.0 --profile minimal --target wasm32v1-none
 cargo test --locked
 cargo test --locked p9_complementary
 RUSTUP_TOOLCHAIN=1.96.0 stellar contract build --locked
-expected=$(node -p "require('../deployments/testnet.json').wasmSha256")
+expected=$(git show main:deployments/testnet.json | node -p "JSON.parse(require('fs').readFileSync(0)).wasmSha256")
 echo "$expected  target/wasm32v1-none/release/agentflow_escrow.wasm" | sha256sum -c -
 ```
 

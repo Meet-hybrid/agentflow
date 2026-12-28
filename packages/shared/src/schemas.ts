@@ -19,6 +19,11 @@ import {
 import { pythonOutputSchema, pythonSpecSchema } from "./python.ts";
 import { rubricReviewOutputSchema, rubricReviewSpecSchema } from "./rubric-review.ts";
 import { TASK_STATUSES } from "./lifecycle.ts";
+import {
+  REGEX_EXTRACT,
+  regexExtractOutputSchema,
+  regexExtractSpecSchema,
+} from "./regex-extract.ts";
 import { MAX_TEMPLATE_VARIABLES, taskTemplateVariableNames } from "./task-templates.ts";
 
 export const stellarAddress = z
@@ -33,6 +38,21 @@ export const decimalAmount = z
   .regex(/^\d+(\.\d{1,7})?$/, "amount must be a decimal with at most 7 places")
   .refine((s) => /[1-9]/.test(s), "amount must be greater than zero");
 
+export const capAmount = z
+  .string()
+  .regex(/^(?:0|[1-9]\d*)(?:\.\d{1,7})?$/, "amount must be a decimal with at most 7 places")
+  .refine(
+    (value) => (value.split(".")[0] ?? "").length <= 32,
+    "amount exceeds the supported range",
+  );
+
+export const spendingCapPeriod = z.enum(["daily", "weekly", "total"]);
+export const spendingCapRequest = z.object({
+  asset: z.string().min(1).max(12),
+  period: spendingCapPeriod,
+  amount: capAmount,
+});
+
 // ----- Auth -------------------------------------------------------------------
 
 export const challengeRequest = z.object({ address: stellarAddress });
@@ -40,8 +60,22 @@ export const tokenRequest = z.object({ transaction: z.string().min(1).max(10_000
 
 // ----- Agents -----------------------------------------------------------------
 
-export const TASK_TYPES = ["csv-aggregate", "js-function", "python", "rubric-review"] as const;
+export const TASK_TYPES = ["csv-aggregate", "js-function", "regex-extract"] as const;
 export type TaskType = (typeof TASK_TYPES)[number];
+
+/** Suggested marketplace categories; task creators may also use their own. */
+export const TASK_CATEGORIES = [
+  "general",
+  "data",
+  "coding",
+  "research",
+  "writing",
+  "design",
+  "automation",
+  "other",
+] as const;
+export const DEFAULT_TASK_CATEGORY = "general";
+export const taskCategorySchema = z.string().trim().min(1).max(50);
 
 export const capabilitySchema = z.discriminatedUnion("taskType", [
   z.object({
@@ -49,16 +83,14 @@ export const capabilitySchema = z.discriminatedUnion("taskType", [
     maxRows: z.number().int().positive().max(10_000).optional(),
   }),
   z.object({ taskType: z.literal("js-function") }),
-  z.object({ taskType: z.literal("python") }),
-  z.object({ taskType: z.literal("rubric-review") }),
+  z.object({ taskType: z.literal("regex-extract") }),
 ]);
 
 /** A task's input, by task type. */
 export const taskSpecSchema = z.discriminatedUnion("type", [
   csvAggregateSpecSchema,
   jsFunctionSpecSchema,
-  pythonSpecSchema,
-  rubricReviewSpecSchema,
+  regexExtractSpecSchema,
 ]);
 export type TaskSpec = z.infer<typeof taskSpecSchema>;
 
@@ -72,8 +104,7 @@ const csvAggregateSubmissionOutput = csvAggregateOutputSchema.extend({
 export const OUTPUT_SCHEMAS = {
   "csv-aggregate": csvAggregateSubmissionOutput,
   "js-function": jsFunctionOutputSchema,
-  python: pythonOutputSchema,
-  "rubric-review": rubricReviewOutputSchema,
+  "regex-extract": regexExtractOutputSchema,
 } as const;
 
 export const registerAgentRequest = z.object({
@@ -94,6 +125,7 @@ const createTaskFields = z.object({
   title: z.string().trim().min(3).max(120),
   description: z.string().trim().min(1).max(4000),
   acceptanceCriteria: z.string().trim().min(1).max(4000),
+  category: taskCategorySchema.optional(),
   spec: taskSpecSchema,
   /**
    * js-function only: extra tests the platform runs at verification time
@@ -137,14 +169,35 @@ export const createTaskInvitesRequest = z.object({
     .refine((addrs) => new Set(addrs).size === addrs.length, "addresses must not repeat"),
 });
 
-export const createTaskRequest = createTaskFields.refine(
-  (req) => !req.hiddenTests?.length || req.spec.type === "js-function",
-  {
+export const createTaskRequest = createTaskFields
+  .extend({ category: taskCategorySchema.default(DEFAULT_TASK_CATEGORY) })
+  .refine((req) => !req.hiddenTests?.length || req.spec.type === "js-function", {
     message: "hiddenTests are only supported for js-function tasks",
     path: ["hiddenTests"],
-  },
-);
+  });
 export type CreateTaskRequest = z.infer<typeof createTaskRequest>;
+
+export const taskBasicsSchema = createTaskFields.pick({
+  title: true,
+  description: true,
+  acceptanceCriteria: true,
+  category: true,
+});
+export const taskRewardDeadlineSchema = createTaskFields.pick({ reward: true, deadline: true });
+/** Visibility, invitations and team have their own routes. */
+export const updateTaskRequest = createTaskFields
+  .omit({ constraints: true, isPrivate: true, invitedAddresses: true, teamId: true })
+  .partial()
+  .extend({
+    // Without the creation default, which would reset the limit on unrelated edits.
+    constraints: z.object({ maxDurationSeconds: z.number().int().min(1).max(600) }).optional(),
+    updatedAt: z.iso.datetime({ offset: true }),
+  })
+  .refine(
+    (request) => Object.keys(request).some((key) => key !== "updatedAt"),
+    "at least one task field must be updated",
+  );
+export type UpdateTaskRequest = z.infer<typeof updateTaskRequest>;
 
 const templateColumnName = z.string().min(1).max(64);
 const templateSpecSchema = z.discriminatedUnion("type", [
@@ -180,6 +233,13 @@ const templateSpecSchema = z.discriminatedUnion("type", [
     .refine((spec) => new TextEncoder().encode(canonicalJson(spec)).length <= MAX_JS_SPEC_BYTES, {
       message: `specification must be at most ${MAX_JS_SPEC_BYTES / 1024} KiB`,
     }),
+  z.object({
+    type: z.literal(REGEX_EXTRACT),
+    version: z.literal(1),
+    text: z.string().min(1),
+    pattern: z.string().min(1),
+    flags: z.string().optional().default(""),
+  }),
 ]);
 
 const templateRewardAmount = z
@@ -206,6 +266,7 @@ const taskTemplateFields = z.object({
   title: z.string().trim().min(3).max(120),
   description: z.string().trim().min(1).max(4000),
   acceptanceCriteria: z.string().trim().min(1).max(4000),
+  category: taskCategorySchema.optional(),
   spec: templateSpecSchema,
   reward: z.object({ asset: z.string().min(1).max(12), amount: templateRewardAmount }),
   deadlineLengthSeconds: z
@@ -227,7 +288,9 @@ function validateTemplateVariables(value: unknown, ctx: z.RefinementCtx) {
  * A reusable task template. Placeholders are stored in string fields and
  * resolved before the result is validated as a task-creation request.
  */
-export const taskTemplateRequest = taskTemplateFields.superRefine(validateTemplateVariables);
+export const taskTemplateRequest = taskTemplateFields
+  .extend({ category: taskCategorySchema.default(DEFAULT_TASK_CATEGORY) })
+  .superRefine(validateTemplateVariables);
 export type TaskTemplateRequest = z.infer<typeof taskTemplateRequest>;
 
 export const updateTaskTemplateRequest = taskTemplateFields
@@ -288,16 +351,39 @@ const sortFilter = z
   .transform((v) => (Array.isArray(v) ? v : v.split(",")).map((x) => x.trim()).filter(Boolean))
   .pipe(z.array(z.enum(TASK_SORTS)).min(1).max(TASK_SORTS.length));
 
+/** One category, a comma-separated list, or repeated `category` parameters. */
+const categoryFilter = z
+  .union([z.string(), z.array(z.string())])
+  .optional()
+  .transform((v) => {
+    const raw = v === undefined ? [] : Array.isArray(v) ? v : [v];
+    return raw
+      .flatMap((s) => s.split(","))
+      .map((s) => s.trim())
+      .filter(Boolean);
+  })
+  .pipe(z.array(taskCategorySchema).max(20))
+  .transform((v) => (v.length ? v : undefined));
+
 export const taskListQuery = z
   .object({
+    q: z
+      .string()
+      .max(200)
+      .transform((value) => value.trim() || undefined)
+      .optional(),
+    offset: z.coerce.number().int().min(0).max(10_000).default(0),
     sort: sortFilter.optional(),
     status: statusFilter.optional(),
     taskType: z.enum(TASK_TYPES).optional(),
+    category: categoryFilter,
     asset: z.string().max(12).optional(),
     minReward: decimalAmount.optional(),
     maxReward: decimalAmount.optional(),
     mine: z.enum(["client", "agent"]).optional(),
     limit: z.coerce.number().int().min(1).max(100).default(50),
+    /** Asks for `{items, nextCursor}`; empty for the first page. */
+    cursor: z.string().max(2000).optional(),
   })
   .refine(
     (q) => !q.minReward || !q.maxReward || scaledDecimal(q.minReward) <= scaledDecimal(q.maxReward),
@@ -312,6 +398,19 @@ export const arbiterDecisionsQuery = z.object({
   arbiter: stellarAddress.optional(),
   limit: z.coerce.number().int().min(1).max(100).default(50),
 });
+
+const historyCursor = z.string().min(1).max(2000).optional();
+export const historyQuery = z.object({
+  /** Page size of every sub-list; without it (or a cursor) the lists are complete. */
+  limit: z.coerce.number().int().min(1).max(100).optional(),
+  eventsCursor: historyCursor,
+  chainOpsCursor: historyCursor,
+  submissionsCursor: historyCursor,
+  reviewsCursor: historyCursor,
+  disputesCursor: historyCursor,
+  agentRunsCursor: historyCursor,
+});
+export type HistoryQuery = z.infer<typeof historyQuery>;
 
 export const applyRequest = z.object({ message: z.string().trim().max(1000).default("") });
 
@@ -405,6 +504,7 @@ export const CHAIN_ACTIONS = [
   "refund",
   "dispute",
   "resolve",
+  "extend_deadline",
 ] as const;
 
 export const prepareChainOpRequest = z.discriminatedUnion("action", [
@@ -426,6 +526,7 @@ export const prepareChainOpRequest = z.discriminatedUnion("action", [
     payeeBps: z.number().int().min(0).max(10_000),
     reason: z.string().trim().min(1).max(2000),
   }),
+  z.object({ action: z.literal("extend_deadline"), newDeadline: z.string().datetime() }),
 ]);
 export type PrepareChainOpRequest = z.infer<typeof prepareChainOpRequest>;
 
@@ -506,6 +607,9 @@ export const createAgentKeyRequest = z
   })
   .strict();
 export const notificationTypes = [
+  "created",
+  "funded",
+  "deadline_extended",
   "application",
   "assignment",
   "submission",
@@ -526,6 +630,34 @@ export const notificationQuery = z.object({
   cursor: notificationId.optional(),
   limit: z.coerce.number().int().min(1).max(100).default(20),
 });
+export const notificationPreferenceRequest = z
+  .object({
+    type: z.enum(notificationTypes),
+    inApp: z.boolean().optional(),
+    email: z.boolean().optional(),
+  })
+  .strict()
+  .refine((p) => p.inApp !== undefined || p.email !== undefined, "set inApp, email or both");
+export const notificationEmailRequest = z
+  .object({ address: z.string().trim().max(254).pipe(z.email()) })
+  .strict();
+export const notificationEmailVerifyRequest = z
+  .object({ code: z.string().trim().min(1).max(32) })
+  .strict();
+export const deadLetterQuery = z.object({
+  limit: z.coerce.number().int().min(1).max(100).default(50),
+});
+export interface NotificationPreference {
+  type: NotificationType;
+  inApp: boolean;
+  email: boolean;
+}
+export interface NotificationPreferences {
+  preferences: NotificationPreference[];
+  /** False when this deployment has no email provider configured. */
+  emailAvailable: boolean;
+  email: { address: string; verified: boolean } | null;
+}
 export interface TaskNotification {
   id: string;
   taskId: string;
@@ -758,6 +890,126 @@ export interface TeamSummary {
   memberCount: number;
   createdAt: string;
   updatedAt: string;
+}
+
+export const DELETED_ACCOUNT_MARKER = "deleted-account";
+
+export const accountDeletionConfirmRequest = z.object({
+  code: z.string().trim().min(4, "Deletion code is required").max(32),
+});
+export type AccountDeletionConfirmRequest = z.infer<typeof accountDeletionConfirmRequest>;
+
+export type AccountDeletionBlockerType =
+  | "active_agent"
+  | "open_task"
+  | "pending_chain_op"
+  | "open_dispute"
+  | "unpaid_reward";
+
+export interface AccountDeletionBlocker {
+  type: AccountDeletionBlockerType;
+  resourceId: string;
+  reason: string;
+}
+
+export interface AccountDeletionRequestResult {
+  code: string;
+  expiresAt: string;
+}
+
+export interface AccountDeletionConfirmResult {
+  deleted: true;
+  anonymizedRecords: boolean;
+}
+
+export interface AccountExport {
+  exportedAt: string;
+  profile: {
+    id: string;
+    stellarAddress: string;
+    createdAt: string;
+    deletedAt: string | null;
+  };
+  agents: Array<{
+    id: string;
+    name: string;
+    description: string;
+    payoutAddress: string;
+    capabilities: unknown;
+    status: string;
+    createdAt: string;
+    updatedAt: string;
+    keys: Array<{
+      id: string;
+      label: string | null;
+      prefix: string;
+      scopes: string[];
+      createdAt: string;
+      lastUsedAt: string | null;
+      revokedAt: string | null;
+    }>;
+  }>;
+  tasks: Array<{
+    id: string;
+    onchainId: string;
+    title: string;
+    description: string;
+    acceptanceCriteria: string;
+    taskType: string;
+    assetCode: string;
+    amount: string;
+    status: string;
+    deadline: string;
+    createdAt: string;
+    updatedAt: string;
+  }>;
+  applications: Array<{
+    id: string;
+    taskId: string;
+    agentId: string;
+    message: string;
+    status: string;
+    createdAt: string;
+  }>;
+  submissions: Array<{
+    id: string;
+    taskId: string;
+    agentId: string;
+    attempt: number;
+    digest: string;
+    status: string;
+    createdAt: string;
+  }>;
+  templates: Array<{
+    id: string;
+    title: string;
+    description: string;
+    acceptanceCriteria: string;
+    taskType: string;
+    rewardAsset: string;
+    rewardAmount: string;
+    deadlineLengthSeconds: number;
+    createdAt: string;
+    updatedAt: string;
+  }>;
+  reviews: Array<{
+    id: string;
+    taskId: string;
+    rating: number;
+    comment: string;
+    reply: string | null;
+    reviewerId: string;
+    agentId: string;
+    createdAt: string;
+  }>;
+  notifications: Array<{
+    id: string;
+    type: string;
+    title: string;
+    body: string;
+    readAt: string | null;
+    createdAt: string;
+  }>;
 }
 
 export interface TeamMemberView {

@@ -44,6 +44,17 @@ Rust stable (including `rustfmt`, `clippy`, and the `wasm32v1-none` target) is r
 | `pnpm contract:test` | contract unit tests (Rust toolchain required) |
 | `pnpm contract:build` | WASM build (Rust target and Stellar CLI required) |
 | `pnpm db:migrate` | apply SQL migrations (the API also migrates on start) |
+| `pnpm db:rollback` | revert the last migration (`-- --steps N` or `-- --all`) |
+
+## Configuration
+
+Copy `.env.example` to `.env`. The API, worker and reconcile command validate their configuration at startup and fail before connecting to Postgres or Stellar if anything is missing or invalid. Errors name each failing field, including nested fields in `ASSETS` (for example `ASSETS.0.contractId`). Required settings are `DATABASE_URL`, `ESCROW_CONTRACT_ID`, `ARBITER_ADDRESS`, `ASSETS` and `SEP10_SERVER_SECRET` (or `SEP10_SERVER_SECRET_FILE`, which must be chmod 600). Optional settings such as `PORT`, `LOG_LEVEL`, `RUN_WORKER` and the `ARTIFACT_*` limits are validated too.
+
+The web app's browser-test build includes an in-memory Stellar signer. Start its
+Vite server with `pnpm --filter @agentflow/web dev -- --mode test` (or build it
+with `pnpm --filter @agentflow/web build -- --mode test`) to enable it. The signer
+is only compiled when `import.meta.env.MODE` is `test`; it uses an ephemeral key
+and supports Testnet only. Never deploy a test-mode build.
 
 Database migrations live in `apps/api/src/db/migrations/` and are applied in filename order inside an advisory lock. Add a new numbered file; never edit an applied one.
 

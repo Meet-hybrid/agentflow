@@ -8,7 +8,7 @@
     "build": "next build",
     "start": "next start",
     "typecheck": "tsc --noEmit -p tsconfig.json",
-    "test": "node --experimental-strip-types --test src/app/admin/admin.test.ts src/app/tasks/logic.test.ts",
+    "test": "node --experimental-strip-types --test src/app/admin/admin.test.ts src/app/tasks/logic.test.ts tests/board.integration.test.ts",
     "hash-password": "node scripts/hash-admin-password.mjs"
   },
   "dependencies": {
@@ -22,6 +22,7 @@
     "@types/node": "26.6.12",
     "@types/react": "19.3.0",
     "@types/react-dom": "19.3.0",
+    "playwright": "1.61.0",
     "typescript": "7.0.2"
   }
 }

@@ -213,6 +213,8 @@ describe("hidden tests: redaction and verification", () => {
       hiddenTestsPassed: false,
     });
     expectNoHidden(special.body);
+    // The agent's copy carries no counts; only the client's history does.
+    expect(JSON.stringify(special.body)).not.toContain("hiddenTestCounts");
     expect(
       (
         await chainOp(
@@ -234,9 +236,17 @@ describe("hidden tests: redaction and verification", () => {
       const history = await call(h, "GET", `/tasks/${id}/history`, who);
       expectNoHidden(history.body);
       expect(history.body.submissions[0].verification.hiddenTestsPassed).toBe(false);
+      expect(JSON.stringify(history.body)).not.toContain("hiddenTestCounts");
     }
     const clientSubs = await call(h, "GET", `/tasks/${id}/history`, client);
     expectNoHidden(clientSubs.body.submissions);
+    // The client sees how many hidden tests passed, kept apart from the report.
+    expect(clientSubs.body.submissions[0].hiddenTestCounts).toEqual({ passed: 0, total: 2 });
+    expect(clientSubs.body.submissions[0].verification).not.toHaveProperty("hiddenTestCounts");
+    const revisions = await call(h, "GET", `/tasks/${id}/submissions`, client);
+    expect(revisions.body[0].hiddenTestCounts).toEqual({ passed: 0, total: 2 });
+    const asAgent = await call(h, "GET", `/tasks/${id}/submissions`, agent.key);
+    expect(JSON.stringify(asAgent.body)).not.toContain("hiddenTestCounts");
     expect(clientSubs.body.task.hiddenTests).toEqual(HIDDEN);
 
     // The client rejects; the agent revises with a general solution and

@@ -90,6 +90,8 @@ export async function installTestWallet(page: Page, keypair: Keypair): Promise<v
 export async function signInInBrowser(page: Page, keypair: Keypair): Promise<void> {
   await installTestWallet(page, keypair);
   await page.goto("/");
-  await page.getByRole("button", { name: "Connect Freighter" }).click();
+  await page.getByRole("button", { name: "Connect wallet" }).click();
+  // The wallet picker lists every supported wallet; the fake one answers as Freighter.
+  await page.getByRole("listitem").filter({ hasText: "Freighter" }).click();
   await expect(page.getByRole("button", { name: "Sign out" })).toBeVisible();
 }

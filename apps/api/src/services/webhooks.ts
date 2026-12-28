@@ -139,14 +139,15 @@ export async function deleteWebhook(
   return { deleted: true };
 }
 
-/** Enqueue deliveries for every webhook on a task when its status changes. */
+/** Enqueue deliveries for every webhook on a task. Status fields are null for other events. */
 export async function enqueueWebhookDeliveries(
   q: Db | Tx,
   taskId: string,
   eventId: string | number,
   fromStatus: string | null,
-  toStatus: string,
+  toStatus: string | null,
   action: string,
+  event = "task.status_changed",
 ): Promise<void> {
   const { rows: hooks } = await q.query<{ id: string; url: string }>(
     "select id, url from task_webhooks where task_id = $1",
@@ -154,7 +155,7 @@ export async function enqueueWebhookDeliveries(
   );
   if (!hooks.length) return;
   const payload = {
-    event: "task.status_changed",
+    event,
     taskId,
     action,
     from: fromStatus,
@@ -168,7 +169,7 @@ export async function enqueueWebhookDeliveries(
          (webhook_id, task_id, event_id, event, from_status, to_status, payload, status, next_attempt_at)
        values ($1, $2, $3, $4, $5, $6, $7, 'pending', now())
        on conflict (webhook_id, event_id) do nothing`,
-      [hook.id, taskId, eventId, "task.status_changed", fromStatus, toStatus, payload],
+      [hook.id, taskId, eventId, event, fromStatus, toStatus, payload],
     );
   }
 }
