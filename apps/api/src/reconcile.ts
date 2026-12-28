@@ -15,6 +15,7 @@ import type { EscrowClient } from "@agentflow/stellar";
 import type { Db } from "./db/pool.ts";
 import type { ChainGateway } from "./services/chain.ts";
 import { syncTask } from "./services/chain.ts";
+import { metrics, withSpan } from "./services/metrics.ts";
 
 export interface ReconcileDeps {
   db: Db;
@@ -62,156 +63,178 @@ interface TaskSnapshot {
  */
 export async function reconcile(
   deps: ReconcileDeps,
-  opts: { startLedger?: number; fix?: boolean } = {},
+  opts: { startLedger?: number; fix?: boolean; traceId?: string } = {},
 ): Promise<ReconcileResult> {
   const { db, chain, events: escrowEvents, log } = deps;
   const fix = opts.fix ?? false;
+  const startedAt = Date.now();
 
-  const latestLedger = await escrowEvents.latestLedger();
-  const startLedger = opts.startLedger ?? Math.max(1, latestLedger - 1000);
+  return withSpan(
+    log,
+    "task.reconcile",
+    async (ctx) => {
+      const latestLedger = await escrowEvents.latestLedger();
+      const startLedger = opts.startLedger ?? Math.max(1, latestLedger - 1000);
+      metrics.reconcileLagLedgers.set(Math.max(0, latestLedger - startLedger));
+      metrics.reconcileCycles.inc({ mode: "manual" });
 
-  log.info({ startLedger, latestLedger, fix }, "reconcile: starting");
+      log.info({ traceId: ctx.traceId, startLedger, latestLedger, fix }, "reconcile: starting");
 
-  // Collect every onchain task id that appears in the event window.
-  const seenOnchainIds = new Set<string>();
-  let eventsScanned = 0;
+      // Collect every onchain task id that appears in the event window.
+      const seenOnchainIds = new Set<string>();
+      let eventsScanned = 0;
 
-  let from: { startLedger: number } | { cursor: string } = { startLedger };
-  while (true) {
-    let page: Awaited<ReturnType<EscrowClient["events"]>>;
-    try {
-      page = await escrowEvents.events(from);
-    } catch (e) {
-      log.warn({ err: String(e) }, "reconcile: event fetch failed; stopping scan early");
-      break;
-    }
-    for (const ev of page.events) {
-      eventsScanned++;
-      if (ev.taskId) seenOnchainIds.add(ev.taskId);
-    }
-    // If we got fewer events than the page limit we have reached the end.
-    if (page.events.length === 0) break;
-    from = { cursor: page.cursor };
-  }
-
-  log.info({ eventsScanned, distinctTasks: seenOnchainIds.size }, "reconcile: event scan complete");
-
-  const differences: Difference[] = [];
-  let tasksChecked = 0;
-  let fixed = 0;
-
-  for (const onchainId of seenOnchainIds) {
-    // Look up the DB row for this onchain task.
-    const { rows } = await db.query<TaskSnapshot>(
-      "select id, onchain_id, status, amount, rejections from tasks where onchain_id = $1",
-      [onchainId],
-    );
-
-    if (rows.length === 0) {
-      // The task exists on-chain but has no DB row.  This can happen when the
-      // escrow contract was used directly, bypassing the API's create-task
-      // endpoint.  We can only report it; we cannot create the missing row
-      // because we don't have the off-chain metadata (title, spec, etc.).
-      differences.push({
-        taskId: "",
-        onchainId,
-        field: "missing",
-        dbValue: null,
-        chainValue: "present",
-      });
-      log.warn({ onchainId }, "reconcile: task on-chain but not in database");
-      continue;
-    }
-
-    const row = rows[0] as TaskSnapshot;
-    tasksChecked++;
-
-    // Read current chain state.
-    let onchain: OnchainTask | null;
-    try {
-      onchain = await chain.readTask(onchainId);
-    } catch (e) {
-      log.warn({ onchainId, err: String(e) }, "reconcile: could not read chain task; skipping");
-      continue;
-    }
-
-    // ── Status check ──────────────────────────────────────────────────────
-    const expectedStatus = statusFromChain(
-      row.status as Parameters<typeof statusFromChain>[0],
-      onchain,
-      row.rejections,
-      false, // conservative: don't assume an in-flight approval
-    );
-    if (expectedStatus !== null && expectedStatus !== row.status) {
-      differences.push({
-        taskId: row.id,
-        onchainId,
-        field: "status",
-        dbValue: row.status,
-        chainValue: expectedStatus,
-      });
-      log.warn(
-        { taskId: row.id, onchainId, dbStatus: row.status, chainStatus: expectedStatus },
-        "reconcile: status mismatch",
-      );
-    }
-
-    // ── Amount check ──────────────────────────────────────────────────────
-    if (onchain && onchain.amount.toString() !== row.amount) {
-      differences.push({
-        taskId: row.id,
-        onchainId,
-        field: "amount",
-        dbValue: row.amount,
-        chainValue: onchain.amount.toString(),
-      });
-      log.warn(
-        { taskId: row.id, onchainId, dbAmount: row.amount, chainAmount: onchain.amount.toString() },
-        "reconcile: amount mismatch",
-      );
-    }
-
-    // ── Rejections check ──────────────────────────────────────────────────
-    if (onchain && onchain.rejections !== row.rejections) {
-      differences.push({
-        taskId: row.id,
-        onchainId,
-        field: "rejections",
-        dbValue: row.rejections,
-        chainValue: onchain.rejections,
-      });
-      log.warn(
-        {
-          taskId: row.id,
-          onchainId,
-          dbRejections: row.rejections,
-          chainRejections: onchain.rejections,
-        },
-        "reconcile: rejections mismatch",
-      );
-    }
-
-    // ── Repair ────────────────────────────────────────────────────────────
-    if (fix && differences.some((d) => d.taskId === row.id)) {
-      try {
-        await syncTask(db, chain, row.id);
-        fixed++;
-        log.info({ taskId: row.id, onchainId }, "reconcile: fixed");
-      } catch (e) {
-        log.error({ taskId: row.id, onchainId, err: String(e) }, "reconcile: fix failed");
+      let from: { startLedger: number } | { cursor: string } = { startLedger };
+      while (true) {
+        let page: Awaited<ReturnType<EscrowClient["events"]>>;
+        try {
+          page = await escrowEvents.events(from);
+        } catch (e) {
+          log.warn({ err: String(e) }, "reconcile: event fetch failed; stopping scan early");
+          break;
+        }
+        for (const ev of page.events) {
+          eventsScanned++;
+          if (ev.taskId) seenOnchainIds.add(ev.taskId);
+        }
+        // If we got fewer events than the page limit we have reached the end.
+        if (page.events.length === 0) break;
+        from = { cursor: page.cursor };
       }
-    }
-  }
 
-  const result: ReconcileResult = {
-    startLedger,
-    latestLedger,
-    eventsScanned,
-    tasksChecked,
-    differences,
-    fixed,
-  };
+      log.info(
+        { eventsScanned, distinctTasks: seenOnchainIds.size },
+        "reconcile: event scan complete",
+      );
 
-  log.info(result, "reconcile: done");
-  return result;
+      const differences: Difference[] = [];
+      let tasksChecked = 0;
+      let fixed = 0;
+
+      for (const onchainId of seenOnchainIds) {
+        // Look up the DB row for this onchain task.
+        const { rows } = await db.query<TaskSnapshot>(
+          "select id, onchain_id, status, amount, rejections from tasks where onchain_id = $1",
+          [onchainId],
+        );
+
+        if (rows.length === 0) {
+          // The task exists on-chain but has no DB row.  This can happen when the
+          // escrow contract was used directly, bypassing the API's create-task
+          // endpoint.  We can only report it; we cannot create the missing row
+          // because we don't have the off-chain metadata (title, spec, etc.).
+          differences.push({
+            taskId: "",
+            onchainId,
+            field: "missing",
+            dbValue: null,
+            chainValue: "present",
+          });
+          log.warn({ onchainId }, "reconcile: task on-chain but not in database");
+          continue;
+        }
+
+        const row = rows[0] as TaskSnapshot;
+        tasksChecked++;
+
+        // Read current chain state.
+        let onchain: OnchainTask | null;
+        try {
+          onchain = await chain.readTask(onchainId);
+        } catch (e) {
+          log.warn({ onchainId, err: String(e) }, "reconcile: could not read chain task; skipping");
+          continue;
+        }
+
+        // ── Status check ──────────────────────────────────────────────────────
+        const expectedStatus = statusFromChain(
+          row.status as Parameters<typeof statusFromChain>[0],
+          onchain,
+          row.rejections,
+          false, // conservative: don't assume an in-flight approval
+        );
+        if (expectedStatus !== null && expectedStatus !== row.status) {
+          differences.push({
+            taskId: row.id,
+            onchainId,
+            field: "status",
+            dbValue: row.status,
+            chainValue: expectedStatus,
+          });
+          log.warn(
+            { taskId: row.id, onchainId, dbStatus: row.status, chainStatus: expectedStatus },
+            "reconcile: status mismatch",
+          );
+        }
+
+        // ── Amount check ──────────────────────────────────────────────────────
+        if (onchain && onchain.amount.toString() !== row.amount) {
+          differences.push({
+            taskId: row.id,
+            onchainId,
+            field: "amount",
+            dbValue: row.amount,
+            chainValue: onchain.amount.toString(),
+          });
+          log.warn(
+            {
+              taskId: row.id,
+              onchainId,
+              dbAmount: row.amount,
+              chainAmount: onchain.amount.toString(),
+            },
+            "reconcile: amount mismatch",
+          );
+        }
+
+        // ── Rejections check ──────────────────────────────────────────────────
+        if (onchain && onchain.rejections !== row.rejections) {
+          differences.push({
+            taskId: row.id,
+            onchainId,
+            field: "rejections",
+            dbValue: row.rejections,
+            chainValue: onchain.rejections,
+          });
+          log.warn(
+            {
+              taskId: row.id,
+              onchainId,
+              dbRejections: row.rejections,
+              chainRejections: onchain.rejections,
+            },
+            "reconcile: rejections mismatch",
+          );
+        }
+
+        // ── Repair ────────────────────────────────────────────────────────────
+        if (fix && differences.some((d) => d.taskId === row.id)) {
+          try {
+            await syncTask(db, chain, row.id);
+            fixed++;
+            log.info({ taskId: row.id, onchainId }, "reconcile: fixed");
+          } catch (e) {
+            log.error({ taskId: row.id, onchainId, err: String(e) }, "reconcile: fix failed");
+          }
+        }
+      }
+
+      const result: ReconcileResult = {
+        startLedger,
+        latestLedger,
+        eventsScanned,
+        tasksChecked,
+        differences,
+        fixed,
+      };
+
+      if (differences.length > 0) {
+        metrics.reconcileDifferences.inc(undefined, differences.length);
+      }
+      metrics.reconcileDuration.observe((Date.now() - startedAt) / 1000);
+      log.info(result, "reconcile: done");
+      return result;
+    },
+    opts.traceId,
+  );
 }

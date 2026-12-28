@@ -4,7 +4,7 @@ labels: [bug]
 body:
   - type: markdown
     attributes:
-      value: "Security issue? Do not file it here; use private vulnerability reporting (see SECURITY.md)."
+      value: "For security vulnerabilities, do not open a public issue; use [private vulnerability reporting](https://github.com/Meet-hybrid/agentflow/security/advisories/new). Please remove secrets and personal data from logs before sharing."
   - type: textarea
     id: what
     attributes: { label: What happened, description: "Include task id / transaction hash if relevant." }
@@ -15,8 +15,11 @@ body:
     validations: { required: true }
   - type: textarea
     id: repro
-    attributes: { label: Steps to reproduce }
+    attributes: { label: Steps to reproduce, description: "Give the smallest repeatable sequence you can." }
     validations: { required: true }
+  - type: textarea
+    id: environment
+    attributes: { label: Environment, description: "Include OS, Node.js/pnpm versions, browser, or network as applicable." }
   - type: input
     id: component
     attributes: { label: Component, placeholder: "contract / api / web / agent / docs" }

@@ -16,6 +16,7 @@ const DB_URL =
   "postgres://agentflow:agentflow-dev@127.0.0.1:55432/agentflow_test";
 
 export interface Harness {
+  config: ReturnType<typeof loadConfig>;
   app: FastifyInstance;
   db: Db;
   chain: FakeChain;
@@ -29,12 +30,19 @@ export interface SetupOptions {
   artifactMaxBytes?: number;
   artifactMaxPerTask?: number;
   artifactContentTypes?: string;
-  rateLimitWindowMs?: number;
-  rateLimitReadIpMax?: number;
-  rateLimitReadAccountMax?: number;
-  rateLimitWriteIpMax?: number;
-  rateLimitWriteAccountMax?: number;
+  assets?: { code: string; contractId: string; decimals: number }[];
+  adminApiKey?: string;
+  /** API_RATE_LIMITS value; null uses the production defaults (tests get high limits). */
+  rateLimits?: string | null;
 }
+
+const TEST_RATE_LIMITS = JSON.stringify({
+  default: {
+    ip: { max: 100_000, windowMs: 60_000 },
+    user: { max: 100_000, windowMs: 60_000 },
+  },
+  routes: {},
+});
 
 export async function setup(options: SetupOptions = {}): Promise<Harness> {
   const db = createPool(DB_URL);
@@ -47,12 +55,15 @@ export async function setup(options: SetupOptions = {}): Promise<Harness> {
     DATABASE_URL: DB_URL,
     ESCROW_CONTRACT_ID: contractId,
     ARBITER_ADDRESS: arbiter.publicKey(),
-    ASSETS: JSON.stringify([
-      { code: "XLM", contractId: StrKey.encodeContract(Buffer.alloc(32, 1)), decimals: 7 },
-    ]),
+    ASSETS: JSON.stringify(
+      options.assets ?? [
+        { code: "XLM", contractId: StrKey.encodeContract(Buffer.alloc(32, 1)), decimals: 7 },
+      ],
+    ),
     SEP10_SERVER_SECRET: Keypair.random().secret(),
     LOG_LEVEL: "silent",
     ARTIFACT_DIR: artifactDir,
+    ...(options.adminApiKey ? { ADMIN_API_KEY: options.adminApiKey } : {}),
     ...(options.artifactMaxBytes ? { ARTIFACT_MAX_BYTES: String(options.artifactMaxBytes) } : {}),
     ...(options.artifactMaxPerTask
       ? { ARTIFACT_MAX_PER_TASK: String(options.artifactMaxPerTask) }
@@ -60,26 +71,15 @@ export async function setup(options: SetupOptions = {}): Promise<Harness> {
     ...(options.artifactContentTypes
       ? { ARTIFACT_ALLOWED_CONTENT_TYPES: options.artifactContentTypes }
       : {}),
-    ...(options.rateLimitWindowMs
-      ? { RATE_LIMIT_WINDOW_MS: String(options.rateLimitWindowMs) }
-      : {}),
-    ...(options.rateLimitReadIpMax
-      ? { RATE_LIMIT_READ_IP_MAX: String(options.rateLimitReadIpMax) }
-      : {}),
-    ...(options.rateLimitReadAccountMax
-      ? { RATE_LIMIT_READ_ACCOUNT_MAX: String(options.rateLimitReadAccountMax) }
-      : {}),
-    ...(options.rateLimitWriteIpMax
-      ? { RATE_LIMIT_WRITE_IP_MAX: String(options.rateLimitWriteIpMax) }
-      : {}),
-    ...(options.rateLimitWriteAccountMax
-      ? { RATE_LIMIT_WRITE_ACCOUNT_MAX: String(options.rateLimitWriteAccountMax) }
-      : {}),
+    ...(options.rateLimits === null
+      ? {}
+      : { API_RATE_LIMITS: options.rateLimits ?? TEST_RATE_LIMITS }),
   });
   const chain = new FakeChain(contractId, PASS);
   const app = buildApp({ config, db, chain });
   await app.ready();
   return {
+    config,
     app,
     db,
     chain,
@@ -110,11 +110,7 @@ export async function call(
     ...(body !== undefined ? { payload: body as object } : {}),
   });
   // biome-ignore lint/suspicious/noExplicitAny: response bodies are asserted field by field
-  return {
-    status: res.statusCode,
-    body: res.json() as Record<string, any>,
-    headers: res.headers,
-  };
+  return { status: res.statusCode, body: res.json() as Record<string, any> };
 }
 
 export async function signIn(h: Harness, kp = Keypair.random()): Promise<Who> {

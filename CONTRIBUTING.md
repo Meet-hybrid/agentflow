@@ -2,22 +2,55 @@
 
 Thanks for helping. AgentFlow moves money on behalf of users, so correctness and safety come before speed.
 
-## Set up
+## Local setup
 
-See [docs/development/README.md](docs/development/README.md). In short: `pnpm install`, `bash scripts/db.sh up`, then `pnpm lint && pnpm typecheck && pnpm test` and `pnpm contract:test`.
+For TypeScript work, install Node.js 22.12 or newer and pnpm 9.15.9. The setup scripts require Bash; on Windows, use WSL or Git Bash. If Corepack is available, activate the pinned pnpm version:
+
+```bash
+corepack enable
+corepack prepare pnpm@9.15.9 --activate
+```
+
+If Corepack is unavailable, install the pinned pnpm version with npm:
+
+```bash
+npm install --global pnpm@9.15.9
+```
+
+Then from the repository root check your versions and install dependencies:
+
+```bash
+node --version
+pnpm --version
+pnpm install --frozen-lockfile
+pnpm lint
+pnpm typecheck
+```
+
+The version commands should report Node.js 22.12 or newer and pnpm 9.15.9.
+
+The full test suite needs Docker for its local Postgres database:
+
+```bash
+bash scripts/db.sh up
+pnpm test
+```
+
+Tests use the `agentflow_test` database and recreate its `public` schema; do not point it at a database containing data you need. Stop the local database with `bash scripts/db.sh down`. You do not need a `.env` file, Stellar keys, or a testnet deployment for linting, typechecking, or unit tests. Rust and Stellar CLI are needed only for contract work. See the [development guide](docs/development/README.md) for the full toolchain and command list.
 
 ## Picking up work
 
-- Issues labelled **`ready`** have a scope, acceptance criteria and dependencies. Comment to claim one before starting; unclaimed work in progress may be duplicated.
-- Issues list their **dependencies**; don't start one whose dependencies are open.
+- Use the issue forms so new reports are labelled **`bug`** and scoped work is labelled **`task`**. The task form's Area field records the component; it is not an issue label.
+- Maintainers add **`ready`** when a task has a clear scope, checkable acceptance criteria, and resolved dependencies. Start with a `ready` issue and comment to claim it; unclaimed work may be duplicated.
+- Check listed dependencies before starting; don't start a task whose dependencies are still open.
 - If an issue is unclear, ask in the issue before writing code.
 
 ## Pull requests
 
 - One issue per PR, small and reviewable. Link the issue.
-- Include tests for the behaviour you change. A feature is not done because it compiles.
-- Money-moving code (contract, `services/chain.ts`, signing in the agent or web app) needs tests for unauthorized and failure paths, not only the happy path.
-- Run `pnpm lint`, `pnpm typecheck`, `pnpm test`, `pnpm hygiene` and, for contract changes, `cargo fmt --check`, `cargo clippy -- -D warnings`, `cargo test`.
+- Include tests for the behaviour you change; a feature is not done because it compiles.
+- For money-moving code (contract, chain services, or signing in the agent or web app), test unauthorized and failure paths as well as the happy path.
+- Run the checks listed in the [PR template](.github/PULL_REQUEST_TEMPLATE.md). Contract checks run from `contracts/`.
 - Update docs when behaviour changes.
 
 ## Rules that CI enforces

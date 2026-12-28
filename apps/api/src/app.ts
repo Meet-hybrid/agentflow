@@ -1,28 +1,47 @@
 import { createReadStream } from "node:fs";
 import {
+  accountDeletionConfirmRequest,
+  addTeamMemberRequest,
   agentReviewReplyRequest,
   agentReviewRequest,
   applyRequest,
   arbiterDecisionsQuery,
+  auditLogQuery,
   chainOpListQuery,
   challengeRequest,
   createAgentKeyRequest,
+  createTaskInvitesRequest,
   createTaskRequest,
+  createTeamRequest,
+  deadLetterQuery,
+  disputeCaseSubmissionSchema,
+  historyQuery,
+  instantiateTaskTemplateRequest,
+  notificationEmailRequest,
+  notificationEmailVerifyRequest,
   notificationId,
+  notificationPreferenceRequest,
   notificationQuery,
   prepareChainOpRequest,
   registerAgentRequest,
   reputationReviewsQuery,
   runEventRequest,
   signedTxRequest,
+  spendingCapPeriod,
+  spendingCapRequest,
   submissionRequest,
   taskListQuery,
   taskMessageRequest,
   taskMessagesQuery,
   taskTemplateRequest,
   tokenRequest,
+  transferTeamOwnershipRequest,
   updateAgentRequest,
+  updateTaskPrivacyRequest,
+  updateTaskRequest,
   updateTaskTemplateRequest,
+  updateTeamMemberRoleRequest,
+  updateTeamRequest,
   uuid,
 } from "@agentflow/shared";
 import { createChallenge, type Sep10Config, verifyChallenge } from "@agentflow/stellar";
@@ -30,7 +49,7 @@ import cors from "@fastify/cors";
 import helmet from "@fastify/helmet";
 import rateLimit from "@fastify/rate-limit";
 import { TransactionBuilder } from "@stellar/stellar-sdk";
-import Fastify, { type FastifyReply, type FastifyRequest } from "fastify";
+import Fastify, { type FastifyInstance, type FastifyReply, type FastifyRequest } from "fastify";
 import pg from "pg";
 import { z } from "zod";
 import {
@@ -44,7 +63,13 @@ import {
   type UserPrincipal,
 } from "./auth.ts";
 import type { Config } from "./config.ts";
-import { type Db, isUniqueViolation, type Tx, withTx } from "./db/pool.ts";
+import {
+  type Db,
+  isUniqueViolation,
+  runWithTxBeforeCommitHook,
+  type Tx,
+  withTx,
+} from "./db/pool.ts";
 import {
   ApiError,
   badRequest,
@@ -55,8 +80,18 @@ import {
   unsupportedMediaType,
 } from "./errors.ts";
 import { openApiDocument } from "./openapi.ts";
+import {
+  confirmAccountDeletion,
+  exportAccountData,
+  requestAccountDeletion,
+} from "./services/account.ts";
 import { agentStats } from "./services/agents.ts";
-import { listArbiterDecisions } from "./services/arbiter.ts";
+import {
+  getDisputeCase,
+  listArbiterDecisions,
+  listOpenDisputesWithCases,
+  upsertDisputeCase,
+} from "./services/arbiter.ts";
 import {
   artifactForDownload,
   contentDisposition,
@@ -64,6 +99,19 @@ import {
   safeDownloadContentType,
   uploadArtifact,
 } from "./services/artifacts.ts";
+import {
+  buildAuditEntry,
+  isWriteRequest,
+  listAuditLogs,
+  recordAuditLog,
+  requireAdmin,
+} from "./services/audit.ts";
+import {
+  listSpendingCaps,
+  projectSpending,
+  removeSpendingCap,
+  setSpendingCap,
+} from "./services/caps.ts";
 import {
   type ChainGateway,
   getOp,
@@ -74,35 +122,78 @@ import {
   syncTask,
 } from "./services/chain.ts";
 import {
+  getPreferences,
+  listDeadLetters,
+  removeEmailAddress,
+  retryDeadLetter,
+  setEmailAddress,
+  setPreference,
+  verifyEmailAddress,
+} from "./services/email.ts";
+import {
+  createInvites,
+  listInvites,
+  requireTaskView,
+  respondToInvite,
+  revokeInvite,
+  updateTaskPrivacy,
+} from "./services/invites.ts";
+import { metrics, withSpan } from "./services/metrics.ts";
+import { previousKeys } from "./services/secretsManager.ts";
+import {
   agentReputation,
   apply,
   cancelDraft,
   createOrEditAgentReview,
   createSubmission,
   createTask,
-  getTask,
+  getSubmissionRevision,
   getTaskReview,
   listApplications,
+  listSubmissionRevisions,
   listTaskMessages,
   listTasks,
   postTaskMessage,
   recordRun,
   replyToAgentReview,
   startTask,
+  taskFacets,
   taskHistory,
   taskView,
+  updateDraft,
+  withdrawApplication,
 } from "./services/tasks.ts";
+import {
+  acceptTeamMembership,
+  addTeamMember,
+  createTeam,
+  deleteTeam,
+  getTeam,
+  listMyTeams,
+  listTeamAgents,
+  listTeamMembers,
+  listTeamTasks,
+  removeTeamMember,
+  requireActiveTeamRole,
+  transferTeamOwnership,
+  updateTeam,
+  updateTeamMemberRole,
+} from "./services/teams.ts";
 import {
   createTemplate,
   deleteTemplate,
   getTemplate,
+  instantiateTemplate,
   listTemplates,
   updateTemplate,
 } from "./services/templates.ts";
+import { createWebhook, deleteWebhook, listWebhooks } from "./services/webhooks.ts";
 
 declare module "fastify" {
   interface FastifyRequest {
     principal: Principal | null;
+    auditWritten: boolean;
+    auditErrorCode: string | null;
   }
 }
 
@@ -110,6 +201,11 @@ export interface AppDeps {
   config: Config;
   db: Db;
   chain: ChainGateway;
+}
+
+interface UserRateLimitBucket {
+  count: number;
+  resetAt: number;
 }
 
 function parse<S extends z.ZodType>(schema: S, value: unknown): z.infer<S> {
@@ -124,8 +220,18 @@ function parse<S extends z.ZodType>(schema: S, value: unknown): z.infer<S> {
 }
 
 const idParams = z.object({ id: uuid });
+const applicationParams = z.object({ id: uuid, applicationId: uuid });
 
 export function buildApp({ config, db, chain }: AppDeps) {
+  const rateLimitsFor = (method: string, route: string) => {
+    const endpoint = config.API_RATE_LIMITS.routes[`${method} ${route}`];
+    return {
+      ip: endpoint?.ip ?? config.API_RATE_LIMITS.default.ip,
+      user: endpoint?.user ?? config.API_RATE_LIMITS.default.user,
+    };
+  };
+  const userRateLimitBuckets = new Map<string, UserRateLimitBucket>();
+  const registeredRateLimitRoutes = new Set<string>();
   const app = Fastify({
     logger:
       config.LOG_LEVEL === "silent"
@@ -136,7 +242,9 @@ export function buildApp({ config, db, chain }: AppDeps) {
   });
 
   const sep10: Sep10Config = {
-    serverSecret: config.SEP10_SERVER_SECRET,
+    get serverSecret() {
+      return config.SEP10_SERVER_SECRET;
+    },
     homeDomain: config.SEP10_HOME_DOMAIN,
     webAuthDomain: config.SEP10_HOME_DOMAIN,
     networkPassphrase: config.STELLAR_NETWORK_PASSPHRASE,
@@ -193,57 +301,162 @@ export function buildApp({ config, db, chain }: AppDeps) {
   app.register(helmet);
   app.register(cors, {
     origin: [config.WEB_ORIGIN],
-    methods: ["GET", "POST", "PATCH", "DELETE"],
+    methods: ["GET", "POST", "PUT", "PATCH", "DELETE"],
     allowedHeaders: ["authorization", "content-type", "x-artifact-filename", "x-artifact-sha256"],
-    exposedHeaders: ["content-disposition", "content-length"],
+    exposedHeaders: ["content-disposition", "content-length", "retry-after"],
   });
   app.register(rateLimit, {
-    max: (req) =>
-      ["GET", "HEAD", "OPTIONS"].includes(req.method)
-        ? config.RATE_LIMIT_READ_IP_MAX
-        : config.RATE_LIMIT_WRITE_IP_MAX,
-    timeWindow: config.RATE_LIMIT_WINDOW_MS,
-    keyGenerator: (req) => req.ip,
+    // Routes are added before this plugin loads, so its own route hook never
+    // sees them. The onRequest hook below applies the IP limit instead.
+    global: false,
+    max: (req) => rateLimitsFor(req.method, req.routeOptions.url ?? "__unmatched__").ip.max,
+    timeWindow: (req) =>
+      rateLimitsFor(req.method, req.routeOptions.url ?? "__unmatched__").ip.windowMs,
+    keyGenerator: (req) => `${req.ip}:${req.method}:${req.routeOptions.url ?? "__unmatched__"}`,
   });
 
   app.decorateRequest("principal", null);
+  app.decorateRequest("auditWritten", false);
+  app.decorateRequest("auditErrorCode", null);
+
+  const userBucketCleanup = setInterval(() => {
+    const now = Date.now();
+    for (const [key, bucket] of userRateLimitBuckets) {
+      if (bucket.resetAt <= now) userRateLimitBuckets.delete(key);
+    }
+  }, 60_000);
+  userBucketCleanup.unref();
+  app.addHook("onClose", async () => clearInterval(userBucketCleanup));
+
+  const tooManyRequests = (reply: FastifyReply, max: number, retryAfterMs: number) => {
+    const retryAfterSeconds = Math.max(1, Math.ceil(retryAfterMs / 1000));
+    reply
+      .header("retry-after", String(retryAfterSeconds))
+      .header("x-ratelimit-limit", String(max))
+      .header("x-ratelimit-remaining", "0")
+      .header("x-ratelimit-reset", String(Math.ceil((Date.now() + retryAfterMs) / 1000)));
+    return new ApiError(
+      429,
+      "RATE_LIMITED",
+      `Rate limit exceeded. Retry after ${retryAfterSeconds} seconds.`,
+      { retryAfterSeconds },
+    );
+  };
+
+  let checkIpLimit: ReturnType<FastifyInstance["createRateLimit"]> | undefined;
+  app.addHook("onReady", async () => {
+    checkIpLimit = app.createRateLimit();
+  });
+  app.addHook("onRequest", async (req, reply) => {
+    const result = await checkIpLimit?.(req);
+    if (!result || result.isAllowed || !result.isExceeded) return;
+    throw tooManyRequests(reply, result.max, result.ttl);
+  });
+
   app.addHook("onRequest", async (req) => {
-    req.principal = await authenticate(db, req);
+    const url = req.routeOptions.url ?? "";
+    const authHeader = req.headers.authorization;
+    const isAdminRoute = url.startsWith("/admin/");
+    if (
+      !isAdminRoute ||
+      authHeader?.startsWith("Bearer afs_") ||
+      authHeader?.startsWith("Bearer afk_")
+    ) {
+      req.principal = await authenticate(db, req);
+    }
     if (req.principal?.kind === "agent") {
-      const scope = requiredScope(req.method, req.routeOptions.url ?? "");
+      const scope = requiredScope(req.method, url);
       if (scope && !req.principal.scopes.includes(scope)) throw forbidden(`missing scope ${scope}`);
     }
   });
 
-  type RateBucket = { count: number; resetAt: number };
-  const accountBuckets = new Map<string, RateBucket>();
-  let accountRequests = 0;
-  app.addHook("onRequest", async (req, reply) => {
+  app.addHook("preHandler", async (req, reply) => {
     const principal = req.principal;
     if (!principal) return;
-    const read = ["GET", "HEAD", "OPTIONS"].includes(req.method);
-    const limit = read
-      ? config.RATE_LIMIT_READ_ACCOUNT_MAX
-      : config.RATE_LIMIT_WRITE_ACCOUNT_MAX;
+
+    const route = req.routeOptions.url ?? "__unmatched__";
+    const rule = rateLimitsFor(req.method, route).user;
+    const key = `${principal.kind}:${principal.id}:${req.method}:${route}`;
     const now = Date.now();
-    const key = `${principal.kind}:${principal.id}:${read ? "read" : "write"}`;
-    let bucket = accountBuckets.get(key);
+    let bucket = userRateLimitBuckets.get(key);
     if (!bucket || bucket.resetAt <= now) {
-      bucket = { count: 0, resetAt: now + config.RATE_LIMIT_WINDOW_MS };
-      accountBuckets.set(key, bucket);
-    }
-    if (bucket.count >= limit) {
-      const retryAfter = Math.max(1, Math.ceil((bucket.resetAt - now) / 1000));
-      reply.header("retry-after", String(retryAfter));
-      return reply.status(429).send({
-        error: { code: "RATE_LIMITED", message: "account rate limit exceeded" },
-      });
+      bucket = { count: 0, resetAt: now + rule.windowMs };
     }
     bucket.count++;
-    if (++accountRequests % 256 === 0) {
-      for (const [bucketKey, value] of accountBuckets) {
-        if (value.resetAt <= now) accountBuckets.delete(bucketKey);
-      }
+    userRateLimitBuckets.set(key, bucket);
+    if (bucket.count <= rule.max) return;
+
+    throw tooManyRequests(reply, rule.max, bucket.resetAt - now);
+  });
+
+  app.addHook("onRoute", (routeOptions) => {
+    const methods = Array.isArray(routeOptions.method)
+      ? routeOptions.method
+      : [routeOptions.method];
+    const route = routeOptions.url ?? "";
+    for (const method of methods) registeredRateLimitRoutes.add(`${method} ${route}`);
+    if (!methods.some((m) => isWriteRequest(m))) return;
+    const orig = routeOptions.handler;
+    routeOptions.handler = function auditedHandler(req, reply) {
+      return runWithTxBeforeCommitHook(
+        async (tx, result) => {
+          if (req.auditWritten) return;
+          const url = req.routeOptions.url ?? "";
+          const r =
+            result && typeof result === "object" ? (result as Record<string, unknown>) : null;
+          const hasParamId = Boolean((req.params as Record<string, unknown> | undefined)?.id);
+          const createdId = !hasParamId && typeof r?.id === "string" ? r.id : undefined;
+          const isCreated =
+            req.method === "POST" &&
+            (url === "/tasks" ||
+              url === "/agents" ||
+              url === "/templates" ||
+              url.endsWith("/invitations") ||
+              url.endsWith("/applications") ||
+              url.endsWith("/submissions") ||
+              url.endsWith("/chain-ops") ||
+              url.endsWith("/keys") ||
+              url.endsWith("/runs") ||
+              url.endsWith("/messages") ||
+              url.endsWith("/review") ||
+              url.endsWith("/artifacts"));
+          const entry = buildAuditEntry({
+            req,
+            outcomeStatus: isCreated ? 201 : 200,
+            errorCode: null,
+            principal: req.principal,
+            resourceIdOverride: createdId,
+          });
+          if (entry) {
+            req.auditWritten = true;
+            await recordAuditLog(tx, entry, req.log, true);
+          }
+        },
+        () => orig.call(this, req, reply),
+      );
+    };
+  });
+
+  app.addHook("onReady", async () => {
+    const unknownRoutes = Object.keys(config.API_RATE_LIMITS.routes).filter(
+      (route) => !registeredRateLimitRoutes.has(route),
+    );
+    if (unknownRoutes.length) {
+      throw new Error(`API_RATE_LIMITS contains unknown route(s): ${unknownRoutes.join(", ")}`);
+    }
+  });
+
+  app.addHook("onResponse", async (req, reply) => {
+    if (!isWriteRequest(req.method) || req.auditWritten) return;
+    const entry = buildAuditEntry({
+      req,
+      outcomeStatus: reply.statusCode,
+      errorCode: req.auditErrorCode,
+      principal: req.principal,
+    });
+    if (entry) {
+      req.auditWritten = true;
+      await recordAuditLog(db, entry, req.log, false);
     }
   });
 
@@ -263,28 +476,51 @@ export function buildApp({ config, db, chain }: AppDeps) {
   app.setErrorHandler(
     (err: Error & { statusCode?: number; code?: string }, req, reply: FastifyReply) => {
       if (err instanceof ApiError) {
+        req.auditErrorCode = err.code;
         return reply
           .status(err.status)
           .send({ error: { code: err.code, message: err.message, details: err.details } });
       }
       if (err.statusCode === 413) {
+        req.auditErrorCode = "PAYLOAD_TOO_LARGE";
         return reply
           .status(413)
           .send({ error: { code: "PAYLOAD_TOO_LARGE", message: err.message } });
       }
       if (err.statusCode === 415) {
+        req.auditErrorCode = "UNSUPPORTED_MEDIA_TYPE";
         return reply
           .status(415)
           .send({ error: { code: "UNSUPPORTED_MEDIA_TYPE", message: err.message } });
       }
       if (err.statusCode === 429) {
-        return reply.status(429).send({ error: { code: "RATE_LIMITED", message: err.message } });
+        req.auditErrorCode = "RATE_LIMITED";
+        const retryAfterHeader = reply.getHeader("retry-after");
+        const fallbackRetryAfterSeconds = Math.ceil(
+          rateLimitsFor(req.method, req.routeOptions.url ?? "__unmatched__").ip.windowMs / 1000,
+        );
+        const parsedRetryAfter = Number(retryAfterHeader);
+        const retryAfterSeconds = Number.isFinite(parsedRetryAfter)
+          ? Math.max(1, Math.ceil(parsedRetryAfter))
+          : Math.max(1, fallbackRetryAfterSeconds);
+        if (retryAfterHeader === undefined) {
+          reply.header("retry-after", String(retryAfterSeconds));
+        }
+        return reply.status(429).send({
+          error: {
+            code: "RATE_LIMITED",
+            message: err.message,
+            details: { retryAfterSeconds },
+          },
+        });
       }
       if (err.statusCode && err.statusCode < 500) {
+        req.auditErrorCode = err.code ?? "BAD_REQUEST";
         return reply
           .status(err.statusCode)
           .send({ error: { code: err.code ?? "BAD_REQUEST", message: err.message } });
       }
+      req.auditErrorCode = "INTERNAL";
       req.log.error({ err }, "unhandled error");
       return reply.status(500).send({ error: { code: "INTERNAL", message: "internal error" } });
     },
@@ -294,7 +530,25 @@ export function buildApp({ config, db, chain }: AppDeps) {
 
   app.get("/health", async () => {
     await db.query("select 1");
-    return { ok: true };
+    const [indexer, worker, oldOps] = await Promise.all([
+      db.query<{ ledger: number | null }>("select ledger from indexer_state where key = 'escrow'"),
+      db.query<{ cursor: string | null }>("select cursor from indexer_state where key = 'worker'"),
+      db.query<{ count: string }>(
+        `select count(*)::text as count from chain_ops
+         where status = 'submitted' and submitted_at < now() - interval '10 minutes'`,
+      ),
+    ]);
+    const lastSuccess = worker.rows[0]?.cursor ? new Date(worker.rows[0].cursor) : null;
+    const validSuccess =
+      lastSuccess !== null && !Number.isNaN(lastSuccess.getTime()) ? lastSuccess : null;
+    const workerStale = validSuccess === null || validSuccess.getTime() < Date.now() - 60_000;
+    return {
+      ok: !workerStale,
+      workerLastSuccessAt: validSuccess?.toISOString() ?? null,
+      indexerLedger: indexer.rows[0]?.ledger ?? null,
+      staleSubmittedOps: Number(oldOps.rows[0]?.count ?? 0),
+      workerStale,
+    };
   });
 
   app.get("/config", async () => ({
@@ -312,11 +566,31 @@ export function buildApp({ config, db, chain }: AppDeps) {
 
   app.get("/openapi.json", async () => openApiDocument(config));
 
+  app.get("/metrics", async (_req, reply) => {
+    reply.header("content-type", "text/plain; version=0.0.4; charset=utf-8");
+    return metrics.renderPrometheus();
+  });
+
+  app.get("/admin/audit-logs", async (req) => {
+    requireAdmin(config, req);
+    return listAuditLogs(db, parse(auditLogQuery, req.query));
+  });
+  app.get("/admin/dead-letters", async (req) => {
+    requireAdmin(config, req);
+    return listDeadLetters(db, parse(deadLetterQuery, req.query).limit);
+  });
+  app.post("/admin/dead-letters/:channel/:id/retry", async (req) => {
+    requireAdmin(config, req);
+    const { channel, id } = parse(
+      z.object({ channel: z.enum(["email", "webhook"]), id: notificationId }),
+      req.params,
+    );
+    return retryDeadLetter(db, channel, id);
+  });
+
   // ----- Auth -----------------------------------------------------------------
 
-  const authLimit = { config: { rateLimit: { max: 20, timeWindow: "1 minute" } } };
-
-  app.post("/auth/challenge", authLimit, async (req) => {
+  app.post("/auth/challenge", async (req) => {
     const { address } = parse(challengeRequest, req.body);
     return {
       transaction: createChallenge(sep10, address),
@@ -324,13 +598,22 @@ export function buildApp({ config, db, chain }: AppDeps) {
     };
   });
 
-  app.post("/auth/token", authLimit, async (req) => {
+  app.post("/auth/token", async (req) => {
     const { transaction } = parse(tokenRequest, req.body);
     let address: string;
     try {
       address = verifyChallenge(sep10, transaction);
     } catch (e) {
-      throw unauthorized(`challenge rejected: ${(e as Error).message}`);
+      const previous = previousKeys(config);
+      if (!previous) throw unauthorized(`challenge rejected: ${(e as Error).message}`);
+      try {
+        address = verifyChallenge(
+          { ...sep10, serverSecret: previous.SEP10_SERVER_SECRET },
+          transaction,
+        );
+      } catch {
+        throw unauthorized("challenge rejected");
+      }
     }
     const hash = Buffer.from(
       TransactionBuilder.fromXDR(transaction, config.STELLAR_NETWORK_PASSPHRASE).hash(),
@@ -365,7 +648,11 @@ export function buildApp({ config, db, chain }: AppDeps) {
     if (who.kind === "agent")
       return { kind: "agent", scopes: who.scopes, agent: await agentView(db, who.id) };
     const { rows } = await db.query(
-      "select id, name, payout_address, status, capabilities, created_at from agents where operator_id = $1 order by created_at",
+      `select id, name, payout_address, status, capabilities, team_id, created_at
+       from agents
+       where operator_id = $1
+          or team_id in (select team_id from team_members where user_id = $1 and status = 'active')
+       order by created_at`,
       [who.id],
     );
     return {
@@ -375,6 +662,37 @@ export function buildApp({ config, db, chain }: AppDeps) {
     };
   });
 
+  app.get("/me/export", async (req) => {
+    const who = user(req);
+    return exportAccountData(db, who);
+  });
+
+  const deleteLimit = { config: { rateLimit: { max: 5, timeWindow: "1 minute" } } };
+
+  app.post("/me/delete-request", deleteLimit, async (req) => {
+    const who = user(req);
+    return requestAccountDeletion(db, config, who);
+  });
+
+  app.post("/me/delete-confirm", deleteLimit, async (req) => {
+    const who = user(req);
+    const { code } = parse(accountDeletionConfirmRequest, req.body);
+    return confirmAccountDeletion(db, config, who, code);
+  });
+
+  app.get("/notifications/preferences", async (req) => getPreferences(db, config, user(req).id));
+  app.put("/notifications/preferences", async (req) =>
+    setPreference(db, user(req).id, parse(notificationPreferenceRequest, req.body)),
+  );
+  // Sends mail to an address nobody has confirmed yet, so keep it scarce.
+  const emailLimit = { config: { rateLimit: { max: 5, timeWindow: "1 hour" } } };
+  app.put("/notifications/email", emailLimit, async (req) =>
+    setEmailAddress(db, config, user(req).id, parse(notificationEmailRequest, req.body).address),
+  );
+  app.post("/notifications/email/verify", async (req) =>
+    verifyEmailAddress(db, user(req).id, parse(notificationEmailVerifyRequest, req.body).code),
+  );
+  app.delete("/notifications/email", async (req) => removeEmailAddress(db, user(req).id));
   app.get("/notifications", async (req) => {
     const who = user(req);
     const { cursor, limit } = parse(notificationQuery, req.query);
@@ -422,13 +740,17 @@ export function buildApp({ config, db, chain }: AppDeps) {
   app.post("/agents", async (req, reply) => {
     const operator = user(req);
     const body = parse(registerAgentRequest, req.body);
+    if (body.teamId) {
+      await requireActiveTeamRole(db, body.teamId, operator.id, ["owner", "admin"]);
+    }
     try {
       const { id, apiKey } = await withTx(db, async (tx) => {
         const { rows } = await tx.query<{ id: string }>(
-          `insert into agents (operator_id, name, description, payout_address, capabilities)
-         values ($1, $2, $3, $4, $5) returning id`,
+          `insert into agents (operator_id, team_id, name, description, payout_address, capabilities)
+           values ($1, $2, $3, $4, $5, $6) returning id`,
           [
             operator.id,
+            body.teamId ?? null,
             body.name,
             body.description,
             body.payoutAddress,
@@ -449,7 +771,8 @@ export function buildApp({ config, db, chain }: AppDeps) {
 
   app.get("/agents", async () => {
     const { rows } = await db.query(
-      `select a.id, a.name, a.description, a.payout_address, a.capabilities, a.status, u.stellar_address as operator,
+      `select a.id, a.name, a.description, a.payout_address, a.capabilities, a.status, a.team_id,
+         case when u.deleted_at is not null then 'deleted-account' else u.stellar_address end as operator,
          (select count(*) from tasks t where t.assigned_agent_id = a.id and t.status = 'paid')::int as tasks_paid,
          (select count(*) from agent_reviews r where r.agent_id = a.id)::int as rating_count,
          coalesce((select round(avg(r.rating)::numeric, 1)::float8 from agent_reviews r where r.agent_id = a.id), 0)::float8 as average_rating
@@ -468,17 +791,12 @@ export function buildApp({ config, db, chain }: AppDeps) {
     const operator = user(req);
     const { id } = parse(idParams, req.params);
     const body = parse(updateAgentRequest, req.body);
-    const { rowCount } = await db.query(
-      `update agents set description = coalesce($3, description), capabilities = coalesce($4, capabilities),
-         updated_at = now() where id = $1 and operator_id = $2`,
-      [
-        id,
-        operator.id,
-        body.description ?? null,
-        body.capabilities ? JSON.stringify(body.capabilities) : null,
-      ],
+    await requireAgentManager(db, id, operator.id);
+    await db.query(
+      `update agents set description = coalesce($2, description), capabilities = coalesce($3, capabilities),
+         updated_at = now() where id = $1`,
+      [id, body.description ?? null, body.capabilities ? JSON.stringify(body.capabilities) : null],
     );
-    if (!rowCount) throw notFound("agent");
     return agentView(db, id);
   });
 
@@ -487,11 +805,7 @@ export function buildApp({ config, db, chain }: AppDeps) {
     const operator = user(req);
     const { id } = parse(idParams, req.params);
     return withTx(db, async (tx) => {
-      const owned = await tx.query(
-        "select id from agents where id=$1 and operator_id=$2 for update",
-        [id, operator.id],
-      );
-      if (!owned.rowCount) throw notFound("agent");
+      await requireAgentManager(tx, id, operator.id, true);
       return fn(tx, id);
     });
   }
@@ -556,32 +870,113 @@ export function buildApp({ config, db, chain }: AppDeps) {
     listTasks(db, config, req.principal, parse(taskListQuery, req.query)),
   );
 
+  app.get("/tasks/facets", async (req) =>
+    taskFacets(db, config, req.principal, parse(taskListQuery, req.query)),
+  );
+
+  app.get("/spending-caps", async (req) => listSpendingCaps(db, config, user(req)));
+  app.get("/spending-caps/projection", async (req) => {
+    const query = parse(
+      z.object({ asset: z.string().min(1).max(12), amount: z.string().min(1).max(40) }),
+      req.query,
+    );
+    return projectSpending(db, config, user(req), query.asset, query.amount);
+  });
+  app.put("/spending-caps", async (req) =>
+    setSpendingCap(db, config, user(req), parse(spendingCapRequest, req.body)),
+  );
+  app.delete("/spending-caps/:asset/:period", async (req) => {
+    const params = parse(
+      z.object({ asset: z.string().min(1).max(12), period: spendingCapPeriod }),
+      req.params,
+    );
+    return removeSpendingCap(db, config, user(req), params.asset, params.period);
+  });
+
   app.post("/tasks", async (req, reply) => {
     const client = user(req);
-    const task = await createTask(db, config, client, parse(createTaskRequest, req.body));
+    const task = await withSpan(req.log, "task.create", async (ctx) =>
+      createTask(db, config, client, parse(createTaskRequest, req.body), ctx.traceId),
+    );
     reply.status(201);
     return taskView(config, task, { includeSpec: true, viewer: client });
   });
 
   app.get("/tasks/:id", async (req) => {
-    const task = await getTask(db, parse(idParams, req.params).id);
-    const who = req.principal;
-    if (task.status === "draft" && !(who?.kind === "user" && who.id === task.client_id))
-      throw notFound("task");
-    return taskView(config, task, { includeSpec: true, viewer: who });
+    const task = await requireTaskView(db, config, req.principal, parse(idParams, req.params).id);
+    return taskView(config, task, { includeSpec: true, viewer: req.principal });
+  });
+
+  app.patch("/tasks/:id", async (req) => {
+    const client = user(req);
+    const task = await updateDraft(
+      db,
+      config,
+      client,
+      parse(idParams, req.params).id,
+      parse(updateTaskRequest, req.body),
+    );
+    return taskView(config, task, { includeSpec: true, viewer: client });
   });
 
   app.get("/tasks/:id/history", async (req) => {
     const { id } = parse(idParams, req.params);
-    const history = await taskHistory(db, config, req.principal, id);
-    const who = req.principal;
-    if (
-      history.task.status === "draft" &&
-      !(who?.kind === "user" && who.id === history.task.client.id)
-    ) {
-      throw notFound("task");
-    }
-    return history;
+    return taskHistory(db, config, req.principal, id, parse(historyQuery, req.query));
+  });
+
+  app.patch("/tasks/:id/privacy", async (req) => {
+    const client = user(req);
+    const { isPrivate } = parse(updateTaskPrivacyRequest, req.body);
+    const task = await updateTaskPrivacy(db, client, parse(idParams, req.params).id, isPrivate);
+    return taskView(config, task, { includeSpec: true, viewer: client });
+  });
+
+  const inviteParams = z.object({ id: uuid, inviteId: uuid });
+
+  app.get("/tasks/:id/invitations", async (req) =>
+    listInvites(db, config, anyone(req), parse(idParams, req.params).id),
+  );
+
+  app.post("/tasks/:id/invitations", async (req, reply) => {
+    const client = user(req);
+    const { addresses } = parse(createTaskInvitesRequest, req.body);
+    const created = await createInvites(db, client, parse(idParams, req.params).id, addresses);
+    reply.status(201);
+    return created;
+  });
+
+  app.post("/tasks/:id/invitations/:inviteId/accept", async (req) => {
+    const { id, inviteId } = parse(inviteParams, req.params);
+    return respondToInvite(db, config, anyone(req), id, inviteId, "accepted");
+  });
+
+  app.post("/tasks/:id/invitations/:inviteId/decline", async (req) => {
+    const { id, inviteId } = parse(inviteParams, req.params);
+    return respondToInvite(db, config, anyone(req), id, inviteId, "declined");
+  });
+
+  app.post("/tasks/:id/invitations/:inviteId/revoke", async (req) => {
+    const { id, inviteId } = parse(inviteParams, req.params);
+    return revokeInvite(db, user(req), id, inviteId);
+  });
+
+  const webhookParams = z.object({ id: uuid, webhookId: uuid });
+
+  app.post("/tasks/:id/webhooks", async (req, reply) => {
+    const who = anyone(req);
+    const { url } = parse(z.object({ url: z.string().min(1).max(2048) }), req.body);
+    const created = await createWebhook(db, who, parse(idParams, req.params).id, url);
+    reply.status(201);
+    return created;
+  });
+
+  app.get("/tasks/:id/webhooks", async (req) =>
+    listWebhooks(db, anyone(req), parse(idParams, req.params).id),
+  );
+
+  app.delete("/tasks/:id/webhooks/:webhookId", async (req) => {
+    const { id, webhookId } = parse(webhookParams, req.params);
+    return deleteWebhook(db, anyone(req), id, webhookId);
   });
 
   app.post("/tasks/:id/cancel", async (req) => {
@@ -592,15 +987,11 @@ export function buildApp({ config, db, chain }: AppDeps) {
     });
   });
 
-  app.post(
-    "/tasks/:id/sync",
-    { config: { rateLimit: { max: 30, timeWindow: "1 minute" } } },
-    async (req) => {
-      const who = anyone(req);
-      const task = await syncTask(db, chain, parse(idParams, req.params).id);
-      return taskView(config, task, { includeSpec: true, viewer: who });
-    },
-  );
+  app.post("/tasks/:id/sync", async (req) => {
+    const who = anyone(req);
+    const task = await syncTask(db, chain, parse(idParams, req.params).id);
+    return taskView(config, task, { includeSpec: true, viewer: who });
+  });
 
   app.post("/tasks/:id/applications", async (req, reply) => {
     const { message } = parse(applyRequest, req.body ?? {});
@@ -609,8 +1000,13 @@ export function buildApp({ config, db, chain }: AppDeps) {
   });
 
   app.get("/tasks/:id/applications", async (req) =>
-    listApplications(db, anyone(req), parse(idParams, req.params).id),
+    listApplications(db, config, anyone(req), parse(idParams, req.params).id),
   );
+
+  app.delete("/tasks/:id/applications/:applicationId", async (req) => {
+    const { id, applicationId } = parse(applicationParams, req.params);
+    return withdrawApplication(db, anyone(req), id, applicationId);
+  });
 
   app.post("/tasks/:id/start", async (req) => {
     const who = agent(req);
@@ -637,31 +1033,40 @@ export function buildApp({ config, db, chain }: AppDeps) {
       agent(req),
       parse(idParams, req.params).id,
       parse(submissionRequest, req.body),
+      config,
     );
     reply.status(201);
     return submission;
   });
 
+  app.get("/tasks/:id/submissions", async (req) =>
+    listSubmissionRevisions(db, config, anyone(req), parse(idParams, req.params).id),
+  );
+
+  app.get("/tasks/:id/submissions/:revision", async (req) => {
+    const { id, revision } = parse(
+      z.object({ id: uuid, revision: z.coerce.number().int().positive() }),
+      req.params,
+    );
+    return getSubmissionRevision(db, config, anyone(req), id, revision);
+  });
+
   // ----- Artifacts --------------------------------------------------------------
 
-  app.post(
-    "/tasks/:id/artifacts",
-    { config: { rateLimit: { max: 60, timeWindow: "1 minute" } } },
-    async (req, reply) => {
-      const who = anyone(req);
-      if (!Buffer.isBuffer(req.body)) {
-        throw unsupportedMediaType("send the file bytes as the request body");
-      }
-      const artifact = await uploadArtifact(db, config, who, parse(idParams, req.params).id, {
-        body: req.body,
-        contentType: req.headers["content-type"],
-        filename: req.headers["x-artifact-filename"],
-        providedSha256: req.headers["x-artifact-sha256"],
-      });
-      reply.status(201);
-      return artifact;
-    },
-  );
+  app.post("/tasks/:id/artifacts", async (req, reply) => {
+    const who = anyone(req);
+    if (!Buffer.isBuffer(req.body)) {
+      throw unsupportedMediaType("send the file bytes as the request body");
+    }
+    const artifact = await uploadArtifact(db, config, who, parse(idParams, req.params).id, {
+      body: req.body,
+      contentType: req.headers["content-type"],
+      filename: req.headers["x-artifact-filename"],
+      providedSha256: req.headers["x-artifact-sha256"],
+    });
+    reply.status(201);
+    return artifact;
+  });
 
   app.get("/tasks/:id/artifacts", async (req) =>
     listArtifacts(db, config, anyone(req), parse(idParams, req.params).id),
@@ -700,6 +1105,18 @@ export function buildApp({ config, db, chain }: AppDeps) {
   app.get("/templates/:id", async (req) =>
     getTemplate(db, user(req), parse(idParams, req.params).id),
   );
+  app.post("/templates/:id/instantiate", async (req, reply) => {
+    const client = user(req);
+    const task = await instantiateTemplate(
+      db,
+      config,
+      client,
+      parse(idParams, req.params).id,
+      parse(instantiateTaskTemplateRequest, req.body ?? {}).variables,
+    );
+    reply.status(201);
+    return taskView(config, task, { includeSpec: true, viewer: client });
+  });
   app.patch("/templates/:id", async (req) =>
     updateTemplate(
       db,
@@ -716,13 +1133,13 @@ export function buildApp({ config, db, chain }: AppDeps) {
   // ----- Chain operations -------------------------------------------------------
 
   app.post("/tasks/:id/chain-ops", async (req, reply) => {
-    const op = await prepareOp(
-      db,
-      config,
-      chain,
-      anyone(req),
-      parse(idParams, req.params).id,
-      parse(prepareChainOpRequest, req.body),
+    const taskId = parse(idParams, req.params).id;
+    const input = parse(prepareChainOpRequest, req.body);
+    const op = await withSpan(
+      req.log,
+      `task.${input.action}`,
+      () => prepareOp(db, config, chain, anyone(req), taskId, input),
+      taskId,
     );
     reply.status(201);
     return op;
@@ -734,7 +1151,15 @@ export function buildApp({ config, db, chain }: AppDeps) {
 
   app.post("/chain-ops/:id/signed", async (req) => {
     const { signedXdr } = parse(signedTxRequest, req.body);
-    return submitSigned(db, config, chain, anyone(req), parse(idParams, req.params).id, signedXdr);
+    return submitSigned(
+      db,
+      config,
+      chain,
+      anyone(req),
+      parse(idParams, req.params).id,
+      signedXdr,
+      req.log,
+    );
   });
 
   app.get("/chain-ops", async (req) => {
@@ -755,12 +1180,101 @@ export function buildApp({ config, db, chain }: AppDeps) {
   app.get("/arbiter/disputes", async (req) => {
     const who = user(req);
     if (who.address !== config.ARBITER_ADDRESS) throw forbidden("arbiter only");
-    const { rows } = await db.query(
-      `select d.id, d.task_id, d.reason, d.opened_by_type, d.created_at, t.title, t.amount, t.asset_code
-       from disputes d join tasks t on t.id = d.task_id where d.status = 'open' order by d.created_at`,
-    );
-    return rows;
+    return listOpenDisputesWithCases(db, config);
   });
+
+  // ----- Dispute evidence cases (#135) ----------------------------------------
+
+  app.get("/tasks/:id/dispute-case", async (req) =>
+    getDisputeCase(db, config, anyone(req), parse(idParams, req.params).id),
+  );
+
+  app.put("/tasks/:id/dispute-case", async (req) =>
+    upsertDisputeCase(
+      db,
+      config,
+      anyone(req),
+      parse(idParams, req.params).id,
+      parse(disputeCaseSubmissionSchema, req.body),
+    ),
+  );
+
+  // ----- Teams (#136) ---------------------------------------------------------
+
+  app.post("/teams", async (req, reply) => {
+    const team = await createTeam(db, user(req), parse(createTeamRequest, req.body));
+    reply.status(201);
+    return team;
+  });
+
+  app.get("/teams", async (req) => listMyTeams(db, user(req)));
+
+  app.get("/teams/:id", async (req) => getTeam(db, user(req), parse(idParams, req.params).id));
+
+  app.patch("/teams/:id", async (req) =>
+    updateTeam(db, user(req), parse(idParams, req.params).id, parse(updateTeamRequest, req.body)),
+  );
+
+  app.delete("/teams/:id", async (req) =>
+    deleteTeam(db, user(req), parse(idParams, req.params).id),
+  );
+
+  app.get("/teams/:id/members", async (req) =>
+    listTeamMembers(db, user(req), parse(idParams, req.params).id),
+  );
+
+  app.post("/teams/:id/members", async (req, reply) => {
+    const members = await addTeamMember(
+      db,
+      user(req),
+      parse(idParams, req.params).id,
+      parse(addTeamMemberRequest, req.body),
+    );
+    reply.status(201);
+    return members;
+  });
+
+  app.post("/teams/:id/accept", async (req) =>
+    acceptTeamMembership(db, user(req), parse(idParams, req.params).id),
+  );
+
+  app.patch("/teams/:id/members/:userId", async (req) => {
+    const { id, userId } = parse(z.object({ id: uuid, userId: uuid }), req.params);
+    return updateTeamMemberRole(
+      db,
+      user(req),
+      id,
+      userId,
+      parse(updateTeamMemberRoleRequest, req.body),
+    );
+  });
+
+  app.delete("/teams/:id/members/me", async (req) => {
+    const who = user(req);
+    return removeTeamMember(db, who, parse(idParams, req.params).id, who.id);
+  });
+
+  app.delete("/teams/:id/members/:userId", async (req) => {
+    const { id, userId } = parse(z.object({ id: uuid, userId: uuid }), req.params);
+    return removeTeamMember(db, user(req), id, userId);
+  });
+
+  app.post("/teams/:id/transfer", async (req) =>
+    transferTeamOwnership(
+      db,
+      user(req),
+      parse(idParams, req.params).id,
+      parse(transferTeamOwnershipRequest, req.body),
+    ),
+  );
+
+  app.get("/teams/:id/tasks", async (req) =>
+    listTeamTasks(db, config, user(req), parse(idParams, req.params).id),
+  );
+
+  app.get("/teams/:id/agents", async (req) =>
+    listTeamAgents(db, user(req), parse(idParams, req.params).id),
+  );
 
   // ----- Task messages and reviews ------------------------------------------------
 
@@ -830,10 +1344,7 @@ export function buildApp({ config, db, chain }: AppDeps) {
   app.get("/tasks/:id/events", async (req, reply) => {
     const who = anyone(req);
     const taskId = parse(idParams, req.params).id;
-    const task = await getTask(db, taskId);
-    if (task.status === "draft" && !(who.kind === "user" && who.id === task.client_id)) {
-      throw notFound("task");
-    }
+    await requireTaskView(db, config, who, taskId);
 
     reply.raw.writeHead(200, {
       "content-type": "text/event-stream",
@@ -937,10 +1448,29 @@ export function buildApp({ config, db, chain }: AppDeps) {
   return app;
 }
 
+async function requireAgentManager(
+  db: Db | Tx,
+  agentId: string,
+  userId: string,
+  forUpdate = false,
+) {
+  const { rows } = await db.query<{ id: string; operator_id: string; team_id: string | null }>(
+    `select id, operator_id, team_id from agents where id = $1${forUpdate ? " for update" : ""}`,
+    [agentId],
+  );
+  const agent = rows[0];
+  if (!agent) throw notFound("agent");
+  if (agent.team_id) {
+    await requireActiveTeamRole(db, agent.team_id, userId, ["owner", "admin"]);
+  } else if (agent.operator_id !== userId) {
+    throw notFound("agent");
+  }
+}
+
 async function agentView(db: Db, id: string) {
   const { rows } = await db.query(
-    `select a.id, a.name, a.description, a.payout_address, a.capabilities, a.status, a.created_at,
-       u.stellar_address as operator
+    `select a.id, a.name, a.description, a.payout_address, a.capabilities, a.status, a.team_id, a.created_at,
+       case when u.deleted_at is not null then 'deleted-account' else u.stellar_address end as operator
      from agents a join users u on u.id = a.operator_id where a.id = $1`,
     [id],
   );

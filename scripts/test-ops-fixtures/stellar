@@ -1,0 +1,72 @@
+#!/usr/bin/env bash
+set -euo pipefail
+printf '%s\n' "$*" >> "$OPS_STELLAR_LOG"
+
+if [ "$#" -eq 1 ] && [ "$1" = "--version" ]; then
+  echo "stellar 28.0.0"
+  exit 0
+fi
+
+case "$1 ${2:-}" in
+  "keys address")
+    case "${3:-}" in
+      agentflow-deployer) echo "GFAKEDEPLOYERADDRESS123456789012345678901234567890123456789012" ;;
+      agentflow-arbiter) echo "GFAKEARBITERADDRESS1234567890123456789012345678901234567890123" ;;
+      *) echo "unknown fixture key" >&2; exit 1 ;;
+    esac
+    ;;
+  "keys fund")
+    ;;
+  "contract id")
+    if [ "${OPS_CASE:-}" = "missing-config" ]; then
+      echo "testnet network configuration missing" >&2
+      exit 1
+    fi
+    echo "CFAKEXLMASSETCONTRACTID123456789012345678901234567890123456789"
+    ;;
+  "contract build")
+    mkdir -p target/wasm32v1-none/release
+    if [ "${OPS_CASE:-}" = "rebuild-mismatch" ]; then
+      printf 'not the deployed fixture wasm\n' > target/wasm32v1-none/release/agentflow_escrow.wasm
+    else
+      cp "$OPS_FIXTURE_WASM" target/wasm32v1-none/release/agentflow_escrow.wasm
+    fi
+    ;;
+  "contract fetch")
+    while [ "$#" -gt 0 ]; do
+      if [ "$1" = "-o" ]; then shift; cp "$OPS_FIXTURE_WASM" "$1"; exit 0; fi
+      shift
+    done
+    echo "missing output path" >&2
+    exit 1
+    ;;
+  "contract info")
+    echo "rsver: 1.96.0 rssdkver: 29.0.1 cliver: 28.0.0"
+    ;;
+  "contract invoke")
+    if [ "${OPS_CASE:-}" = "rpc-error" ] && [[ " $* " == *" get_config "* ]]; then
+      echo "fixture RPC unavailable" >&2
+      exit 1
+    fi
+    if [[ " $* " == *" get_config "* ]]; then
+      config="${OPS_CONFIG:-}"
+      if [ -z "$config" ]; then
+        config='{"admin":"GFAKEADMINADDRESSFORTESTS123456789012345678901234567890123456789","arbiter":"GFAKEARBITERADDRESSFORTESTS123456789012345678901234567890123456","review_window":600}'
+      fi
+      echo "$config"
+    else
+      echo "true"
+    fi
+    ;;
+  "contract deploy")
+    if [ "${OPS_DEPLOY_FAIL:-0}" = "1" ]; then
+      echo "fixture deploy failed" >&2
+      exit 19
+    fi
+    echo "CFAKEDEPLOYEDCONTRACT1234567890123456789012345678901234567890"
+    ;;
+  *)
+    echo "unexpected fixture stellar command: $*" >&2
+    exit 1
+    ;;
+esac
