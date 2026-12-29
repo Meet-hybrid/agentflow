@@ -7,7 +7,8 @@
     ".": "./src/index.ts",
     "./js-function-runner": "./src/js-function-runner.ts",
     "./js-function-container": "./src/js-function-container.ts",
-    "./regex-extract-runner": "./src/regex-extract-runner.ts"
+    "./regex-extract-runner": "./src/regex-extract-runner.ts",
+    "./json-schema-validate-runner": "./src/json-schema-validate-runner.ts"
   },
   "scripts": {
     "typecheck": "tsc -p tsconfig.json",

@@ -44,7 +44,12 @@ export const jsonSchemaValidateOutputSchema = z.object({
 });
 export type JsonSchemaValidateOutput = z.infer<typeof jsonSchemaValidateOutputSchema>;
 
-/** Validate each document independently, preserving its original index. */
+/**
+ * Validate each document independently, preserving its original index.
+ *
+ * A client's `pattern` can run for a very long time, so services must use the
+ * isolated, time-limited runner (see json-schema-validate-runner.ts).
+ */
 export function runJsonSchemaValidate(spec: JsonSchemaValidateSpec): JsonSchemaValidateOutput {
   const parsed = jsonSchemaValidateSpecSchema.parse(spec);
   let validate: ReturnType<Ajv["compile"]>;

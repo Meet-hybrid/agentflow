@@ -8,6 +8,7 @@ import {
   TaskInputError,
   taskSpecSchema,
 } from "../src/index.ts";
+import { runJsonSchemaValidateIsolated } from "../src/json-schema-validate-runner.ts";
 
 const spec = {
   type: "json-schema-validate" as const,
@@ -63,4 +64,28 @@ describe("json-schema-validate", () => {
       expect(jsonSchemaValidateSpecSchema.safeParse(input).success).toBe(false);
     }
   });
+
+  it("gives the same result, and the same schema errors, in the isolated runner", async () => {
+    expect(await runJsonSchemaValidateIsolated(spec, { timeoutMs: 20_000 })).toEqual(
+      runJsonSchemaValidate(spec),
+    );
+    expect(
+      await runJsonSchemaValidateIsolated(
+        { ...spec, schema: { type: "nonsense" } },
+        { timeoutMs: 20_000 },
+      ),
+    ).toEqual({ error: expect.stringContaining("invalid JSON Schema") });
+  }, 45_000);
+
+  it("stops a slow pattern at the time limit", async () => {
+    const slow = {
+      ...spec,
+      schema: { type: "string", pattern: "^(a|a)*b$" },
+      documents: ["a".repeat(60)],
+    };
+    expect(jsonSchemaValidateSpecSchema.safeParse(slow).success).toBe(true);
+    expect(await runJsonSchemaValidateIsolated(slow, { timeoutMs: 1500 })).toEqual({
+      error: expect.stringContaining("time limit exceeded"),
+    });
+  }, 30_000);
 });
