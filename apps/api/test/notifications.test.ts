@@ -62,11 +62,17 @@ it("delivers once per round, excludes actors and isolates reads across pages", a
   await act(client, { action: "reject", reason: "Please check again" });
   await submit();
   await act(client, { action: "approve" });
-  expect(await types(client)).toEqual(["submission", "submission", "application"]);
+  expect(await types(client)).toEqual([
+    "submission",
+    "submission",
+    "application",
+    "funded",
+    "created",
+  ]);
   expect(await types(operator)).toEqual(["payment", "rejection", "assignment"]);
   const page = await list(client, "?limit=2");
   const last = await list(client, `?cursor=${page.nextCursor}`);
-  expect(last.items).toHaveLength(1);
+  expect(last.items).toHaveLength(3);
   expect(last.items[0].type).toBe("application");
   expect(last.nextCursor).toBeNull();
   const path = `/notifications/${last.items[0].id}/read`;
@@ -78,7 +84,7 @@ it("delivers once per round, excludes actors and isolates reads across pages", a
   expect((await call(h, "POST", path, client)).body).toEqual(first.body);
   const count = async (who: Who) =>
     (await call(h, "GET", "/notifications/unread-count", who)).body.count;
-  expect(await count(client)).toBe(2);
+  expect(await count(client)).toBe(4);
   await call(h, "POST", "/notifications/read-all", client);
   expect(await count(client)).toBe(0);
   expect(await count(operator)).toBe(3);
@@ -95,6 +101,8 @@ it("routes disputes to the other party and arbiter and decisions to both parties
     "dispute_opened",
     "submission",
     "application",
+    "funded",
+    "created",
   ]);
   expect(await types(operator)).toEqual(["dispute_resolved", "assignment"]);
 });
@@ -112,7 +120,13 @@ it("reports failed and expired operations to the requester, and refunds to the o
     expect(await expirePreparedOps(deps())).toBe(1);
     expect(await expirePreparedOps(deps())).toBe(0);
     await act(client, { action: "refund" });
-    expect(await types(client)).toEqual(["chain_expired", "chain_failed", "application"]);
+    expect(await types(client)).toEqual([
+      "chain_expired",
+      "chain_failed",
+      "application",
+      "funded",
+      "created",
+    ]);
     expect(await types(operator)).toEqual(["refund", "assignment"]);
   } finally {
     h.chain.now = now;
@@ -127,8 +141,52 @@ it("rolls back notices and deduplicates repeated events", async () => {
       if (rollback) throw Error("rollback");
     });
   await expect(record(true)).rejects.toThrow("rollback");
-  expect(await types(client)).toEqual(["application"]);
+  expect(await types(client)).toEqual(["application", "funded", "created"]);
   await record(false);
   await record(false);
-  expect(await types(client)).toEqual(["submission", "application"]);
+  expect(await types(client)).toEqual(["submission", "application", "funded", "created"]);
+});
+it("lets a user turn off one event type without affecting others (#217)", async () => {
+  const { client, operator, act, submit } = await assigned();
+  const prefs = async (who: Who) => (await call(h, "GET", "/notifications/preferences", who)).body;
+  const all = await prefs(client);
+  expect(all.preferences).toHaveLength(13);
+  expect(all.preferences.every((p: { inApp: boolean }) => p.inApp)).toBe(true);
+
+  const off = await call(h, "PUT", "/notifications/preferences", client, {
+    type: "submission",
+    inApp: false,
+  });
+  expect(off.status).toBe(200);
+  expect(off.body).toEqual({ type: "submission", inApp: false, email: true });
+  expect(
+    (await prefs(client)).preferences.find((p: { type: string }) => p.type === "submission").inApp,
+  ).toBe(false);
+
+  await submit();
+  await act(client, { action: "approve" });
+  // The submission notice is skipped for the client; the operator's payment is not.
+  expect(await types(client)).toEqual(["application", "funded", "created"]);
+  expect(await types(operator)).toEqual(["payment", "assignment"]);
+
+  // Turning it back on restores delivery of later events.
+  await call(h, "PUT", "/notifications/preferences", client, { type: "submission", inApp: true });
+  expect((await prefs(client)).preferences.every((p: { inApp: boolean }) => p.inApp)).toBe(true);
+});
+it("validates and isolates notification preferences (#217)", async () => {
+  const a = await signIn(h);
+  const b = await signIn(h);
+  const bad = await call(h, "PUT", "/notifications/preferences", a, { type: "nope", inApp: false });
+  expect(bad.status).toBe(400);
+  expect((await call(h, "PUT", "/notifications/preferences", a, { type: "payment" })).status).toBe(
+    400,
+  );
+  await call(h, "PUT", "/notifications/preferences", a, { type: "payment", inApp: false });
+  const other = await call(h, "GET", "/notifications/preferences", b);
+  expect(other.body.preferences.every((p: { inApp: boolean }) => p.inApp)).toBe(true);
+  expect((await call(h, "GET", "/notifications/preferences")).status).toBe(401);
+  expect(
+    (await call(h, "PUT", "/notifications/preferences", null, { type: "payment", inApp: true }))
+      .status,
+  ).toBe(401);
 });

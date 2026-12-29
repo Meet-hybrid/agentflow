@@ -749,7 +749,7 @@ export async function notifyOperation(
   op: ChainOpRow,
   outcome: "confirmed" | "failed" | "expired",
 ) {
-  if (outcome === "confirmed" && (op.action === "fund" || op.action === "abandon")) return;
+  if (outcome === "confirmed" && op.action === "abandon") return;
   const { rows } = await tx.query(
     `select t.client_id, a.operator_id, arb.id as arbiter_id,
  case when o.requested_by_type='agent' then requester.operator_id else o.requested_by_id end as actor
@@ -773,6 +773,17 @@ export async function notifyOperation(
   const send = (type: Parameters<typeof notify>[2], ...users: string[]) =>
     notify(tx, op.task_id, type, op.id, users, actor);
   switch (op.action) {
+    case "fund":
+      // Confirmation arrives later, so the client who funded it is told too.
+      return notify(tx, op.task_id, "funded", op.id, [client], null);
+    case "extend_deadline": {
+      const { rows: applicants } = await tx.query<{ operator_id: string }>(
+        `select distinct a.operator_id from applications ap join agents a on a.id = ap.agent_id
+         where ap.task_id = $1 and ap.status = 'pending'`,
+        [op.task_id],
+      );
+      return send("deadline_extended", operator, ...applicants.map((a) => a.operator_id));
+    }
     case "accept_application":
       return send("assignment", operator);
     case "submit":

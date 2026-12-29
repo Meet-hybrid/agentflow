@@ -40,6 +40,14 @@ const ROUTE_SPECS: Record<string, RouteAuditSpec> = {
   "POST /auth/logout": { resourceType: "auth" },
   "POST /notifications/:id/read": { resourceType: "notification", resourceIdParam: "id" },
   "POST /notifications/read-all": { resourceType: "notification" },
+  "PUT /notifications/preferences": { resourceType: "notification_preference" },
+  "PUT /notifications/email": { resourceType: "notification_email" },
+  "POST /notifications/email/verify": { resourceType: "notification_email" },
+  "DELETE /notifications/email": { resourceType: "notification_email" },
+  "POST /admin/dead-letters/:channel/:id/retry": {
+    resourceType: "dead_letter",
+    resourceIdParam: "id",
+  },
   "POST /agents": {
     resourceType: "agent",
     allowDetail: (b) => {

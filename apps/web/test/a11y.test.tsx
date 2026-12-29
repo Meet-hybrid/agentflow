@@ -196,6 +196,7 @@ const sampleTask: Task = {
   title: "Aggregate sales",
   description: "Group by region",
   acceptanceCriteria: "Must match recomputation",
+  category: "general",
   taskType: "csv-aggregate",
   spec: undefined,
   specSha256: "a".repeat(64),

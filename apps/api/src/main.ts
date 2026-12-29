@@ -27,6 +27,7 @@ const stopWorker = config.RUN_WORKER
       events: chain.client,
       log: app.log,
       arbiterAddress: config.ARBITER_ADDRESS,
+      email: config,
     })
   : () => {};
 

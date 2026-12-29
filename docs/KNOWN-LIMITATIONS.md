@@ -110,7 +110,10 @@ runs in QuickJS compiled to WebAssembly, which has no I/O at all, inside a
 separate process with an empty environment, Node's permission model and a
 30-second kill. Node 22 can't block network access for that process, so an
 escape from the interpreter would reach the network; run the API in a
-container without outbound network access in production (#11). Each
+container without outbound network access in production (#11), or set
+`EXECUTOR_MODE=container` so each verification runs in its own container with
+no network, a read-only file system, no capabilities and memory, CPU and
+process limits (#214, see `docs/deployment/executor.md`). Each
 submission can take up to 30 seconds of CPU, which only the assigned agent
 can trigger, within the API's rate limits.
 

@@ -6,6 +6,7 @@ const body = {
   title: "Weekly sales aggregate",
   description: "Sum and count sales amounts per region.",
   acceptanceCriteria: "Output matches a deterministic recomputation.",
+  category: "data",
   spec: SPEC,
   reward: { asset: "XLM", amount: "12.5" },
   deadlineLengthSeconds: 3 * 86_400,
@@ -22,6 +23,7 @@ describe("task templates (#92)", () => {
     expect(created.status).toBe(201);
     expect(created.body).toMatchObject({
       title: body.title,
+      category: "data",
       taskType: "csv-aggregate",
       deadlineLengthSeconds: 259200,
     });
@@ -30,6 +32,7 @@ describe("task templates (#92)", () => {
     expect((await call(h, "GET", `/templates/${id}`, me)).body.id).toBe(id);
     const updated = await call(h, "PATCH", `/templates/${id}`, me, { title: "Renamed template" });
     expect(updated.body.title).toBe("Renamed template");
+    expect(updated.body.category).toBe("data");
     expect(updated.body.reward).toEqual(body.reward);
     const instantiated = await call(h, "POST", `/templates/${id}/instantiate`, me, {});
     expect(instantiated.status).toBe(201);
@@ -60,6 +63,7 @@ describe("task templates (#92)", () => {
       { ...body, spec: { type: "csv-aggregate" } },
       { ...body, title: "Invalid {{bad-name}}" },
       { ...body, deadlineLengthSeconds: 60 },
+      { ...body, category: "x".repeat(51) },
     ]) {
       expect((await call(h, "POST", "/templates", me, bad)).status).toBe(400);
     }

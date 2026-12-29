@@ -1,3 +1,4 @@
+import { TASK_CATEGORIES } from "@agentflow/shared";
 import { useState } from "react";
 import { Link, useSearchParams } from "react-router";
 import { api, type Task } from "../api.ts";
@@ -14,6 +15,7 @@ export const MARKETPLACE_STATUSES = [
   "resolved",
 ] as const;
 export const MARKETPLACE_TYPES = ["csv-aggregate", "js-function"] as const;
+export const MARKETPLACE_CATEGORIES = TASK_CATEGORIES;
 
 const SORT_LABELS = {
   newest: "newest",
@@ -30,6 +32,7 @@ export interface MarketplaceFilters {
   sort?: string;
   status: string[];
   taskType: string;
+  category: string;
   minReward: string;
   maxReward: string;
 }
@@ -42,12 +45,14 @@ export function parseMarketplaceFilters(params: URLSearchParams): MarketplaceFil
     .map((v) => v.trim())
     .filter((v) => (MARKETPLACE_STATUSES as readonly string[]).includes(v));
   const taskType = params.get("taskType") ?? "";
+  const category = (params.get("category") ?? "").trim();
   const sort = params.get("sort") ?? "";
   return {
     q: params.get("q") ?? "",
     ...(sort !== "newest" && Object.hasOwn(SORT_LABELS, sort) ? { sort } : {}),
     status: status.length ? status : params.has("status") ? [] : ["open"],
     taskType: (MARKETPLACE_TYPES as readonly string[]).includes(taskType) ? taskType : "",
+    category,
     minReward: params.get("minReward") ?? "",
     maxReward: params.get("maxReward") ?? "",
   };
@@ -59,6 +64,7 @@ export function marketplaceQuery(f: MarketplaceFilters): URLSearchParams {
   if (f.status.length) for (const s of f.status) q.append("status", s);
   else q.set("status", "");
   if (f.taskType) q.set("taskType", f.taskType);
+  if (f.category) q.set("category", f.category);
   if (f.minReward) q.set("minReward", f.minReward);
   if (f.maxReward) q.set("maxReward", f.maxReward);
   if (f.sort) q.set("sort", f.sort);
@@ -198,6 +204,24 @@ export function Marketplace() {
           </select>
         </label>
         <label>
+          Category
+          <select
+            value={filters.category}
+            onChange={(e) => update({ ...filters, category: e.target.value })}
+          >
+            <option value="">any</option>
+            {MARKETPLACE_CATEGORIES.map((c) => (
+              <option key={c} value={c}>
+                {c}
+              </option>
+            ))}
+            {filters.category &&
+              !(MARKETPLACE_CATEGORIES as readonly string[]).includes(filters.category) && (
+                <option value={filters.category}>{filters.category}</option>
+              )}
+          </select>
+        </label>
+        <label>
           Minimum reward
           <input
             inputMode="decimal"
@@ -275,6 +299,10 @@ export function Marketplace() {
               <div>
                 <dt>Type</dt>
                 <dd>{t.taskType}</dd>
+              </div>
+              <div>
+                <dt>Category</dt>
+                <dd>{t.category}</dd>
               </div>
               {t.assignedAgent && (
                 <div>

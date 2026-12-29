@@ -31,7 +31,8 @@ Verify the deployed contract WASM matches the checked-in `deployments/testnet.js
 hash. The contract on `main` may be ahead of the deployed one: CI rebuilds the
 commit recorded as `sourceCommit`, not the current source. Before relying on a new
 contract feature, redeploy from `main` with `scripts/deploy-testnet.sh`, which records
-the new contract, hash and commit, then commit `deployments/testnet.json`:
+the new contract, hash and commit, then commit `deployments/testnet.json` (step by
+step: [Redeploy the testnet contract](testnet-redeploy.md)):
 
 ```bash
 cd contracts

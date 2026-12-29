@@ -13,10 +13,14 @@ import {
   createTaskInvitesRequest,
   createTaskRequest,
   createTeamRequest,
+  deadLetterQuery,
   disputeCaseSubmissionSchema,
   historyQuery,
   instantiateTaskTemplateRequest,
+  notificationEmailRequest,
+  notificationEmailVerifyRequest,
   notificationId,
+  notificationPreferenceRequest,
   notificationQuery,
   prepareChainOpRequest,
   registerAgentRequest,
@@ -40,7 +44,12 @@ import {
   updateTeamRequest,
   uuid,
 } from "@agentflow/shared";
-import { createChallenge, type Sep10Config, verifyChallenge } from "@agentflow/stellar";
+import {
+  createChallenge,
+  type Sep10AccountLoader,
+  type Sep10Config,
+  verifyChallengeWithAccountLookup,
+} from "@agentflow/stellar";
 import cors from "@fastify/cors";
 import helmet from "@fastify/helmet";
 import rateLimit from "@fastify/rate-limit";
@@ -118,6 +127,15 @@ import {
   syncTask,
 } from "./services/chain.ts";
 import {
+  getPreferences,
+  listDeadLetters,
+  removeEmailAddress,
+  retryDeadLetter,
+  setEmailAddress,
+  setPreference,
+  verifyEmailAddress,
+} from "./services/email.ts";
+import {
   createInvites,
   listInvites,
   requireTaskView,
@@ -144,6 +162,7 @@ import {
   recordRun,
   replyToAgentReview,
   startTask,
+  taskFacets,
   taskHistory,
   taskView,
   updateDraft,
@@ -187,6 +206,8 @@ export interface AppDeps {
   config: Config;
   db: Db;
   chain: ChainGateway;
+  /** Optional SEP-10 signer lookup; defaults to Horizon. */
+  sep10Accounts?: Sep10AccountLoader;
 }
 
 interface UserRateLimitBucket {
@@ -208,7 +229,7 @@ function parse<S extends z.ZodType>(schema: S, value: unknown): z.infer<S> {
 const idParams = z.object({ id: uuid });
 const applicationParams = z.object({ id: uuid, applicationId: uuid });
 
-export function buildApp({ config, db, chain }: AppDeps) {
+export function buildApp({ config, db, chain, sep10Accounts }: AppDeps) {
   const rateLimitsFor = (method: string, route: string) => {
     const endpoint = config.API_RATE_LIMITS.routes[`${method} ${route}`];
     return {
@@ -234,6 +255,8 @@ export function buildApp({ config, db, chain }: AppDeps) {
     homeDomain: config.SEP10_HOME_DOMAIN,
     webAuthDomain: config.SEP10_HOME_DOMAIN,
     networkPassphrase: config.STELLAR_NETWORK_PASSPHRASE,
+    horizonUrl: config.STELLAR_HORIZON_URL,
+    ...(sep10Accounts ? { loadAccount: sep10Accounts } : {}),
   };
 
   // Artifact uploads are raw bytes in the file's own content type, which can
@@ -342,7 +365,7 @@ export function buildApp({ config, db, chain }: AppDeps) {
   app.addHook("onRequest", async (req) => {
     const url = req.routeOptions.url ?? "";
     const authHeader = req.headers.authorization;
-    const isAdminRoute = url === "/admin/audit-logs";
+    const isAdminRoute = url.startsWith("/admin/");
     if (
       !isAdminRoute ||
       authHeader?.startsWith("Bearer afs_") ||
@@ -561,6 +584,18 @@ export function buildApp({ config, db, chain }: AppDeps) {
     requireAdmin(config, req);
     return listAuditLogs(db, parse(auditLogQuery, req.query));
   });
+  app.get("/admin/dead-letters", async (req) => {
+    requireAdmin(config, req);
+    return listDeadLetters(db, parse(deadLetterQuery, req.query).limit);
+  });
+  app.post("/admin/dead-letters/:channel/:id/retry", async (req) => {
+    requireAdmin(config, req);
+    const { channel, id } = parse(
+      z.object({ channel: z.enum(["email", "webhook"]), id: notificationId }),
+      req.params,
+    );
+    return retryDeadLetter(db, channel, id);
+  });
 
   // ----- Auth -----------------------------------------------------------------
 
@@ -576,12 +611,12 @@ export function buildApp({ config, db, chain }: AppDeps) {
     const { transaction } = parse(tokenRequest, req.body);
     let address: string;
     try {
-      address = verifyChallenge(sep10, transaction);
+      address = await verifyChallengeWithAccountLookup(sep10, transaction);
     } catch (e) {
       const previous = previousKeys(config);
       if (!previous) throw unauthorized(`challenge rejected: ${(e as Error).message}`);
       try {
-        address = verifyChallenge(
+        address = await verifyChallengeWithAccountLookup(
           { ...sep10, serverSecret: previous.SEP10_SERVER_SECRET },
           transaction,
         );
@@ -654,6 +689,19 @@ export function buildApp({ config, db, chain }: AppDeps) {
     return confirmAccountDeletion(db, config, who, code);
   });
 
+  app.get("/notifications/preferences", async (req) => getPreferences(db, config, user(req).id));
+  app.put("/notifications/preferences", async (req) =>
+    setPreference(db, user(req).id, parse(notificationPreferenceRequest, req.body)),
+  );
+  // Sends mail to an address nobody has confirmed yet, so keep it scarce.
+  const emailLimit = { config: { rateLimit: { max: 5, timeWindow: "1 hour" } } };
+  app.put("/notifications/email", emailLimit, async (req) =>
+    setEmailAddress(db, config, user(req).id, parse(notificationEmailRequest, req.body).address),
+  );
+  app.post("/notifications/email/verify", async (req) =>
+    verifyEmailAddress(db, user(req).id, parse(notificationEmailVerifyRequest, req.body).code),
+  );
+  app.delete("/notifications/email", async (req) => removeEmailAddress(db, user(req).id));
   app.get("/notifications", async (req) => {
     const who = user(req);
     const { cursor, limit } = parse(notificationQuery, req.query);
@@ -831,6 +879,10 @@ export function buildApp({ config, db, chain }: AppDeps) {
     listTasks(db, config, req.principal, parse(taskListQuery, req.query)),
   );
 
+  app.get("/tasks/facets", async (req) =>
+    taskFacets(db, config, req.principal, parse(taskListQuery, req.query)),
+  );
+
   app.get("/spending-caps", async (req) => listSpendingCaps(db, config, user(req)));
   app.get("/spending-caps/projection", async (req) => {
     const query = parse(
@@ -990,6 +1042,7 @@ export function buildApp({ config, db, chain }: AppDeps) {
       agent(req),
       parse(idParams, req.params).id,
       parse(submissionRequest, req.body),
+      config,
     );
     reply.status(201);
     return submission;

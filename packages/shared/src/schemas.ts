@@ -70,6 +70,20 @@ export const TASK_TYPES = [
 ] as const;
 export type TaskType = (typeof TASK_TYPES)[number];
 
+/** Suggested marketplace categories; task creators may also use their own. */
+export const TASK_CATEGORIES = [
+  "general",
+  "data",
+  "coding",
+  "research",
+  "writing",
+  "design",
+  "automation",
+  "other",
+] as const;
+export const DEFAULT_TASK_CATEGORY = "general";
+export const taskCategorySchema = z.string().trim().min(1).max(50);
+
 export const capabilitySchema = z.discriminatedUnion("taskType", [
   z.object({
     taskType: z.literal("csv-aggregate"),
@@ -121,6 +135,7 @@ const createTaskFields = z.object({
   title: z.string().trim().min(3).max(120),
   description: z.string().trim().min(1).max(4000),
   acceptanceCriteria: z.string().trim().min(1).max(4000),
+  category: taskCategorySchema.optional(),
   spec: taskSpecSchema,
   /**
    * js-function only: extra tests the platform runs at verification time
@@ -164,19 +179,19 @@ export const createTaskInvitesRequest = z.object({
     .refine((addrs) => new Set(addrs).size === addrs.length, "addresses must not repeat"),
 });
 
-export const createTaskRequest = createTaskFields.refine(
-  (req) => !req.hiddenTests?.length || req.spec.type === "js-function",
-  {
+export const createTaskRequest = createTaskFields
+  .extend({ category: taskCategorySchema.default(DEFAULT_TASK_CATEGORY) })
+  .refine((req) => !req.hiddenTests?.length || req.spec.type === "js-function", {
     message: "hiddenTests are only supported for js-function tasks",
     path: ["hiddenTests"],
-  },
-);
+  });
 export type CreateTaskRequest = z.infer<typeof createTaskRequest>;
 
 export const taskBasicsSchema = createTaskFields.pick({
   title: true,
   description: true,
   acceptanceCriteria: true,
+  category: true,
 });
 export const taskRewardDeadlineSchema = createTaskFields.pick({ reward: true, deadline: true });
 /** Visibility, invitations and team have their own routes. */
@@ -261,6 +276,7 @@ const taskTemplateFields = z.object({
   title: z.string().trim().min(3).max(120),
   description: z.string().trim().min(1).max(4000),
   acceptanceCriteria: z.string().trim().min(1).max(4000),
+  category: taskCategorySchema.optional(),
   spec: templateSpecSchema,
   reward: z.object({ asset: z.string().min(1).max(12), amount: templateRewardAmount }),
   deadlineLengthSeconds: z
@@ -282,7 +298,9 @@ function validateTemplateVariables(value: unknown, ctx: z.RefinementCtx) {
  * A reusable task template. Placeholders are stored in string fields and
  * resolved before the result is validated as a task-creation request.
  */
-export const taskTemplateRequest = taskTemplateFields.superRefine(validateTemplateVariables);
+export const taskTemplateRequest = taskTemplateFields
+  .extend({ category: taskCategorySchema.default(DEFAULT_TASK_CATEGORY) })
+  .superRefine(validateTemplateVariables);
 export type TaskTemplateRequest = z.infer<typeof taskTemplateRequest>;
 
 export const updateTaskTemplateRequest = taskTemplateFields
@@ -343,6 +361,20 @@ const sortFilter = z
   .transform((v) => (Array.isArray(v) ? v : v.split(",")).map((x) => x.trim()).filter(Boolean))
   .pipe(z.array(z.enum(TASK_SORTS)).min(1).max(TASK_SORTS.length));
 
+/** One category, a comma-separated list, or repeated `category` parameters. */
+const categoryFilter = z
+  .union([z.string(), z.array(z.string())])
+  .optional()
+  .transform((v) => {
+    const raw = v === undefined ? [] : Array.isArray(v) ? v : [v];
+    return raw
+      .flatMap((s) => s.split(","))
+      .map((s) => s.trim())
+      .filter(Boolean);
+  })
+  .pipe(z.array(taskCategorySchema).max(20))
+  .transform((v) => (v.length ? v : undefined));
+
 export const taskListQuery = z
   .object({
     q: z
@@ -354,6 +386,7 @@ export const taskListQuery = z
     sort: sortFilter.optional(),
     status: statusFilter.optional(),
     taskType: z.enum(TASK_TYPES).optional(),
+    category: categoryFilter,
     asset: z.string().max(12).optional(),
     minReward: decimalAmount.optional(),
     maxReward: decimalAmount.optional(),
@@ -584,6 +617,9 @@ export const createAgentKeyRequest = z
   })
   .strict();
 export const notificationTypes = [
+  "created",
+  "funded",
+  "deadline_extended",
   "application",
   "assignment",
   "submission",
@@ -604,6 +640,34 @@ export const notificationQuery = z.object({
   cursor: notificationId.optional(),
   limit: z.coerce.number().int().min(1).max(100).default(20),
 });
+export const notificationPreferenceRequest = z
+  .object({
+    type: z.enum(notificationTypes),
+    inApp: z.boolean().optional(),
+    email: z.boolean().optional(),
+  })
+  .strict()
+  .refine((p) => p.inApp !== undefined || p.email !== undefined, "set inApp, email or both");
+export const notificationEmailRequest = z
+  .object({ address: z.string().trim().max(254).pipe(z.email()) })
+  .strict();
+export const notificationEmailVerifyRequest = z
+  .object({ code: z.string().trim().min(1).max(32) })
+  .strict();
+export const deadLetterQuery = z.object({
+  limit: z.coerce.number().int().min(1).max(100).default(50),
+});
+export interface NotificationPreference {
+  type: NotificationType;
+  inApp: boolean;
+  email: boolean;
+}
+export interface NotificationPreferences {
+  preferences: NotificationPreference[];
+  /** False when this deployment has no email provider configured. */
+  emailAvailable: boolean;
+  email: { address: string; verified: boolean } | null;
+}
 export interface TaskNotification {
   id: string;
   taskId: string;
