@@ -24,6 +24,7 @@ import {
   signedTxRequest,
   spendingCapRequest,
   submissionRequest,
+  TASK_TYPES,
   taskMessageRequest,
   taskTemplateRequest,
   tokenRequest,
@@ -201,8 +202,8 @@ const routes: [string, string, string, Auth, z.ZodType?, QueryParam[]?][] = [
       },
       {
         name: "taskType",
-        description: "csv-aggregate, js-function or regex-extract",
-        schema: { type: "string", enum: ["csv-aggregate", "js-function", "regex-extract"] },
+        description: "csv-aggregate, js-function, regex-extract or json-schema-validate",
+        schema: { type: "string", enum: [...TASK_TYPES] },
       },
       {
         name: "category",
@@ -249,8 +250,8 @@ const routes: [string, string, string, Auth, z.ZodType?, QueryParam[]?][] = [
       },
       {
         name: "taskType",
-        description: "csv-aggregate, js-function or regex-extract",
-        schema: { type: "string", enum: ["csv-aggregate", "js-function", "regex-extract"] },
+        description: "csv-aggregate, js-function, regex-extract or json-schema-validate",
+        schema: { type: "string", enum: [...TASK_TYPES] },
       },
       {
         name: "category",

@@ -188,6 +188,9 @@ importers:
       '@jitl/quickjs-wasmfile-release-sync':
         specifier: 0.32.0
         version: 0.32.0
+      ajv:
+        specifier: 8.20.0
+        version: 8.20.0
       quickjs-emscripten-core:
         specifier: 0.32.0
         version: 0.32.0
