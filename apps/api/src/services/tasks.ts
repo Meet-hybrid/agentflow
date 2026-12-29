@@ -8,6 +8,7 @@ import {
   type HistoryQuery,
   hashJson,
   type JsFunctionSpec,
+  type JsonSchemaValidateSpec,
   jsHiddenTestsSchema,
   type NotificationType,
   OUTPUT_SCHEMAS,
@@ -24,6 +25,7 @@ import {
 } from "@agentflow/shared";
 import { runJsFunctionTestsInContainer } from "@agentflow/shared/js-function-container";
 import { runJsFunctionTestsIsolated } from "@agentflow/shared/js-function-runner";
+import { runJsonSchemaValidateIsolated } from "@agentflow/shared/json-schema-validate-runner";
 import { runRegexExtractIsolated } from "@agentflow/shared/regex-extract-runner";
 import { fromBaseUnits, toBaseUnits } from "@agentflow/stellar";
 import type { z } from "zod";
@@ -258,7 +260,13 @@ export async function createTask(
   }
   if (req.spec.type === "regex-extract") {
     // Isolated and time-limited: a client's pattern must never block the API.
-    const result = await runRegexExtractIsolated(req.spec, { timeoutMs: REGEX_TIMEOUT_MS });
+    const result = await runRegexExtractIsolated(req.spec, { timeoutMs: CREATE_CHECK_TIMEOUT_MS });
+    if ("error" in result) throw badRequest(`task input is not executable: ${result.error}`);
+  }
+  if (req.spec.type === "json-schema-validate") {
+    const result = await runJsonSchemaValidateIsolated(req.spec, {
+      timeoutMs: CREATE_CHECK_TIMEOUT_MS,
+    });
     if ("error" in result) throw badRequest(`task input is not executable: ${result.error}`);
   }
 
@@ -390,7 +398,15 @@ export async function updateDraft(
       }
     }
     if (value.spec.type === "regex-extract") {
-      const result = await runRegexExtractIsolated(value.spec, { timeoutMs: REGEX_TIMEOUT_MS });
+      const result = await runRegexExtractIsolated(value.spec, {
+        timeoutMs: CREATE_CHECK_TIMEOUT_MS,
+      });
+      if ("error" in result) throw badRequest(`task input is not executable: ${result.error}`);
+    }
+    if (value.spec.type === "json-schema-validate") {
+      const result = await runJsonSchemaValidateIsolated(value.spec, {
+        timeoutMs: CREATE_CHECK_TIMEOUT_MS,
+      });
       if ("error" in result) throw badRequest(`task input is not executable: ${result.error}`);
     }
     const specSha256 = await hashJson(value.spec);
@@ -1100,12 +1116,13 @@ async function withHiddenTestCounts<T extends { id: string }>(
 
 /** Hard limit for running a js-function submission's tests. */
 const VERIFY_TIMEOUT_MS = 30_000;
-/** Creating a task runs its pattern once; keep the request short. */
-const REGEX_TIMEOUT_MS = 5_000;
+/** Creating or editing a task runs its pattern or schema once; keep the request short. */
+const CREATE_CHECK_TIMEOUT_MS = 5_000;
 
 /**
  * Independent check of a submission, by task type:
  * - csv-aggregate: deterministic re-execution, compared by output hash;
+ * - regex-extract, json-schema-validate: the same, in an isolated process;
  * - js-function: the client's tests, run in an isolated interpreter.
  */
 /** Which sandbox runs untrusted submission code (#214). */
@@ -1158,11 +1175,13 @@ async function verify(
       hiddenCounts: { passed: hiddenReport.passed, total: hiddenReport.total },
     };
   }
-  if (task.task_type === "regex-extract") {
+  if (task.task_type === "regex-extract" || task.task_type === "json-schema-validate") {
     const started = Date.now();
-    const expected = await runRegexExtractIsolated(task.spec as RegexExtractSpec, {
-      timeoutMs: VERIFY_TIMEOUT_MS,
-    });
+    const limit = { timeoutMs: VERIFY_TIMEOUT_MS };
+    const expected =
+      task.task_type === "regex-extract"
+        ? await runRegexExtractIsolated(task.spec as RegexExtractSpec, limit)
+        : await runJsonSchemaValidateIsolated(task.spec as JsonSchemaValidateSpec, limit);
     if ("error" in expected) {
       return {
         method: "deterministic-recompute",
