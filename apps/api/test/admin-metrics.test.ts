@@ -1,10 +1,12 @@
 import { platformMetricsSchema } from "@agentflow/shared";
 import { Keypair } from "@stellar/stellar-sdk";
 import { afterAll, beforeAll, describe, expect, it } from "vitest";
+import { recordWorkerIteration } from "../src/worker.ts";
 import { call, type Harness, setup, signIn, taskBody, type Who } from "./helpers.ts";
 
+const ADMIN_KEY = "test-admin-key-0123456789";
+
 let h: Harness;
-let admin: Who;
 let agentKey: string;
 
 async function seedTask(
@@ -29,8 +31,7 @@ async function seedTask(
 }
 
 beforeAll(async () => {
-  h = await setup();
-  admin = await signIn(h, h.admin);
+  h = await setup({ adminApiKey: ADMIN_KEY });
   const client = await signIn(h);
 
   const operator = await signIn(h);
@@ -70,7 +71,7 @@ beforeAll(async () => {
          'draft', $6)`,
       [
         taskId,
-        h.admin.publicKey(),
+        client.kp.publicKey(),
         crypto.randomUUID(),
         status,
         txHash,
@@ -87,7 +88,7 @@ beforeAll(async () => {
   await h.db.query(
     "insert into indexer_state (key, cursor, ledger, updated_at) values ('escrow', 'cur-1', 123, now())",
   );
-  await h.db.query("insert into worker_state (id, last_iteration_at) values ('default', now())");
+  await recordWorkerIteration(h.db);
 });
 afterAll(() => h.close());
 
@@ -98,10 +99,11 @@ describe("admin platform metrics (#169)", () => {
     expect((await call(h, "GET", "/admin/metrics", user)).status).toBe(403);
     expect((await call(h, "GET", "/admin/metrics", agentKey)).status).toBe(403);
     expect((await call(h, "GET", "/admin/metrics", await signIn(h, h.arbiter))).status).toBe(403);
+    expect((await call(h, "GET", "/admin/metrics", "wrong-admin-key-0123456789")).status).toBe(401);
   });
 
   it("returns task, agent and worker counts and rates matching the schema", async () => {
-    const res = await call(h, "GET", "/admin/metrics", admin);
+    const res = await call(h, "GET", "/admin/metrics", ADMIN_KEY);
     expect(res.status).toBe(200);
     expect(() => platformMetricsSchema.parse(res.body)).not.toThrow();
 
@@ -152,10 +154,18 @@ describe("admin platform metrics (#169)", () => {
     await h.db.query(
       "update chain_ops set status = 'confirmed' where tx_hash = 'op-submitted-stale'",
     );
-    const res = await call(h, "GET", "/admin/metrics", admin);
+    const res = await call(h, "GET", "/admin/metrics", ADMIN_KEY);
     expect(res.status).toBe(200);
     expect(res.body.worker.staleSubmittedOps).toBe(0);
     expect(res.body.worker.healthy).toBe(true);
+  });
+
+  it("reports an unhealthy worker when its last pass is old, even if the indexer moved", async () => {
+    const old = new Date(Date.now() - 5 * 60_000);
+    await recordWorkerIteration(h.db, old);
+    const res = await call(h, "GET", "/admin/metrics", ADMIN_KEY);
+    expect(res.body.worker.lastIterationAt).toBe(old.toISOString());
+    expect(res.body.worker.healthy).toBe(false);
   });
 
   it("is documented in OpenAPI with a response schema", async () => {
@@ -166,7 +176,5 @@ describe("admin platform metrics (#169)", () => {
       "#/components/schemas/PlatformMetrics",
     );
     expect(doc.body.components.schemas.PlatformMetrics).toBeTruthy();
-    const me = await call(h, "GET", "/me", admin);
-    expect(me.body.user.isAdmin).toBe(true);
   });
 });

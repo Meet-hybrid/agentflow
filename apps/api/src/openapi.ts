@@ -17,6 +17,7 @@ import {
   notificationEmailVerifyRequest,
   notificationPreferenceRequest,
   notificationTypes,
+  platformMetricsSchema,
   prepareChainOpRequest,
   registerAgentRequest,
   runEventRequest,
@@ -38,7 +39,7 @@ import { z } from "zod";
 import { requiredScope } from "./auth.ts";
 import type { Config } from "./config.ts";
 
-type Auth = "none" | "user" | "agent" | "any" | "admin";
+type Auth = "none" | "user" | "agent" | "any";
 interface QueryParam {
   name: string;
   description: string;
@@ -112,8 +113,8 @@ const routes: [string, string, string, Auth, z.ZodType?, QueryParam[]?][] = [
   [
     "get",
     "/admin/metrics",
-    "Platform health metrics: task, agent and worker counts and rates (admin only)",
-    "admin",
+    "Platform health metrics: task, agent and worker counts and rates (admin key required)",
+    "none",
   ],
   [
     "post",

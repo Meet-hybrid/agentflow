@@ -126,7 +126,6 @@ import {
   submitSigned,
   syncTask,
 } from "./services/chain.ts";
-import { platformMetrics } from "./services/metrics.ts";
 import {
   getPreferences,
   listDeadLetters,
@@ -145,6 +144,7 @@ import {
   updateTaskPrivacy,
 } from "./services/invites.ts";
 import { metrics, withSpan } from "./services/metrics.ts";
+import { platformMetrics } from "./services/platformMetrics.ts";
 import { previousKeys } from "./services/secretsManager.ts";
 import {
   agentReputation,
@@ -482,13 +482,6 @@ export function buildApp({ config, db, chain, sep10Accounts }: AppDeps) {
     if (!req.principal) throw unauthorized();
     return req.principal;
   };
-  const admin = (req: FastifyRequest): UserPrincipal => {
-    const who = req.principal;
-    if (!who) throw unauthorized();
-    const adminAddress = config.ADMIN_ADDRESS ?? config.ARBITER_ADDRESS;
-    if (who.kind !== "user" || who.address !== adminAddress) throw forbidden("admin only");
-    return who;
-  };
 
   app.setErrorHandler(
     (err: Error & { statusCode?: number; code?: string }, req, reply: FastifyReply) => {
@@ -588,6 +581,10 @@ export function buildApp({ config, db, chain, sep10Accounts }: AppDeps) {
     return metrics.renderPrometheus();
   });
 
+  app.get("/admin/metrics", async (req) => {
+    requireAdmin(config, req);
+    return platformMetrics(db);
+  });
   app.get("/admin/audit-logs", async (req) => {
     requireAdmin(config, req);
     return listAuditLogs(db, parse(auditLogQuery, req.query));
@@ -674,12 +671,7 @@ export function buildApp({ config, db, chain, sep10Accounts }: AppDeps) {
     );
     return {
       kind: "user",
-      user: {
-        id: who.id,
-        address: who.address,
-        isArbiter: who.address === config.ARBITER_ADDRESS,
-        isAdmin: who.address === (config.ADMIN_ADDRESS ?? config.ARBITER_ADDRESS),
-      },
+      user: { id: who.id, address: who.address, isArbiter: who.address === config.ARBITER_ADDRESS },
       agents: rows,
     };
   });
