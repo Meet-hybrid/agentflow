@@ -1,4 +1,8 @@
 import type {
+  AccountDeletionBlocker,
+  AccountDeletionConfirmResult,
+  AccountDeletionRequestResult,
+  AccountExport,
   Artifact,
   DisputeCaseSubmission,
   DisputeCaseView,
@@ -12,6 +16,10 @@ import type {
 } from "@agentflow/shared";
 
 export type {
+  AccountDeletionBlocker,
+  AccountDeletionConfirmResult,
+  AccountDeletionRequestResult,
+  AccountExport,
   Artifact,
   DisputeCaseSubmission,
   DisputeCaseView,
@@ -76,7 +84,9 @@ export interface Task {
   onchainId: string;
   title: string;
   description: string;
+  searchSnippet?: string;
   acceptanceCriteria: string;
+  category: string;
   taskType: string;
   spec?: TaskSpec;
   /** js-function hidden tests; the API only returns these to the client. */
@@ -127,6 +137,28 @@ export interface AppConfig {
   assets: { code: string; contractId: string; decimals: number }[];
   artifacts: ArtifactLimits;
   sponsorshipEnabled: boolean;
+}
+
+export interface SpendingCapEntry {
+  asset: string;
+  period: "daily" | "weekly" | "total";
+  cap: string | null;
+  usage: string;
+  remaining: string | null;
+}
+
+export interface SpendingProjection {
+  asset: string;
+  amount: string;
+  allowed: boolean;
+  periods: {
+    period: SpendingCapEntry["period"];
+    cap: string | null;
+    usage: string;
+    projected: string;
+    remaining: string | null;
+    allowed: boolean;
+  }[];
 }
 
 // ----- Artifacts --------------------------------------------------------------
@@ -264,10 +296,12 @@ export interface TaskTemplate {
   title: string;
   description: string;
   acceptanceCriteria: string;
+  category: string;
   taskType: string;
   spec: TaskSpec;
   reward: { asset: string; amount: string };
   deadlineLengthSeconds: number;
+  variables: string[];
   createdAt: string;
   updatedAt: string;
 }
@@ -472,6 +506,8 @@ export interface SubmissionRevision {
     hiddenTestsPassed?: boolean;
     failures?: { test: number; error?: string; actual?: unknown; expected?: unknown }[];
   };
+  /** Only in the client's view: how many hidden tests passed. */
+  hiddenTestCounts?: { passed: number; total: number };
   created_at: string;
 }
 
@@ -571,4 +607,16 @@ export function listTeamTasks(teamId: string): Promise<Task[]> {
 
 export function listTeamAgents(teamId: string): Promise<TeamAgent[]> {
   return api<TeamAgent[]>("GET", `/teams/${teamId}/agents`);
+}
+
+export function exportAccount(): Promise<AccountExport> {
+  return api<AccountExport>("GET", "/me/export");
+}
+
+export function requestAccountDeletion(): Promise<AccountDeletionRequestResult> {
+  return api<AccountDeletionRequestResult>("POST", "/me/delete-request", {});
+}
+
+export function confirmAccountDeletion(code: string): Promise<AccountDeletionConfirmResult> {
+  return api<AccountDeletionConfirmResult>("POST", "/me/delete-confirm", { code });
 }
