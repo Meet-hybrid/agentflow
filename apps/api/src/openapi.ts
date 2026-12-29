@@ -17,12 +17,14 @@ import {
   notificationEmailVerifyRequest,
   notificationPreferenceRequest,
   notificationTypes,
+  platformMetricsSchema,
   prepareChainOpRequest,
   registerAgentRequest,
   runEventRequest,
   signedTxRequest,
   spendingCapRequest,
   submissionRequest,
+  TASK_TYPES,
   taskMessageRequest,
   taskTemplateRequest,
   tokenRequest,
@@ -110,6 +112,12 @@ const routes: [string, string, string, Auth, z.ZodType?, QueryParam[]?][] = [
   ["get", "/health", "Database and worker health metrics", "none"],
   ["get", "/config", "Network, escrow contract, arbiter and supported assets", "none"],
   [
+    "get",
+    "/admin/metrics",
+    "Platform health metrics: task, agent and worker counts and rates (admin key required)",
+    "none",
+  ],
+  [
     "post",
     "/auth/challenge",
     "Get a SEP-10 challenge transaction to sign",
@@ -194,8 +202,8 @@ const routes: [string, string, string, Auth, z.ZodType?, QueryParam[]?][] = [
       },
       {
         name: "taskType",
-        description: "csv-aggregate, js-function or regex-extract",
-        schema: { type: "string", enum: ["csv-aggregate", "js-function", "regex-extract"] },
+        description: "csv-aggregate, js-function, regex-extract or json-schema-validate",
+        schema: { type: "string", enum: [...TASK_TYPES] },
       },
       {
         name: "category",
@@ -242,8 +250,8 @@ const routes: [string, string, string, Auth, z.ZodType?, QueryParam[]?][] = [
       },
       {
         name: "taskType",
-        description: "csv-aggregate, js-function or regex-extract",
-        schema: { type: "string", enum: ["csv-aggregate", "js-function", "regex-extract"] },
+        description: "csv-aggregate, js-function, regex-extract or json-schema-validate",
+        schema: { type: "string", enum: [...TASK_TYPES] },
       },
       {
         name: "category",
@@ -817,6 +825,22 @@ export function openApiDocument(
       },
     },
   };
+  const metricsPath = paths["/admin/metrics"] as Record<string, Record<string, unknown>>;
+  metricsPath.get = {
+    ...metricsPath.get,
+    responses: {
+      "200": {
+        description: "Platform task, agent and worker health metrics",
+        content: {
+          "application/json": { schema: { $ref: "#/components/schemas/PlatformMetrics" } },
+        },
+      },
+      default: {
+        description: "Error",
+        content: { "application/json": { schema: { $ref: "#/components/schemas/Error" } } },
+      },
+    },
+  };
   return {
     openapi: "3.1.0",
     info: { title: "AgentFlow API", version: "0.1.0" },
@@ -832,6 +856,7 @@ export function openApiDocument(
       },
       schemas: {
         Artifact: z.toJSONSchema(artifactSchema),
+        PlatformMetrics: z.toJSONSchema(platformMetricsSchema),
         Error: {
           type: "object",
           properties: {

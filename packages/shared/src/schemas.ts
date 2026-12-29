@@ -16,6 +16,10 @@ import {
   MAX_JS_SPEC_BYTES,
   MAX_JS_TESTS,
 } from "./js-function.ts";
+import {
+  jsonSchemaValidateOutputSchema,
+  jsonSchemaValidateSpecSchema,
+} from "./json-schema-validate.ts";
 import { TASK_STATUSES } from "./lifecycle.ts";
 import {
   REGEX_EXTRACT,
@@ -58,7 +62,12 @@ export const tokenRequest = z.object({ transaction: z.string().min(1).max(10_000
 
 // ----- Agents -----------------------------------------------------------------
 
-export const TASK_TYPES = ["csv-aggregate", "js-function", "regex-extract"] as const;
+export const TASK_TYPES = [
+  "csv-aggregate",
+  "js-function",
+  "regex-extract",
+  "json-schema-validate",
+] as const;
 export type TaskType = (typeof TASK_TYPES)[number];
 
 /** Suggested marketplace categories; task creators may also use their own. */
@@ -82,6 +91,7 @@ export const capabilitySchema = z.discriminatedUnion("taskType", [
   }),
   z.object({ taskType: z.literal("js-function") }),
   z.object({ taskType: z.literal("regex-extract") }),
+  z.object({ taskType: z.literal("json-schema-validate") }),
 ]);
 
 /** A task's input, by task type. */
@@ -89,6 +99,7 @@ export const taskSpecSchema = z.discriminatedUnion("type", [
   csvAggregateSpecSchema,
   jsFunctionSpecSchema,
   regexExtractSpecSchema,
+  jsonSchemaValidateSpecSchema,
 ]);
 export type TaskSpec = z.infer<typeof taskSpecSchema>;
 
@@ -103,6 +114,7 @@ export const OUTPUT_SCHEMAS = {
   "csv-aggregate": csvAggregateSubmissionOutput,
   "js-function": jsFunctionOutputSchema,
   "regex-extract": regexExtractOutputSchema,
+  "json-schema-validate": jsonSchemaValidateOutputSchema,
 } as const;
 
 export const registerAgentRequest = z.object({
@@ -541,6 +553,50 @@ export const CHAIN_OP_STATUSES = [
   "expired",
 ] as const;
 export type ChainOpStatus = (typeof CHAIN_OP_STATUSES)[number];
+
+// ----- Admin metrics ----------------------------------------------------------
+
+/** Platform health metrics returned by GET /admin/metrics (#169). */
+export const platformMetricsSchema = z.object({
+  generatedAt: z.iso.datetime(),
+  tasks: z.object({
+    total: z.number().int().nonnegative(),
+    byStatus: z.record(z.enum(TASK_STATUSES), z.number().int().nonnegative()),
+    byType: z.record(z.enum(TASK_TYPES), z.number().int().nonnegative()),
+    active: z.number().int().nonnegative(),
+    completionRate: z.number().min(0).max(1),
+    disputeRate: z.number().min(0).max(1),
+  }),
+  agents: z.object({
+    total: z.number().int().nonnegative(),
+    active: z.number().int().nonnegative(),
+    suspended: z.number().int().nonnegative(),
+    assignedTasks: z.number().int().nonnegative(),
+    completedTasks: z.number().int().nonnegative(),
+    completionRate: z.number().min(0).max(1),
+  }),
+  worker: z.object({
+    chainOps: z.object({
+      total: z.number().int().nonnegative(),
+      prepared: z.number().int().nonnegative(),
+      submitted: z.number().int().nonnegative(),
+      confirmed: z.number().int().nonnegative(),
+      failed: z.number().int().nonnegative(),
+      expired: z.number().int().nonnegative(),
+      superseded: z.number().int().nonnegative(),
+    }),
+    staleSubmittedOps: z.number().int().nonnegative(),
+    confirmationRate: z.number().min(0).max(1),
+    lastIterationAt: z.iso.datetime().nullable(),
+    indexer: z.object({
+      cursor: z.string().nullable(),
+      ledger: z.number().int().nullable(),
+      updatedAt: z.iso.datetime().nullable(),
+    }),
+    healthy: z.boolean(),
+  }),
+});
+export type PlatformMetrics = z.infer<typeof platformMetricsSchema>;
 
 // ----- Errors -----------------------------------------------------------------
 

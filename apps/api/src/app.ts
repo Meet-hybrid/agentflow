@@ -145,6 +145,7 @@ import {
   updateTaskPrivacy,
 } from "./services/invites.ts";
 import { metrics, withSpan } from "./services/metrics.ts";
+import { platformMetrics } from "./services/platformMetrics.ts";
 import { previousKeys } from "./services/secretsManager.ts";
 import {
   agentReputation,
@@ -623,6 +624,10 @@ export function buildApp({ config, db, chain, sep10Accounts }: AppDeps) {
     return metrics.renderPrometheus();
   });
 
+  app.get("/admin/metrics", async (req) => {
+    requireAdmin(config, req);
+    return platformMetrics(db);
+  });
   app.get("/admin/audit-logs", async (req) => {
     requireAdmin(config, req);
     return listAuditLogs(db, parse(auditLogQuery, req.query));
