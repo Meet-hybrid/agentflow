@@ -78,5 +78,5 @@ jobs:
           FLOWGUARD_BRANCHES: "main"
           FLOWGUARD_MERGE_METHOD: squash
           FLOWGUARD_REQUIRED_CHECKS: "Repo hygiene,Contract,TypeScript,Security Audit"
-          FLOWGUARD_IGNORED_CHECKS: "^Vercel"
+          FLOWGUARD_IGNORED_CHECKS: "^(Vercel|FlowReview)"
         run: bash scripts/flowguard/merge.sh

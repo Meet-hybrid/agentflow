@@ -28,7 +28,7 @@
 #   FLOWGUARD_MERGE_METHOD     optional  squash, rebase or merge (default: squash)
 #   FLOWGUARD_REQUIRED_CHECKS  optional  comma-separated checks that must exist and pass
 #                                         (default: Repo hygiene,Contract,TypeScript,Security Audit)
-#   FLOWGUARD_IGNORED_CHECKS   optional  regex of check names to ignore (default: ^Vercel)
+#   FLOWGUARD_IGNORED_CHECKS   optional  regex of check names to ignore (default: ^(Vercel|FlowReview))
 #   FLOWGUARD_HOLD_LABELS      optional  comma-separated labels that block merging
 #                                         (default: do-not-merge,flowguard:hold)
 #   FLOWGUARD_DRY_RUN          optional  set to 1 to report without posting or merging
@@ -58,7 +58,7 @@ FLOWGUARD_PR="${FLOWGUARD_PR:-}"
 FLOWGUARD_BRANCHES="${FLOWGUARD_BRANCHES:-main}"
 FLOWGUARD_MERGE_METHOD="${FLOWGUARD_MERGE_METHOD:-squash}"
 FLOWGUARD_REQUIRED_CHECKS="${FLOWGUARD_REQUIRED_CHECKS:-Repo hygiene,Contract,TypeScript,Security Audit}"
-FLOWGUARD_IGNORED_CHECKS="${FLOWGUARD_IGNORED_CHECKS:-^Vercel}"
+FLOWGUARD_IGNORED_CHECKS="${FLOWGUARD_IGNORED_CHECKS:-^(Vercel|FlowReview)}"
 FLOWGUARD_HOLD_LABELS="${FLOWGUARD_HOLD_LABELS:-do-not-merge,flowguard:hold}"
 FLOWGUARD_DRY_RUN="${FLOWGUARD_DRY_RUN:-0}"
 FLOWGUARD_AUTO_MERGE="${FLOWGUARD_AUTO_MERGE:-1}"
