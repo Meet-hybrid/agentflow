@@ -14,6 +14,9 @@ import {
   OUTPUT_SCHEMAS,
   type RegexExtractSpec,
   type Role,
+  type rubricReviewRequest,
+  rubricReviewSpecSchema,
+  rubricScoresSchema,
   runCsvAggregate,
   submissionDigest,
   type submissionRequest,
@@ -1110,7 +1113,9 @@ const CREATE_CHECK_TIMEOUT_MS = 5_000;
  * Independent check of a submission, by task type:
  * - csv-aggregate: deterministic re-execution, compared by output hash;
  * - regex-extract, json-schema-validate: the same, in an isolated process;
- * - js-function: the client's tests, run in an isolated interpreter.
+ * - js-function: the client's tests, run in an isolated interpreter;
+ * - python, rubric-review: only the output format, already checked against
+ *   OUTPUT_SCHEMAS. The client or reviewers judge the content.
  */
 /** Which sandbox runs untrusted submission code (#214). */
 export type ExecutorConfig = Partial<Pick<Config, "EXECUTOR_IMAGE" | "EXECUTOR_CLI">> &
@@ -1136,6 +1141,9 @@ async function verify(
   outputSha256: string,
   executor: ExecutorConfig,
 ) {
+  if (task.task_type === "python" || task.task_type === "rubric-review") {
+    return { method: "output-schema", matches: true, outputSha256 };
+  }
   if (task.task_type === "js-function") {
     const spec = task.spec as JsFunctionSpec;
     const code = (output as { code: string }).code;
@@ -1447,6 +1455,104 @@ function reviewView(row: Record<string, unknown>) {
   };
 }
 
+export async function createRubricReview(
+  db: Db,
+  config: Config,
+  reviewer: UserPrincipal,
+  taskId: string,
+  req: z.infer<typeof rubricReviewRequest>,
+) {
+  return withTx(db, async (tx) => {
+    const task = await lockTask(tx, taskId);
+    if (task.task_type !== "rubric-review") throw notFound("rubric review");
+    if (task.client_id === reviewer.id) throw forbidden("the task client cannot score the rubric");
+    if (task.assigned_agent_operator_id === reviewer.id) {
+      throw forbidden("the agent operator cannot score its own task");
+    }
+    if (task.is_private && !(await canViewPrivateTask(tx, config, task, reviewer))) {
+      throw notFound("task");
+    }
+    if (task.status !== "under_review") {
+      throw conflict("INVALID_STATE", "rubric reviews require a submission under review");
+    }
+
+    const rubric = rubricReviewSpecSchema.safeParse(task.spec);
+    if (!rubric.success) throw badRequest("stored rubric is invalid");
+    const scores = rubricScoresSchema.safeParse(req.scores);
+    if (!scores.success) {
+      throw badRequest(
+        "scores do not match the rubric format",
+        scores.error.issues.map((issue) => ({
+          path: issue.path.join("."),
+          message: issue.message,
+        })),
+      );
+    }
+    const expected = new Set(rubric.data.criteria.map((criterion) => criterion.id));
+    const submitted = new Set(scores.data.map((score) => score.criterionId));
+    if (expected.size !== submitted.size || [...expected].some((id) => !submitted.has(id))) {
+      throw badRequest("scores must include every rubric criterion exactly once");
+    }
+
+    const { rows: submissions } = await tx.query<{ id: string }>(
+      `select id from submissions
+       where id=$1 and task_id=$2 and status='submitted'
+       for update`,
+      [req.submissionId, taskId],
+    );
+    if (!submissions[0]) throw notFound("submission");
+
+    try {
+      await tx.query(
+        `insert into rubric_reviews (task_id, submission_id, reviewer_id, scores)
+         values ($1,$2,$3,$4)`,
+        [taskId, req.submissionId, reviewer.id, JSON.stringify(scores.data)],
+      );
+    } catch (error) {
+      if (isUniqueViolation(error, "rubric_reviews_submission_reviewer_key")) {
+        throw conflict("DUPLICATE_RUBRIC_REVIEW", "you have already scored this submission");
+      }
+      throw error;
+    }
+
+    const { rows: aggregate } = await tx.query<{
+      final_score: string;
+      review_count: number;
+    }>(
+      `select round(avg((score.value ->> 'score')::numeric), 2)::text as final_score,
+              count(distinct review.reviewer_id)::int as review_count
+       from rubric_reviews review
+       cross join lateral jsonb_array_elements(review.scores) as score(value)
+       where review.submission_id=$1`,
+      [req.submissionId],
+    );
+    const finalScore = aggregate[0]?.final_score;
+    const reviewCount = aggregate[0]?.review_count;
+    if (finalScore === undefined || reviewCount === undefined) {
+      throw new Error("rubric review aggregate returned no result");
+    }
+    await tx.query(
+      `update submissions set rubric_final_score=$2, rubric_review_count=$3 where id=$1`,
+      [req.submissionId, finalScore, reviewCount],
+    );
+    await recordEvent(tx, {
+      taskId,
+      actor: { type: "user", id: reviewer.id },
+      action: "rubric_review_submitted",
+      // No score here: task events are visible to reviewers who have not scored yet.
+      detail: { submissionId: req.submissionId, reviewCount },
+    });
+    return {
+      taskId,
+      submissionId: req.submissionId,
+      reviewerId: reviewer.id,
+      scores: scores.data,
+      finalScore: Number(finalScore),
+      reviewCount,
+    };
+  });
+}
+
 // ----- History ----------------------------------------------------------------
 
 /** One ordered page of a history list, read one row past the limit to see if more follow. */
@@ -1507,7 +1613,7 @@ export async function taskHistory(
   if (!(await canViewPrivateTask(db, config, task, who))) throw notFound("task");
   const role = who ? roleOn(config, task, who) : null;
   const byTime = { column: "created_at", type: "time", cast: "timestamptz" } as const;
-  const [events, ops, submissions, reviews, disputes, runs] = await Promise.all([
+  const [events, ops, submissions, reviews, rubricReviews, disputes, runs] = await Promise.all([
     historyPage(
       db,
       {
@@ -1540,7 +1646,7 @@ export async function taskHistory(
       {
         name: "submissions",
         columns:
-          "id, agent_id, attempt, revision, run_id::text as run_id, status, output, evidence, output_sha256, digest, verification, created_at",
+          "id, agent_id, attempt, revision, run_id::text as run_id, status, output, evidence, output_sha256, digest, verification, created_at, rubric_final_score, rubric_review_count",
         from: "submissions where task_id=$1",
         key: { column: "revision", type: "integer", cast: "integer" },
         idType: "uuid",
@@ -1561,6 +1667,19 @@ export async function taskHistory(
       taskId,
       q.limit,
       q.reviewsCursor,
+    ),
+    historyPage(
+      db,
+      {
+        name: "rubricReviews",
+        columns: "id, submission_id, reviewer_id, scores, created_at",
+        from: "rubric_reviews where task_id=$1",
+        key: byTime,
+        idType: "uuid",
+      },
+      taskId,
+      q.limit,
+      q.rubricReviewsCursor,
     ),
     historyPage(
       db,
@@ -1590,13 +1709,26 @@ export async function taskHistory(
       q.agentRunsCursor,
     ),
   ]);
-  const canSeeOutput = role !== null;
+  const canSeeOutput =
+    role !== null ||
+    (who?.kind === "user" &&
+      who.id !== task.client_id &&
+      task.task_type === "rubric-review" &&
+      task.status === "under_review");
+  const canSeeRubricScores = role !== null || task.status !== "under_review";
   const isClient = role === "client";
   const scrub = <T>(rows: T[]): T[] => (isClient ? rows : rows.map(redactHiddenTests));
   const latestRevision = task.latest_revision ?? undefined;
+  // Reviewers must not see the running score before the review is over.
+  const submissionRows =
+    task.task_type === "rubric-review" && canSeeRubricScores
+      ? submissions.rows
+      : submissions.rows.map(
+          ({ rubric_final_score: _score, rubric_review_count: _count, ...row }) => row,
+        );
   const visibleSubmissions = canSeeOutput
-    ? submissions.rows
-    : submissions.rows
+    ? submissionRows
+    : submissionRows
         .filter((s) => s.revision === latestRevision && s.status !== "rejected")
         .map((s) => ({ ...s, output: undefined }));
   return {
@@ -1608,6 +1740,7 @@ export async function taskHistory(
       ? await withHiddenTestCounts(db, visibleSubmissions)
       : scrub(visibleSubmissions),
     reviews: scrub(reviews.rows),
+    rubricReviews: canSeeRubricScores ? rubricReviews.rows : [],
     disputes: scrub(disputes.rows),
     agentRuns: scrub(runs.rows),
     nextCursors: {
@@ -1615,6 +1748,7 @@ export async function taskHistory(
       chainOps: ops.nextCursor,
       submissions: submissions.nextCursor,
       reviews: reviews.nextCursor,
+      rubricReviews: rubricReviews.nextCursor,
       disputes: disputes.nextCursor,
       agentRuns: runs.nextCursor,
     },
