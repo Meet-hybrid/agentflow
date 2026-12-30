@@ -965,11 +965,7 @@ export const accountDeletionConfirmRequest = z.object({
 export type AccountDeletionConfirmRequest = z.infer<typeof accountDeletionConfirmRequest>;
 
 export type AccountDeletionBlockerType =
-  | "active_agent"
-  | "open_task"
-  | "pending_chain_op"
-  | "open_dispute"
-  | "unpaid_reward";
+  "active_agent" | "open_task" | "pending_chain_op" | "open_dispute" | "unpaid_reward";
 
 export interface AccountDeletionBlocker {
   type: AccountDeletionBlockerType;
