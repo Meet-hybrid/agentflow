@@ -35,6 +35,7 @@ const ALL_TABLES = [
   "notification_preferences",
   "notifications",
   "reviews",
+  "rubric_reviews",
   "schema_migrations",
   "sessions",
   "spending_caps",

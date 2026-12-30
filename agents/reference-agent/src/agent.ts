@@ -98,7 +98,7 @@ interface Submission {
   id: string;
   digest: string;
   status: string;
-  verification: { matches: boolean };
+  verification: { matches: boolean; method?: string };
 }
 interface State {
   abandoning?: Record<string, boolean>;
@@ -536,10 +536,9 @@ export class ReferenceAgent {
     await this.submit(task, submission);
   }
 
-  private async abandon(task: Task) {
+  private async abandon(task: Task, message = "abandoned the task after execution failures") {
     const op = await this.chainOp(task, { action: "abandon" }, "abandon");
-    if (op?.status === "confirmed")
-      await this.run(task.id, "declined", "abandoned the task after execution failures");
+    if (op?.status === "confirmed") await this.run(task.id, "declined", message);
   }
 
   private async submit(task: Task, submission: Submission) {
@@ -558,13 +557,17 @@ export class ReferenceAgent {
 
   private async onRejected(task: Task) {
     const history = await this.api.get<{
-      submissions: { status: string; verification: { matches: boolean } }[];
+      submissions: { status: string; verification: { matches: boolean; method?: string } }[];
       reviews: { decision: string; reason: string }[];
     }>(`/tasks/${task.id}/history`);
     const last = history.submissions.filter((s) => s.status === "rejected").at(-1);
     const reason = history.reviews.filter((r) => r.decision === "rejected").at(-1)?.reason ?? "";
     this.log({ level: "info", event: "rejected", taskId: task.id, reason });
-    if (last?.verification.matches && !this.state.disputed[task.id]) {
+    if (
+      last?.verification.matches &&
+      last.verification.method !== "output-schema" &&
+      !this.state.disputed[task.id]
+    ) {
       // Output the platform verified: resubmitting the same result is
       // pointless, so ask the arbiter instead.
       const op = await this.chainOp(
@@ -583,7 +586,13 @@ export class ReferenceAgent {
       }
       return;
     }
-    if (!this.state.disputed[task.id]) await this.execute(task);
+    if (this.state.disputed[task.id]) return;
+    if (last?.verification.matches) {
+      // Only the format was checked, so there is no proof to dispute with, and
+      // running the same task again would not address the client's reason.
+      return this.abandon(task, "abandoned the task after the client rejected the output");
+    }
+    await this.execute(task);
   }
 
   private async maybeClaim(task: Task) {

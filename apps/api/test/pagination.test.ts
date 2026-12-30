@@ -90,7 +90,7 @@ describe("history cursors (#12)", () => {
     const full = await call(h, "GET", path, client);
     expect(full.body.events.length).toBeGreaterThanOrEqual(4);
     expect(full.body.disputes).toHaveLength(3);
-    expect(Object.values(full.body.nextCursors)).toEqual([null, null, null, null, null, null]);
+    expect(Object.values(full.body.nextCursors)).toEqual(Array(7).fill(null));
 
     for (const list of ["events", "disputes"] as const) {
       const seen: unknown[] = [];
