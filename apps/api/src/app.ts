@@ -1324,6 +1324,7 @@ export function buildApp({ config, db, chain, sep10Accounts }: AppDeps) {
   app.post("/tasks/:id/rubric-reviews", async (req, reply) => {
     const review = await createRubricReview(
       db,
+      config,
       user(req),
       parse(idParams, req.params).id,
       parse(rubricReviewRequest, req.body),

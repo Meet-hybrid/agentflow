@@ -19,6 +19,7 @@ import {
   jsonSchemaValidateExecutor,
   jsonSchemaValidateExecutorFor,
 } from "./json-schema-validate.ts";
+import { pythonExecutor } from "./python.ts";
 
 export interface Evaluation {
   accept: boolean;
@@ -196,6 +197,7 @@ export function createExecutors(opts: CreateExecutorsOptions = {}): Record<strin
       Object.keys(jsonSchemaSandbox).length > 0
         ? jsonSchemaValidateExecutorFor(jsonSchemaSandbox)
         : jsonSchemaValidateExecutor,
+    [pythonExecutor.taskType]: pythonExecutor,
   };
   if (opts.writer) {
     const js = jsFunctionExecutor({

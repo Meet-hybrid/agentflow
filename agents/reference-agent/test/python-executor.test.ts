@@ -1,5 +1,12 @@
 import { describe, expect, it } from "vitest";
+import { createExecutors } from "../src/executors/index.ts";
 import { pythonExecutor } from "../src/executors/python.ts";
+
+describe("Python executor registration", () => {
+  it("is registered by createExecutors", () => {
+    expect(createExecutors().python).toBe(pythonExecutor);
+  });
+});
 
 describe.runIf(process.platform === "linux")("Python executor sandbox", () => {
   it("runs safe code and captures stdout and stderr", async () => {

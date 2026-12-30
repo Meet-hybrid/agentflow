@@ -46,10 +46,10 @@ export function runPythonSandboxed(
     "/proc",
     "--dev",
     "/dev",
-    "--tmpfs",
-    "/tmp",
     "--size",
     "16777216",
+    "--tmpfs",
+    "/tmp",
     "--chdir",
     "/tmp",
     "--remount-ro",
@@ -139,11 +139,15 @@ export function runPythonSandboxed(
           return;
         }
         if (code === 127 && /^(prlimit|bwrap):/.test(stderrText)) {
-          reject(new SandboxError("crashed", `Python sandbox failed to start: ${stderrText.trim()}`));
+          reject(
+            new SandboxError("crashed", `Python sandbox failed to start: ${stderrText.trim()}`),
+          );
           return;
         }
         if (code !== 0 && stderrText.startsWith("bwrap:")) {
-          reject(new SandboxError("crashed", `Python sandbox failed to start: ${stderrText.trim()}`));
+          reject(
+            new SandboxError("crashed", `Python sandbox failed to start: ${stderrText.trim()}`),
+          );
           return;
         }
         resolve({

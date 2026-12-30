@@ -340,6 +340,10 @@ describe("worker health", () => {
 describe("full task-to-payment workflow", () => {
   it("collects one score per reviewer and stores the arithmetic mean", async () => {
     const client = await signIn(h);
+    const firstReviewer = await signIn(h);
+    const secondReviewer = await signIn(h);
+    const outsider = await signIn(h);
+    const agent = await registerAgent(undefined, "rubric-review");
     const created = await call(
       h,
       "POST",
@@ -349,6 +353,12 @@ describe("full task-to-payment workflow", () => {
         spec: RUBRIC_SPEC,
         title: "Review a proposal",
         acceptanceCriteria: "Provide a concise response that addresses both rubric criteria.",
+        isPrivate: true,
+        invitedAddresses: [
+          agent.payout.publicKey(),
+          firstReviewer.kp.publicKey(),
+          secondReviewer.kp.publicKey(),
+        ],
       }),
     );
     expect(created.status).toBe(201);
@@ -356,7 +366,6 @@ describe("full task-to-payment workflow", () => {
     await chainOp(h, id, client, { action: "fund" });
     await worker();
 
-    const agent = await registerAgent(undefined, "rubric-review");
     const application = await call(h, "POST", `/tasks/${id}/applications`, agent.key, {
       message: "I can complete this proposal review",
     });
@@ -387,9 +396,8 @@ describe("full task-to-payment workflow", () => {
     });
     expect(submitted.status).toBe(200);
     await worker();
-    expect((await call(h, "GET", `/tasks/${id}`)).body.status).toBe("under_review");
+    expect((await call(h, "GET", `/tasks/${id}`, firstReviewer)).body.status).toBe("under_review");
 
-    const firstReviewer = await signIn(h);
     const firstScores = [
       { criterionId: "accuracy", score: 5 },
       { criterionId: "clarity", score: 4 },
@@ -402,6 +410,22 @@ describe("full task-to-payment workflow", () => {
     expect(first.body.finalScore).toBe(4.5);
     expect(first.body.reviewCount).toBe(1);
 
+    expect(
+      (
+        await call(h, "POST", `/tasks/${id}/rubric-reviews`, outsider, {
+          submissionId: submission.body.id,
+          scores: firstScores,
+        })
+      ).status,
+    ).toBe(404);
+    expect(
+      (
+        await call(h, "POST", `/tasks/${id}/rubric-reviews`, agent.operator, {
+          submissionId: submission.body.id,
+          scores: firstScores,
+        })
+      ).status,
+    ).toBe(403);
     expect(
       (
         await call(h, "POST", `/tasks/${id}/rubric-reviews`, firstReviewer, {
@@ -427,7 +451,6 @@ describe("full task-to-payment workflow", () => {
       ).status,
     ).toBe(403);
 
-    const secondReviewer = await signIn(h);
     const second = await call(h, "POST", `/tasks/${id}/rubric-reviews`, secondReviewer, {
       submissionId: submission.body.id,
       scores: [

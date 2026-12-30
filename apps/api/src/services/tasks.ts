@@ -14,6 +14,9 @@ import {
   OUTPUT_SCHEMAS,
   type RegexExtractSpec,
   type Role,
+  type rubricReviewRequest,
+  rubricReviewSpecSchema,
+  rubricScoresSchema,
   runCsvAggregate,
   submissionDigest,
   type submissionRequest,
@@ -1449,6 +1452,7 @@ function reviewView(row: Record<string, unknown>) {
 
 export async function createRubricReview(
   db: Db,
+  config: Config,
   reviewer: UserPrincipal,
   taskId: string,
   req: z.infer<typeof rubricReviewRequest>,
@@ -1457,6 +1461,12 @@ export async function createRubricReview(
     const task = await lockTask(tx, taskId);
     if (task.task_type !== "rubric-review") throw notFound("rubric review");
     if (task.client_id === reviewer.id) throw forbidden("the task client cannot score the rubric");
+    if (task.assigned_agent_operator_id === reviewer.id) {
+      throw forbidden("the agent operator cannot score its own task");
+    }
+    if (task.is_private && !(await canViewPrivateTask(tx, config, task, reviewer))) {
+      throw notFound("task");
+    }
     if (task.status !== "under_review") {
       throw conflict("INVALID_STATE", "rubric reviews require a submission under review");
     }
@@ -1597,7 +1607,7 @@ export async function taskHistory(
   if (!(await canViewPrivateTask(db, config, task, who))) throw notFound("task");
   const role = who ? roleOn(config, task, who) : null;
   const byTime = { column: "created_at", type: "time", cast: "timestamptz" } as const;
-  const [events, ops, submissions, reviews, disputes, runs] = await Promise.all([
+  const [events, ops, submissions, reviews, rubricReviews, disputes, runs] = await Promise.all([
     historyPage(
       db,
       {
@@ -1651,6 +1661,19 @@ export async function taskHistory(
       taskId,
       q.limit,
       q.reviewsCursor,
+    ),
+    historyPage(
+      db,
+      {
+        name: "rubricReviews",
+        columns: "id, submission_id, reviewer_id, scores, created_at",
+        from: "rubric_reviews where task_id=$1",
+        key: byTime,
+        idType: "uuid",
+      },
+      taskId,
+      q.limit,
+      q.rubricReviewsCursor,
     ),
     historyPage(
       db,
@@ -1712,6 +1735,7 @@ export async function taskHistory(
       chainOps: ops.nextCursor,
       submissions: submissions.nextCursor,
       reviews: reviews.nextCursor,
+      rubricReviews: rubricReviews.nextCursor,
       disputes: disputes.nextCursor,
       agentRuns: runs.nextCursor,
     },

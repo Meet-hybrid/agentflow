@@ -10,10 +10,14 @@ export const rubricReviewSpecSchema = z.object({
   type: z.literal("rubric-review"),
   version: z.literal(1),
   prompt: z.string().trim().min(1).max(4000),
-  criteria: z.array(rubricCriterionSchema).min(1).max(10).refine(
-    (criteria) => new Set(criteria.map((criterion) => criterion.id)).size === criteria.length,
-    "criterion ids must be unique",
-  ),
+  criteria: z
+    .array(rubricCriterionSchema)
+    .min(1)
+    .max(10)
+    .refine(
+      (criteria) => new Set(criteria.map((criterion) => criterion.id)).size === criteria.length,
+      "criterion ids must be unique",
+    ),
 });
 
 export const rubricReviewOutputSchema = z.object({
