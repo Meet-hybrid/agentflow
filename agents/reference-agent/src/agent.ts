@@ -536,10 +536,9 @@ export class ReferenceAgent {
     await this.submit(task, submission);
   }
 
-  private async abandon(task: Task) {
+  private async abandon(task: Task, message = "abandoned the task after execution failures") {
     const op = await this.chainOp(task, { action: "abandon" }, "abandon");
-    if (op?.status === "confirmed")
-      await this.run(task.id, "declined", "abandoned the task after execution failures");
+    if (op?.status === "confirmed") await this.run(task.id, "declined", message);
   }
 
   private async submit(task: Task, submission: Submission) {
@@ -587,7 +586,13 @@ export class ReferenceAgent {
       }
       return;
     }
-    if (!this.state.disputed[task.id]) await this.execute(task);
+    if (this.state.disputed[task.id]) return;
+    if (last?.verification.matches) {
+      // Only the format was checked, so there is no proof to dispute with, and
+      // running the same task again would not address the client's reason.
+      return this.abandon(task, "abandoned the task after the client rejected the output");
+    }
+    await this.execute(task);
   }
 
   private async maybeClaim(task: Task) {

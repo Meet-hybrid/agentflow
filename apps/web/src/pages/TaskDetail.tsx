@@ -991,6 +991,8 @@ export function verificationText(
     const why = first?.error ?? (first ? `test ${first.test} returned a different value` : "");
     return `Passes ${v.passed ?? 0} of ${v.total ?? 0} public tests${why ? ` (${why})` : ""}.${hidden}`;
   }
+  if (v.method === "output-schema")
+    return "Output has the required format; its content was not checked by the platform.";
   return v.matches
     ? "Verified: matches an independent deterministic recomputation."
     : `Does not match recomputation${v.error ? ` (${v.error})` : ""}.`;
@@ -1244,6 +1246,14 @@ export function Submissions({ history }: { history: History }) {
             </p>
             {s.output && "code" in s.output ? (
               <pre className="mono scroll">{s.output.code}</pre>
+            ) : s.output && "response" in s.output ? (
+              <p className="prewrap">{s.output.response}</p>
+            ) : s.output && "stdout" in s.output ? (
+              <>
+                <p className="muted small">Exit code {s.output.exitCode}</p>
+                <pre className="mono scroll">{s.output.stdout}</pre>
+                {s.output.stderr && <pre className="mono scroll">{s.output.stderr}</pre>}
+              </>
             ) : s.output ? (
               <ResultTable columns={s.output.columns} rows={s.output.rows.slice(0, 50)} />
             ) : (

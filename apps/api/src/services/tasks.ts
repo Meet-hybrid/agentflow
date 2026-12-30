@@ -1113,7 +1113,9 @@ const CREATE_CHECK_TIMEOUT_MS = 5_000;
  * Independent check of a submission, by task type:
  * - csv-aggregate: deterministic re-execution, compared by output hash;
  * - regex-extract, json-schema-validate: the same, in an isolated process;
- * - js-function: the client's tests, run in an isolated interpreter.
+ * - js-function: the client's tests, run in an isolated interpreter;
+ * - python, rubric-review: only the output format, already checked against
+ *   OUTPUT_SCHEMAS. The client or reviewers judge the content.
  */
 /** Which sandbox runs untrusted submission code (#214). */
 export type ExecutorConfig = Partial<Pick<Config, "EXECUTOR_IMAGE" | "EXECUTOR_CLI">> &
@@ -1139,6 +1141,9 @@ async function verify(
   outputSha256: string,
   executor: ExecutorConfig,
 ) {
+  if (task.task_type === "python" || task.task_type === "rubric-review") {
+    return { method: "output-schema", matches: true, outputSha256 };
+  }
   if (task.task_type === "js-function") {
     const spec = task.spec as JsFunctionSpec;
     const code = (output as { code: string }).code;
@@ -1534,7 +1539,8 @@ export async function createRubricReview(
       taskId,
       actor: { type: "user", id: reviewer.id },
       action: "rubric_review_submitted",
-      detail: { submissionId: req.submissionId, finalScore, reviewCount },
+      // No score here: task events are visible to reviewers who have not scored yet.
+      detail: { submissionId: req.submissionId, reviewCount },
     });
     return {
       taskId,
@@ -1640,7 +1646,7 @@ export async function taskHistory(
       {
         name: "submissions",
         columns:
-          "id, agent_id, attempt, revision, run_id::text as run_id, status, output, evidence, output_sha256, digest, verification, created_at",
+          "id, agent_id, attempt, revision, run_id::text as run_id, status, output, evidence, output_sha256, digest, verification, created_at, rubric_final_score, rubric_review_count",
         from: "submissions where task_id=$1",
         key: { column: "revision", type: "integer", cast: "integer" },
         idType: "uuid",
@@ -1713,9 +1719,16 @@ export async function taskHistory(
   const isClient = role === "client";
   const scrub = <T>(rows: T[]): T[] => (isClient ? rows : rows.map(redactHiddenTests));
   const latestRevision = task.latest_revision ?? undefined;
+  // Reviewers must not see the running score before the review is over.
+  const submissionRows =
+    task.task_type === "rubric-review" && canSeeRubricScores
+      ? submissions.rows
+      : submissions.rows.map(
+          ({ rubric_final_score: _score, rubric_review_count: _count, ...row }) => row,
+        );
   const visibleSubmissions = canSeeOutput
-    ? submissions.rows
-    : submissions.rows
+    ? submissionRows
+    : submissionRows
         .filter((s) => s.revision === latestRevision && s.status !== "rejected")
         .map((s) => ({ ...s, output: undefined }));
   return {

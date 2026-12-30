@@ -390,6 +390,7 @@ describe("full task-to-payment workflow", () => {
       },
     });
     expect(submission.status).toBe(201);
+    expect(submission.body.verification).toMatchObject({ method: "output-schema", matches: true });
     const submitted = await chainOp(h, id, agentWho(agent), {
       action: "submit",
       submissionId: submission.body.id,
@@ -466,6 +467,7 @@ describe("full task-to-payment workflow", () => {
     expect(history.body.submissions[0].output).toEqual(output);
     expect(history.body.submissions[0].rubric_final_score).toBeUndefined();
     expect(history.body.rubricReviews).toEqual([]);
+    expect(JSON.stringify(history.body.events)).not.toContain("finalScore");
     const clientHistory = await call(h, "GET", `/tasks/${id}/history`, client);
     expect(clientHistory.body.submissions[0].rubric_final_score).toBe("3.50");
     expect(clientHistory.body.submissions[0].rubric_review_count).toBe(2);
