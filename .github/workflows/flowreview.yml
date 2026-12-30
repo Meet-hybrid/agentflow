@@ -1,10 +1,9 @@
 name: FlowReview
 
 # FlowReview posts one advisory review comment per pull request after CI
-# finishes: where a maintainer should look closely (build scripts, dependency
-# and automation changes, removed authorization checks, upgrade paths, panics,
-# missing tests) plus an optional AI summary. It never approves, never merges
-# and never bypasses human review. See docs/FLOWREVIEW.md.
+# finishes: whether the code does what the linked issues ask for, and where a
+# maintainer should look closely. It never approves, never merges and never
+# bypasses human review. See docs/FLOWREVIEW.md.
 #
 # Like FlowBot it runs on `workflow_run`, so it works for fork pull requests
 # with base-repository permissions while never checking out or executing
@@ -38,11 +37,13 @@ jobs:
       github.event_name == 'workflow_dispatch'
       || github.event.workflow_run.event == 'pull_request'
     runs-on: ubuntu-latest
-    timeout-minutes: 10
+    timeout-minutes: 30
     permissions:
       contents: read # read repository files and fetch the PR as git objects
       actions: read # read the CI workflow run
+      issues: read # read the issues the pull request would close
       pull-requests: write # create/update the single review comment
+      statuses: write # publish the informational requirement status
     steps:
       # Check out the DEFAULT BRANCH only. This workflow can read the
       # ANTHROPIC_API_KEY secret, so it must never check out the PR head.
@@ -53,12 +54,21 @@ jobs:
           fetch-depth: 0
           persist-credentials: false
 
+      # Exact versions and hashes, so a compromised release cannot reach the key.
+      - name: Install the Claude SDK
+        run: |
+          python3 -m venv "$RUNNER_TEMP/review-venv"
+          "$RUNNER_TEMP/review-venv/bin/pip" install --quiet --require-hashes --only-binary :all: \
+            -r scripts/flowreview/requirements.txt
+
       - name: Review pull request
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
           FLOWREVIEW_REPO: ${{ github.repository }}
           FLOWREVIEW_RUN_ID: ${{ github.event.workflow_run.id || inputs.run_id }}
           FLOWREVIEW_LOGIN: "github-actions[bot]"
-          # Optional: without this secret FlowReview posts the rules-only review.
+          REVIEW_MAINTAINERS: "Meet-hybrid FavorMax"
+          REVIEW_PYTHON: ${{ runner.temp }}/review-venv/bin/python
+          # Without a working key the comment says the requirements were not checked.
           ANTHROPIC_API_KEY: ${{ secrets.ANTHROPIC_API_KEY }}
         run: bash scripts/flowreview/review.sh

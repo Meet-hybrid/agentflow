@@ -9,13 +9,7 @@ import { useSession } from "./session.tsx";
 import { signXdr } from "./wallet.ts";
 
 export type Step =
-  | "idle"
-  | "preparing"
-  | "signing"
-  | "submitting"
-  | "confirming"
-  | "confirmed"
-  | "failed";
+  "idle" | "preparing" | "signing" | "submitting" | "confirming" | "confirmed" | "failed";
 
 export interface PendingChainOpRecord {
   id: string;

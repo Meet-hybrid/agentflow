@@ -1,5 +1,5 @@
 import { spawnSync } from "node:child_process";
-import { describe, expect, it } from "vitest";
+import { describe, expect, it, vi } from "vitest";
 import type { JsFunctionSpec } from "../src/index.ts";
 import {
   containerName,
@@ -120,6 +120,10 @@ const cli = process.env.AGENTFLOW_EXECUTOR_CLI ?? "docker";
 const available =
   Boolean(image) &&
   spawnSync(cli, ["image", "inspect", image ?? ""], { stdio: "ignore" }).status === 0;
+
+// The first container start on a cold CI runner can take longer than vitest's
+// default 5 s. Allow a little more than the 20 s limit each run is given.
+if (available) vi.setConfig({ testTimeout: 30_000 });
 
 describe.skipIf(!available)("container executor with hostile code (#214)", () => {
   const run = (code: string, timeoutMs = 20_000) =>
