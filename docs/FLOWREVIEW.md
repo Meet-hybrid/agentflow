@@ -47,7 +47,8 @@ tests.
 `requirements.py` takes each bullet under **Scope** and **Acceptance criteria**
 of every issue the merge would close, and asks Claude to find it in the code.
 Claude can search and read the whole repository as it would be after the merge,
-so it can tell code that is used from code that is only there.
+so it can tell code that is used from code that is only there. Items an issue
+lists as out of scope, non-goals or optional are not counted.
 
 **It never sees the pull request's title, description, commit messages or the
 author's comments.** Only the issue, maintainers' review requests, and the code

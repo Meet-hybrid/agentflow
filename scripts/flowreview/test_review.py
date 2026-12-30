@@ -83,6 +83,14 @@ class Requirements(RepoCase):
              ("7-3", "acceptance", "Emits an event.")],
         )
 
+    def test_out_of_scope_and_optional_items_are_not_requirements(self):
+        body = (
+            "## Scope\nAdd rubrics.\n\nOut of scope:\n- Generation.\n\nIn scope:\n- Scores.\n- Agent support (optional).\n\n"
+            "Out of scope:\n- Multi-round review.\n\n### Non-goals\n- Speed.\n\n## Acceptance criteria\n- Mean is stored.\n"
+        )
+        found = req.parse_requirements({**ISSUE, "body": body})
+        self.assertEqual([r["text"] for r in found], ["Scores.", "Mean is stored."])
+
     def test_issue_without_sections_is_still_checked(self):
         found = req.parse_requirements({**ISSUE, "body": "please add refunds"})
         self.assertEqual(len(found), 1)

@@ -180,10 +180,15 @@ class NotChecked(Exception):
 # ---------------------------------------------------------------------------
 SECTION = re.compile(r"acceptance|scope|requirement|deliverable", re.I)
 BOILERPLATE = re.compile(r"^(crate or area|files?|out of scope|area)\s*:", re.I)
+EXCLUDED = re.compile(r"^\W*(out[ -]of[ -]scope|not in scope|non-goals?)\b", re.I)
+OPTIONAL = re.compile(r"\(optional\)\W*$", re.I)
 
 
 def parse_requirements(issue):
-    """The issue's scope and acceptance bullets, each with a stable id."""
+    """The issue's scope and acceptance bullets, each with a stable id.
+
+    Items the issue calls out of scope or optional are not requirements.
+    """
     sections, current = [], None
     for line in issue["body"].replace("\r", "").split("\n"):
         if heading := re.match(r"^#{1,6}\s+(.*)", line):
@@ -193,19 +198,27 @@ def parse_requirements(issue):
             current["lines"].append(line)
     found = []
     for section in sections:
-        if not SECTION.search(section["title"]) or re.search(r"out of scope", section["title"], re.I):
+        if not SECTION.search(section["title"]) or EXCLUDED.match(section["title"]):
             continue
-        bullets = []
+        bullets, wanted, excluded = [], [], False
         for line in section["lines"]:
+            is_bullet = re.match(r"^\s*(?:[-*+]|\d+[.)])\s", line)
+            if EXCLUDED.match(line) and not is_bullet:
+                excluded = True  # "Out of scope:" and the list under it
+            elif not is_bullet and line.rstrip(" *_").endswith(":"):
+                excluded = False  # another label, such as "In scope:"
+            if excluded:
+                continue
+            wanted.append(line)
             if match := re.match(r"^\s{0,3}(?:[-*+]|\d+[.)])\s+(?:\[[ xX]\]\s*)?(.+)", line):
                 bullets.append(match.group(1).strip())
             elif bullets and re.match(r"^\s{2,}\S", line):
                 bullets[-1] += " " + line.strip()
         if not bullets:
-            text = " ".join(" ".join(section["lines"]).split())
+            text = " ".join(" ".join(wanted).split())
             bullets = [text] if text else []
         kind = "acceptance" if re.search("acceptance", section["title"], re.I) else "scope"
-        found += [(kind, b) for b in bullets if not BOILERPLATE.match(b)]
+        found += [(kind, b) for b in bullets if not (BOILERPLATE.match(b) or OPTIONAL.search(b))]
     if not found:
         found = [("issue", f"Everything the issue asks for: {issue['title']}")]
     return [
