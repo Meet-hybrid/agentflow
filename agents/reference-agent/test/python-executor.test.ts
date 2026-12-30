@@ -61,6 +61,29 @@ describe.runIf(process.platform === "linux")("Python executor sandbox", () => {
     ).rejects.toMatchObject({ kind: "timeout" });
   });
 
+  it("limits how many processes the code can start", async () => {
+    const result = await pythonExecutor.execute(
+      {
+        type: "python",
+        version: 1,
+        code: [
+          "import os, time",
+          "try:",
+          "    for _ in range(64):",
+          "        if os.fork() == 0:",
+          "            time.sleep(10)",
+          "            os._exit(0)",
+          "    print('not limited')",
+          "except OSError:",
+          "    print('processes limited')",
+        ].join("\n"),
+      },
+      { timeoutMs: 5_000 },
+    );
+
+    expect(result.output).toEqual({ stdout: "processes limited\n", stderr: "", exitCode: 0 });
+  });
+
   it("enforces the memory limit", async () => {
     const result = await pythonExecutor.execute(
       {

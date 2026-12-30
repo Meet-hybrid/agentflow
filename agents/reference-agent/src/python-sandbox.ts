@@ -55,6 +55,11 @@ export function runPythonSandboxed(
     "--remount-ro",
     "/",
     "--",
+    // Set inside the sandbox's own user namespace. Outside it, the limit counts
+    // every process the user already runs, and Bubblewrap could not start.
+    "/usr/bin/prlimit",
+    "--nproc=16",
+    "--",
     "/usr/bin/python3",
     "-I",
     "-S",
@@ -70,7 +75,6 @@ export function runPythonSandboxed(
         `--as=${MEMORY_LIMIT_BYTES}`,
         `--cpu=${cpuSeconds}`,
         "--fsize=1048576",
-        "--nproc=16",
         "--nofile=64",
         "--",
         "bwrap",
