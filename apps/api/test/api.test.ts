@@ -1012,20 +1012,16 @@ describe("idempotency and races", () => {
     const resolvedEventsBefore = h.chain.emitted.filter(
       (event) => event.taskId === onchainId,
     ).length;
-    const prepared = await releaseTogether([
-      () =>
-        call(h, "POST", `/tasks/${t.id}/chain-ops`, arbiter, {
-          action: "resolve",
-          payeeBps: 4000,
-          reason: "Decision A",
-        }),
-      () =>
-        call(h, "POST", `/tasks/${t.id}/chain-ops`, arbiter, {
-          action: "resolve",
-          payeeBps: 6500,
-          reason: "Decision B",
-        }),
-    ]);
+    const decisions = [
+      { payeeBps: 4000, reason: "Decision A" },
+      { payeeBps: 6500, reason: "Decision B" },
+    ];
+    const prepared = await releaseTogether(
+      decisions.map(
+        (decision) => () =>
+          call(h, "POST", `/tasks/${t.id}/chain-ops`, arbiter, { action: "resolve", ...decision }),
+      ),
+    );
     expect(prepared.map((result) => result.status)).toEqual([201, 201]);
     expect(prepared[0]?.body.id).not.toBe(prepared[1]?.body.id);
 
@@ -1041,7 +1037,7 @@ describe("idempotency and races", () => {
     await worker();
 
     const winnerIndex = submitted.findIndex((result) => result.status === 200);
-    const winner = prepared[winnerIndex]?.body;
+    const winner = decisions[winnerIndex];
     const savedOps = await h.db.query<{ status: string }>(
       "select status from chain_ops where id=any($1::uuid[])",
       [prepared.map((op) => op.body.id)],
@@ -1056,8 +1052,8 @@ describe("idempotency and races", () => {
     expect(savedDisputes.rows).toEqual([
       {
         status: "resolved",
-        payee_bps: winner?.params.payeeBps,
-        resolution_reason: winner?.params.reason,
+        payee_bps: winner?.payeeBps,
+        resolution_reason: winner?.reason,
       },
     ]);
     expect((await call(h, "GET", `/tasks/${t.id}`, t.client)).body.status).toBe("resolved");

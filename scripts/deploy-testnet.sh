@@ -1,25 +1,38 @@
 #!/usr/bin/env bash
 # Deploys the AgentFlow escrow contract to Stellar TESTNET.
 #
-# The deployer and arbiter secrets are fetched from AWS Secrets Manager, then
-# imported into the Stellar CLI's OS secure store for signing. The SEP-10 key
-# remains in AWS and is never written to a local file. Accounts are funded by
-# Friendbot. Writes deployments/testnet.json and prints non-secret config.
+# The deployer and arbiter keys are created with `stellar keys generate
+# --secure-store`, so they live in the OS keyring and only the Stellar CLI signs
+# with them. The SEP-10 key (signs auth challenges, holds no funds) must be
+# readable by the API, so it is written to ~/.config/agentflow/sep10.secret
+# with mode 600, outside the repository. Accounts are funded by Friendbot.
+# Writes deployments/testnet.json and prints the API configuration to use.
+#
+# With SECRETS_PROVIDER=aws-secrets-manager, the deployer and arbiter keys come
+# from AWS Secrets Manager instead and are imported into the OS keyring, and the
+# SEP-10 key stays in AWS.
 #
 # Usage: bash scripts/deploy-testnet.sh            (REVIEW_WINDOW defaults to 600s)
 #        WITH_USDC=1 bash scripts/deploy-testnet.sh  (also allow Circle's testnet USDC)
 set -euo pipefail
 
-for tool in aws stellar node sha256sum git; do
+for tool in stellar node sha256sum git; do
   command -v "$tool" >/dev/null || { echo "missing required tool: $tool" >&2; exit 2; }
 done
 
 ROOT="$(cd "$(dirname "$0")/.." && pwd)"
 cd "$ROOT"
-if [ "${SECRETS_PROVIDER:-}" != "aws-secrets-manager" ]; then
-  echo "set SECRETS_PROVIDER=aws-secrets-manager before deploying" >&2
-  exit 2
-fi
+SECRETS_PROVIDER="${SECRETS_PROVIDER:-}"
+case "$SECRETS_PROVIDER" in
+  "" | environment) ;;
+  aws-secrets-manager)
+    command -v aws >/dev/null || { echo "missing required tool: aws" >&2; exit 2; }
+    ;;
+  *)
+    echo "deploy-testnet.sh does not support SECRETS_PROVIDER=$SECRETS_PROVIDER" >&2
+    exit 2
+    ;;
+esac
 NETWORK=testnet
 REVIEW_WINDOW="${REVIEW_WINDOW:-600}"
 WITH_USDC="${WITH_USDC:-0}"
@@ -40,6 +53,13 @@ USDC_ISSUER="${USDC_ISSUER:-GBBD47IF6LWK7P7MDEVSCWR7DPUWV3NY3DTQEVFL4NAT4AQH3ZLL
 # rebuilds SOURCE_COMMIT with this version and compares the hash).
 export RUSTUP_TOOLCHAIN="${RUSTUP_TOOLCHAIN:-1.96.0}"
 
+ensure_key() {
+  if ! stellar keys address "$1" >/dev/null 2>&1; then
+    stellar keys generate "$1" --secure-store >/dev/null
+  fi
+  stellar keys address "$1"
+}
+
 load_key() {
   local alias="$1" name="$2" id_var="AWS_SECRET_ID_$2" secret_id secret
   secret_id="${!id_var:-}"
@@ -48,7 +68,7 @@ load_key() {
     exit 2
   fi
   if stellar keys address "$alias" >/dev/null 2>&1; then
-    echo "Stellar secure-store alias already exists: $alias; remove it before importing the AWS key" >&2
+    echo "Stellar secure-store alias already exists: $alias; unset SECRETS_PROVIDER to deploy with it" >&2
     exit 2
   fi
   if ! secret="$(aws secretsmanager get-secret-value --secret-id "$secret_id" \
@@ -70,8 +90,22 @@ load_key() {
   stellar keys address "$alias"
 }
 
-DEPLOYER=$(load_key agentflow-deployer DEPLOYER_SECRET)
-ARBITER=$(load_key agentflow-arbiter ARBITER_SECRET)
+if [ "$SECRETS_PROVIDER" = "aws-secrets-manager" ]; then
+  DEPLOYER=$(load_key agentflow-deployer DEPLOYER_SECRET)
+  ARBITER=$(load_key agentflow-arbiter ARBITER_SECRET)
+  SEP10_ENV="SECRETS_PROVIDER=aws-secrets-manager
+AWS_SECRET_ID_SEP10_SERVER_SECRET=<configured secret id>"
+else
+  DEPLOYER=$(ensure_key agentflow-deployer)
+  ARBITER=$(ensure_key agentflow-arbiter)
+  SEP10_FILE="${SEP10_FILE:-$HOME/.config/agentflow/sep10.secret}"
+  if [ ! -f "$SEP10_FILE" ]; then
+    mkdir -p "$(dirname "$SEP10_FILE")" && chmod 700 "$(dirname "$SEP10_FILE")"
+    (umask 077 && cd packages/stellar && node -e \
+      'import("@stellar/stellar-sdk").then(s => process.stdout.write(s.Keypair.random().secret()))' > "$SEP10_FILE")
+  fi
+  SEP10_ENV="SEP10_SERVER_SECRET_FILE=$SEP10_FILE"
+fi
 echo "deployer: $DEPLOYER"
 echo "arbiter:  $ARBITER"
 
@@ -124,6 +158,5 @@ Add to .env:
 ESCROW_CONTRACT_ID=$CONTRACT
 ARBITER_ADDRESS=$ARBITER
 ASSETS=[$ASSETS_JSON]
-SECRETS_PROVIDER=aws-secrets-manager
-AWS_SECRET_ID_SEP10_SERVER_SECRET=<configured secret id>
+$SEP10_ENV
 ENV

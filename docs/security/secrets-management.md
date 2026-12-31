@@ -3,8 +3,9 @@
 Production API startup requires `NODE_ENV=production` and an explicit
 `SECRETS_PROVIDER` (`aws-secrets-manager` or `vault`). A missing provider or
 required secret stops startup; production never falls back to a key in the
-environment or a local file. Local development may use environment variables,
-but secret values must not be committed.
+environment or a local file. Local development may use environment variables or
+a chmod-600 `SEP10_SERVER_SECRET_FILE` outside the repository, but secret values
+must not be committed.
 
 ## AWS Secrets Manager
 
@@ -31,9 +32,10 @@ the repository, image, deployment manifest, logs, or command history.
 The API, reference agent, and deploy script read AWS values directly and fail
 closed when a required ID is missing or AWS cannot return its value. The
 reference agent ignores environment and file-based credentials when the AWS
-provider is selected. The deploy script imports deployer and arbiter keys into
-the Stellar CLI OS secure store only for signing; it does not create private
-key files. Keep that secure store protected and remove imported aliases from
+provider is selected. With this provider, the deploy script imports deployer and
+arbiter keys into the Stellar CLI OS secure store only for signing; it does not
+create private key files. Without it, the script uses the keys already in that
+store. Keep that secure store protected and remove imported aliases from
 operator machines when no longer needed.
 
 ## Vault

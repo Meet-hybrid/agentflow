@@ -1,3 +1,7 @@
+import * as fs from "node:fs";
+import { chmodSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
 import {
   Account,
   Address,
@@ -17,9 +21,15 @@ import {
   type EscrowCall,
   encodeArgs,
   inspectEscrowTx,
+  resolveSecret,
   verifyChallenge,
   verifySigned,
 } from "../src/index.ts";
+
+vi.mock("node:fs", async (original) => {
+  const actual = await original<typeof fs>();
+  return { ...actual, statSync: vi.fn(actual.statSync) };
+});
 
 const network = Networks.TESTNET;
 const user = Keypair.random();
@@ -220,4 +230,32 @@ it("rejects an unrelated extra signature", () => {
 });
 it.each(["", "garbage", source.slice(1)])("rejects malformed account %#", (account) => {
   expect(() => createChallenge(config, account)).toThrow();
+});
+it("prefers environment and handles absent secrets", () => {
+  expect(resolveSecret("KEY", { KEY: "value", KEY_FILE: "missing" })).toBe("value");
+  expect(resolveSecret("KEY", {})).toBeUndefined();
+});
+it("loads a trimmed private file and rejects unsafe modes", () => {
+  const dir = mkdtempSync(join(tmpdir(), "af-secret-"));
+  try {
+    const file = join(dir, "key");
+    const read = () => resolveSecret("KEY", { KEY_FILE: file });
+    expect(read).toThrow(/ENOENT/);
+    writeFileSync(file, " value\n", { mode: 0o600 });
+    if (process.platform === "win32") {
+      // Windows cannot represent POSIX modes. Still exercise real file reads and trimming.
+      const stats = fs.statSync(file);
+      stats.mode = 0o600;
+      vi.mocked(fs.statSync).mockReturnValueOnce(stats);
+      expect(read()).toBe("value");
+      return;
+    }
+    expect(read()).toBe("value");
+    for (const mode of [0o640, 0o644]) {
+      chmodSync(file, mode);
+      expect(read).toThrow(/chmod 600/);
+    }
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
 });

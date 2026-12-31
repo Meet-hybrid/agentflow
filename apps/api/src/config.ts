@@ -1,4 +1,5 @@
 import { DEFAULT_ARTIFACT_CONTENT_TYPES } from "@agentflow/shared";
+import { resolveSecret } from "@agentflow/stellar";
 import { z } from "zod";
 import { type RuntimeKeys, secretsReader } from "./services/secretsManager.ts";
 
@@ -252,13 +253,24 @@ const envSchema = z.object({
 export type Config = z.infer<typeof envSchema> & RuntimeKeys;
 
 export function loadConfig(env: NodeJS.ProcessEnv = process.env): Config {
+  // The SEP-10 key may come from the environment or a chmod-600 file.
+  let sep10Secret: string | undefined;
+  let sep10SecretProblem: string | undefined;
+  try {
+    sep10Secret = resolveSecret("SEP10_SERVER_SECRET", env);
+  } catch (e) {
+    const field = env.SEP10_SERVER_SECRET_FILE ? "SEP10_SERVER_SECRET_FILE" : "SEP10_SERVER_SECRET";
+    sep10SecretProblem = `  ${field}: ${e instanceof Error ? e.message : String(e)}`;
+  }
+
   const parsed = envSchema.safeParse({
     ...env,
-    SEP10_SERVER_SECRET: env.SEP10_SERVER_SECRET,
+    SEP10_SERVER_SECRET: sep10Secret,
   });
   const problems = parsed.success
     ? []
     : parsed.error.issues.map((i) => `  ${i.path.join(".") || "(root)"}: ${i.message}`);
+  if (sep10SecretProblem) problems.push(sep10SecretProblem);
   if (problems.length > 0 || !parsed.success) {
     throw new Error(`invalid configuration:\n${problems.join("\n")}`);
   }

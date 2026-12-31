@@ -1,13 +1,16 @@
 /**
- * Keys and signing without plaintext secrets in the repository or local files.
+ * Keys and signing without plaintext secrets in the repository or env files.
  *
  * - `cliSigner(alias)` signs with a Stellar CLI identity. With
  *   `stellar keys generate --secure-store` the key lives in the OS keyring and
  *   never leaves it: the CLI signs and returns the envelope.
  * - `keypairSigner(secret)` signs in memory (tests, ephemeral accounts).
+ * - `resolveSecret(NAME)` reads a secret the process must hold itself (the
+ *   SEP-10 challenge key) from NAME or a chmod-600 file at NAME_FILE.
  * - `AwsSecretsManagerProvider` reads named production credentials from AWS.
  */
 import { execFileSync } from "node:child_process";
+import { readFileSync, statSync } from "node:fs";
 import { Keypair, TransactionBuilder } from "@stellar/stellar-sdk";
 
 export interface SecretProvider {
@@ -112,4 +115,18 @@ export function cliSigner(alias: string): Signer {
       ).trim();
     },
   };
+}
+
+export function resolveSecret(
+  name: string,
+  env: NodeJS.ProcessEnv = process.env,
+): string | undefined {
+  if (env[name]) return env[name];
+  const file = env[`${name}_FILE`];
+  if (file) {
+    if (statSync(file).mode & 0o077)
+      throw new Error(`${file} must not be readable by group or others (chmod 600)`);
+    return readFileSync(file, "utf8").trim();
+  }
+  return undefined;
 }

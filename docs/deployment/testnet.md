@@ -59,15 +59,11 @@ USDC rewards require both contract allowlisting and a payee trustline.
 bash scripts/deploy-testnet.sh
 ```
 
-Before running, provision deployer, arbiter, and SEP-10 keys in AWS Secrets
-Manager, then configure `SECRETS_PROVIDER=aws-secrets-manager`,
-`AWS_SECRET_ID_DEPLOYER_SECRET`, `AWS_SECRET_ID_ARBITER_SECRET`, and
-`AWS_SECRET_ID_SEP10_SERVER_SECRET`. The script loads the deployer and arbiter
-keys from AWS and imports them into the Stellar CLI OS secure store for
-signing. The SEP-10 key remains in AWS; no private key file is created. The
-script funds both accounts with Friendbot, builds the WASM, deploys it with the
-native XLM Stellar Asset Contract allowlisted and a 600-second review window,
-reads the configuration back from the chain, and writes `deployments/testnet.json`.
+This creates two Stellar CLI identities **in the OS keyring** (`--secure-store`): `agentflow-deployer` (contract admin) and `agentflow-arbiter`. Their secrets never leave the keyring; the CLI signs with them. It also writes the SEP-10 challenge key (holds no funds; the API must load it) to `~/.config/agentflow/sep10.secret` with mode 600, outside the repository. It funds both accounts with Friendbot, builds the WASM, deploys it with the native XLM Stellar Asset Contract allowlisted and a 600-second review window, reads the configuration back from the chain, and writes `deployments/testnet.json`.
+
+To take the deployer and arbiter keys from AWS Secrets Manager instead, set
+`SECRETS_PROVIDER=aws-secrets-manager` and the IDs listed in
+[secrets management](../security/secrets-management.md).
 
 ## 2. Configure
 
@@ -75,9 +71,7 @@ reads the configuration back from the chain, and writes `deployments/testnet.jso
 cp .env.example .env
 ```
 
-Fill `ESCROW_CONTRACT_ID`, `ARBITER_ADDRESS`, and `ASSETS` from the script
-output. Keep the AWS secret identifiers in protected runtime configuration;
-never put key values in `.env`.
+Fill `ESCROW_CONTRACT_ID`, `ARBITER_ADDRESS`, `ASSETS` and `SEP10_SERVER_SECRET_FILE` from the script output.
 
 ## 3. Run
 
