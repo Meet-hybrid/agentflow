@@ -13,6 +13,7 @@ and line given. Anything else becomes "not proven".
 Usage: requirements.py CONTEXT_JSON BASE_REF HEAD_REF >requirements.json
 
 Environment:
+  REQUIREMENT_CHECK   set to "on" to run the check; anything else skips it
   ANTHROPIC_API_KEY   without it the result is "not checked"
   REVIEW_MODEL        model ID (default: claude-opus-5-6)
   REVIEW_MAX_TURNS    model calls per pull request (default: 40)
@@ -546,7 +547,9 @@ def main():
     base, head = sys.argv[2], sys.argv[3]
     requirements = [r for issue in context["issues"] for r in parse_requirements(issue)]
     result = {"state": "nothing", "reason": "", "requirements": [], "feedback": [], "cost": 0, "turns": 0}
-    if context["author_is_bot"] or not (requirements or context["feedback"]):
+    if os.environ.get("REQUIREMENT_CHECK") != "on":
+        result["state"] = "off"
+    elif context["author_is_bot"] or not (requirements or context["feedback"]):
         result["reason"] = "no linked issue or review request to check"
     else:
         try:
