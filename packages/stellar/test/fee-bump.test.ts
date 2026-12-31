@@ -69,7 +69,7 @@ it("counts the Soroban resource fee towards the limit and keeps the inner transa
   const resourceFee = 950_000;
   const contract = new Contract(StrKey.encodeContract(Buffer.alloc(32, 9)));
   const inner = new TransactionBuilder(new Account(signer.publicKey(), "1"), {
-    fee: String(100 + resourceFee),
+    fee: "100",
     networkPassphrase: network,
   })
     .addOperation(contract.call("approve"))
@@ -77,6 +77,7 @@ it("counts the Soroban resource fee towards the limit and keeps the inner transa
     .setTimeout(300)
     .build();
   inner.sign(signer);
+  expect(Number(inner.fee)).toBe(100 + resourceFee);
   const bump = (maxFee: number) =>
     createFeeBump(inner.toXdr(), sponsor.secret(), signer.publicKey(), network, 100, maxFee);
 

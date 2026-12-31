@@ -137,7 +137,7 @@ export class FakeChain implements ChainGateway {
     const seq = this.seq.get(source) ?? 100n;
     this.seq.set(source, seq + 1n);
     const builder = new TransactionBuilder(new Account(source, seq.toString()), {
-      fee: String(Number(BASE_FEE) + this.resourceFee),
+      fee: BASE_FEE,
       networkPassphrase: this.passphrase,
     })
       .addOperation(new Contract(this.contractId).call(call.fn, ...encodeArgs(call)))
