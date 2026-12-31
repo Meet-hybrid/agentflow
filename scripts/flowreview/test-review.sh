@@ -89,6 +89,10 @@ case_ "upgrade path is high risk" "$(has high 'upgrade path')" <<'EOF'
 printf 'pub fn up(env: Env, h: BytesN<32>) { env.deployer().update_current_contract_wasm(h); }\n' >>crates/vault/src/lib.rs
 EOF
 
+case_ "upgrade path through the newer call is high risk" "$(has high 'upgrade path')" <<'EOF'
+printf 'pub fn up(env: Env, h: BytesN<32>) { env.deployer().update_current_contract(ContractExecutable::Wasm(h)); }\n' >>crates/vault/src/lib.rs
+EOF
+
 case_ "crate-root build.rs is a build script" "$(has high 'Cargo build script')" <<'EOF'
 printf 'fn main() {}\n' >crates/tool/build.rs
 EOF

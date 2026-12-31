@@ -56,6 +56,7 @@ jobs:
 
       # Exact versions and hashes, so a compromised release cannot reach the key.
       - name: Install the Claude SDK
+        if: vars.REQUIREMENT_CHECK == 'on'
         run: |
           python3 -m venv "$RUNNER_TEMP/review-venv"
           "$RUNNER_TEMP/review-venv/bin/pip" install --quiet --require-hashes --only-binary :all: \
@@ -68,7 +69,8 @@ jobs:
           FLOWREVIEW_RUN_ID: ${{ github.event.workflow_run.id || inputs.run_id }}
           FLOWREVIEW_LOGIN: "github-actions[bot]"
           REVIEW_MAINTAINERS: "Meet-hybrid FavorMax"
-          REVIEW_PYTHON: ${{ runner.temp }}/review-venv/bin/python
-          # Without a working key the comment says the requirements were not checked.
-          ANTHROPIC_API_KEY: ${{ secrets.ANTHROPIC_API_KEY }}
+          # The requirement check runs only when this repository variable is "on".
+          REQUIREMENT_CHECK: ${{ vars.REQUIREMENT_CHECK }}
+          REVIEW_PYTHON: ${{ vars.REQUIREMENT_CHECK == 'on' && format('{0}/review-venv/bin/python', runner.temp) || 'python3' }}
+          ANTHROPIC_API_KEY: ${{ vars.REQUIREMENT_CHECK == 'on' && secrets.ANTHROPIC_API_KEY || '' }}
         run: bash scripts/flowreview/review.sh

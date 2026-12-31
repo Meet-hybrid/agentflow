@@ -29,7 +29,7 @@ objects only and never build or run pull-request code.
 | Risk | Rule |
 | --- | --- |
 | 🔴 high | `require_auth` removed from contract code |
-| 🔴 high | contract upgrade path added (`update_current_contract_wasm`) |
+| 🔴 high | contract upgrade path added (`update_current_contract`, `update_current_contract_wasm`) |
 | 🔴 high | Cargo build script (`build.rs` at a crate root, or `build = "…"`) |
 | 🔴 high | changes under `.github/`, `scripts/`, `.vscode/`, `.devcontainer/`, or shell/batch files |
 | 🔴 high | dependency from git, another registry, or a path outside the repository |
@@ -43,6 +43,10 @@ Contract code means `.rs` files in crates that build a `cdylib`. Files under
 tests.
 
 ## Does the code do what the issues ask?
+
+**This check is off by default** because it uses paid Claude API credit. While
+it is off, the comment says so and no commit status is set; every other check
+still runs. See [Setup](#setup) to turn it on.
 
 `requirements.py` takes each bullet under **Scope** and **Acceptance criteria**
 of every issue the merge would close, and asks Claude to find it in the code.
@@ -84,7 +88,8 @@ it as a careful first read, not a decision.
    (Settings → API keys). Put a spend limit on its workspace. The model,
    `claude-opus-5-6`, needs 30-day data retention.
 2. In this repository: **Settings → Secrets and variables → Actions**, set the
-   repository secret `ANTHROPIC_API_KEY`.
+   repository secret `ANTHROPIC_API_KEY`, and the repository **variable**
+   `REQUIREMENT_CHECK` to `on`. Delete the variable to turn the check off.
 3. The next CI run on a pull request uses it. To refresh a pull request now:
    **Actions → FlowReview → Run workflow**, with its CI run ID.
 
