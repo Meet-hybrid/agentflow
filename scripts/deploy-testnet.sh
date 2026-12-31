@@ -1,23 +1,25 @@
 #!/usr/bin/env bash
 # Deploys the AgentFlow escrow contract to Stellar TESTNET.
 #
-# The deployer and arbiter keys are created with `stellar keys generate
-# --secure-store`, so they live in the OS keyring and only the Stellar CLI signs
-# with them. The SEP-10 key (signs auth challenges, holds no funds) must be
-# readable by the API, so it is written to ~/.config/agentflow/sep10.secret
-# with mode 600, outside the repository. Accounts are funded by Friendbot.
-# Writes deployments/testnet.json and prints the API configuration to use.
+# The deployer and arbiter secrets are fetched from AWS Secrets Manager, then
+# imported into the Stellar CLI's OS secure store for signing. The SEP-10 key
+# remains in AWS and is never written to a local file. Accounts are funded by
+# Friendbot. Writes deployments/testnet.json and prints non-secret config.
 #
 # Usage: bash scripts/deploy-testnet.sh            (REVIEW_WINDOW defaults to 600s)
 #        WITH_USDC=1 bash scripts/deploy-testnet.sh  (also allow Circle's testnet USDC)
 set -euo pipefail
 
-for tool in stellar node sha256sum git; do
+for tool in aws stellar node sha256sum git; do
   command -v "$tool" >/dev/null || { echo "missing required tool: $tool" >&2; exit 2; }
 done
 
 ROOT="$(cd "$(dirname "$0")/.." && pwd)"
 cd "$ROOT"
+if [ "${SECRETS_PROVIDER:-}" != "aws-secrets-manager" ]; then
+  echo "set SECRETS_PROVIDER=aws-secrets-manager before deploying" >&2
+  exit 2
+fi
 NETWORK=testnet
 REVIEW_WINDOW="${REVIEW_WINDOW:-600}"
 WITH_USDC="${WITH_USDC:-0}"
@@ -38,21 +40,38 @@ USDC_ISSUER="${USDC_ISSUER:-GBBD47IF6LWK7P7MDEVSCWR7DPUWV3NY3DTQEVFL4NAT4AQH3ZLL
 # rebuilds SOURCE_COMMIT with this version and compares the hash).
 export RUSTUP_TOOLCHAIN="${RUSTUP_TOOLCHAIN:-1.96.0}"
 
-ensure_key() {
-  if ! stellar keys address "$1" >/dev/null 2>&1; then
-    stellar keys generate "$1" --secure-store >/dev/null
+load_key() {
+  local alias="$1" name="$2" id_var="AWS_SECRET_ID_$2" secret_id secret
+  secret_id="${!id_var:-}"
+  if [ -z "$secret_id" ]; then
+    echo "missing required AWS secret id: $name" >&2
+    exit 2
   fi
-  stellar keys address "$1"
+  if stellar keys address "$alias" >/dev/null 2>&1; then
+    echo "Stellar secure-store alias already exists: $alias; remove it before importing the AWS key" >&2
+    exit 2
+  fi
+  if ! secret="$(aws secretsmanager get-secret-value --secret-id "$secret_id" \
+    --query SecretString --output text 2>/dev/null)"; then
+    echo "could not load required AWS secret: $name" >&2
+    exit 2
+  fi
+  if ! [[ "$secret" =~ ^S[A-Z2-7]{55}$ ]]; then
+    unset secret
+    echo "AWS secret $name is not a valid Stellar secret key" >&2
+    exit 2
+  fi
+  if ! stellar keys add "$alias" --secret-key "$secret" --secure-store >/dev/null; then
+    unset secret
+    echo "could not import AWS secret $name into the Stellar secure store" >&2
+    exit 2
+  fi
+  unset secret
+  stellar keys address "$alias"
 }
 
-DEPLOYER=$(ensure_key agentflow-deployer)
-ARBITER=$(ensure_key agentflow-arbiter)
-SEP10_FILE="${SEP10_FILE:-$HOME/.config/agentflow/sep10.secret}"
-if [ ! -f "$SEP10_FILE" ]; then
-  mkdir -p "$(dirname "$SEP10_FILE")" && chmod 700 "$(dirname "$SEP10_FILE")"
-  (umask 077 && cd packages/stellar && node -e \
-    'import("@stellar/stellar-sdk").then(s => process.stdout.write(s.Keypair.random().secret()))' > "$SEP10_FILE")
-fi
+DEPLOYER=$(load_key agentflow-deployer DEPLOYER_SECRET)
+ARBITER=$(load_key agentflow-arbiter ARBITER_SECRET)
 echo "deployer: $DEPLOYER"
 echo "arbiter:  $ARBITER"
 
@@ -105,5 +124,6 @@ Add to .env:
 ESCROW_CONTRACT_ID=$CONTRACT
 ARBITER_ADDRESS=$ARBITER
 ASSETS=[$ASSETS_JSON]
-SEP10_SERVER_SECRET_FILE=$SEP10_FILE
+SECRETS_PROVIDER=aws-secrets-manager
+AWS_SECRET_ID_SEP10_SERVER_SECRET=<configured secret id>
 ENV

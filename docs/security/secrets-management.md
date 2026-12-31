@@ -1,42 +1,67 @@
-# Operator credential runbook
+# Secrets management
 
-Production requires NODE_ENV=production, SECRETS_PROVIDER=vault, VAULT_ADDR (HTTPS)
-and VAULT_TOKEN_FILE. Set VAULT_MOUNT to the KV v2 mount (default secret).
-A Vault Agent maintains a renewable token in a private, read-only volume.
-Keep the token and secret values out of the image, command line, logs and environment.
-Local development without a provider retains the existing environment and file loader.
+Production API startup requires `NODE_ENV=production` and an explicit
+`SECRETS_PROVIDER` (`aws-secrets-manager` or `vault`). A missing provider or
+required secret stops startup; production never falls back to a key in the
+environment or a local file. Local development may use environment variables,
+but secret values must not be committed.
 
-## Provision and migrate
+## AWS Secrets Manager
 
-1. Use a separate Vault namespace or mount per environment. Write these JSON fields through the
-   operator's protected Vault UI. Use [KV v2](https://developer.hashicorp.com/vault/api-docs/secret/kv/kv-v2).
-   The API reads both paths. Worker, migration and reconcile jobs read only the database path.
+Set `SECRETS_PROVIDER=aws-secrets-manager` and configure the AWS region and
+credential chain on the workload outside the repository. AWS `SecretString`
+values are the raw value of each named secret. Configure these non-secret IDs:
 
-   | Policy path under the default mount | Required fields |
-   | --- | --- |
-   | `secret/data/agentflow/database` | DATABASE_URL |
-   | `secret/data/agentflow/auth` | SEP10_SERVER_SECRET and optionally ADMIN_API_KEY |
+| Environment variable | Secret value | Consumer |
+| --- | --- | --- |
+| `AWS_SECRET_ID_SEP10_SERVER_SECRET` | Stellar SEP-10 signing secret | API (required) |
+| `AWS_SECRET_ID_ADMIN_API_KEY` | Admin API key | API (optional) |
+| `AWS_SECRET_ID_DEPLOYER_SECRET` | Stellar deployer secret key | Testnet deploy script |
+| `AWS_SECRET_ID_ARBITER_SECRET` | Stellar arbiter secret key | Testnet deploy script |
+| `AWS_SECRET_ID_AGENTFLOW_AGENT_KEY` | Agent API key | Reference agent (required) |
+| `AWS_SECRET_ID_AGENT_PAYOUT_SECRET` | Agent payout signing secret | Reference agent (required) |
+| `AWS_SECRET_ID_AGENT_TOOL_SPENDING_SECRET` | Separate x402 spending key | Reference agent (only when capped tools are enabled) |
 
-2. Grant each workload only the `read` capability on its exact paths. Reserve version writes
-   for a separate operator role. Enable Vault audit devices and restrict log access.
-   Keep treasury, arbiter and user signing keys outside this service.
-3. Start one replica and confirm structured load events for the expected versions,
-   a successful health check and challenge exchange. Roll the remaining replicas, remove
-   legacy variables and files, then rotate the old credentials. Missing required data
-   blocks startup. A missing admin field disables admin access.
+The API still requires `DATABASE_URL` through the deployment platform's
+protected configuration. Grant each workload `secretsmanager:GetSecretValue`
+only for the secret ARNs it uses. The AWS CLI credential chain supplies
+workload identity; do not put AWS credentials, secret values, or key files in
+the repository, image, deployment manifest, logs, or command history.
 
-## Rotate without draining user traffic
+The API, reference agent, and deploy script read AWS values directly and fail
+closed when a required ID is missing or AWS cannot return its value. The
+reference agent ignores environment and file-based credentials when the AWS
+provider is selected. The deploy script imports deployer and arbiter keys into
+the Stellar CLI OS secure store only for signing; it does not create private
+key files. Keep that secure store protected and remove imported aliases from
+operator machines when no longer needed.
 
-- Publish a complete auth version. API replicas poll every 30 seconds and swap validated
-  keys together. Check each replica for a rotate event before updating admin clients.
-  Previous keys remain valid for five minutes on each replica for outstanding challenges
-  and admin requests. Allow all replicas to converge and wait five minutes before the
-  next rotation. Removing the admin field disables access immediately on refresh.
-- Refresh failure emits an error and keeps the last good keys. Check agent renewal,
-  policy and schema. Re-publish the last good version as a new version and verify recovery.
-  For compromise, isolate affected replicas and replace them with freshly booted instances
-  to bypass the grace period. Revoke compromised tokens separately.
-- Database connections use a startup snapshot. Create a second login with equivalent
-  minimum grants, publish its URL, roll replicas one at a time behind readiness checks,
-  drain old pools and revoke the old login. Keep both logins usable until verification.
-  Revert by publishing the old URL before revocation and rolling back the replicas.
+## Vault
+
+The API also supports Vault KV v2. Configure `SECRETS_PROVIDER=vault`,
+`VAULT_ADDR` (HTTPS), and `VAULT_TOKEN_FILE`. A Vault Agent maintains a
+renewable token in a private, read-only volume. Set `VAULT_MOUNT` to the KV v2
+mount (default `secret`).
+
+| Policy path under the default mount | Required fields |
+| --- | --- |
+| `secret/data/agentflow/database` | `DATABASE_URL` |
+| `secret/data/agentflow/auth` | `SEP10_SERVER_SECRET` and optionally `ADMIN_API_KEY` |
+
+Grant each workload only the `read` capability on its exact paths. Reserve
+version writes for a separate operator role. Enable Vault audit devices and
+restrict log access. The reference agent and testnet deployment script use the
+AWS provider for their signing keys.
+
+## Rotation and startup
+
+Publish a complete new auth secret before rotating workloads. API replicas
+poll every 30 seconds and retain the previous SEP-10/admin key for five minutes
+to cover outstanding requests. Refresh errors are audited without secret
+values and retain the last known-good key snapshot. Missing required values
+prevent startup; an absent admin secret disables admin-key access.
+
+Validate one replica with a successful health check and challenge exchange
+before rolling out the rest. After all replicas converge and the overlap
+window expires, revoke the old credential. For compromise, isolate affected
+replicas and replace them with freshly booted instances.

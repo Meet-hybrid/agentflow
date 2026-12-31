@@ -1,4 +1,4 @@
-import { chmod, mkdtemp, readFile, rm, stat, writeFile } from "node:fs/promises";
+import { mkdtemp, readFile, rm, stat } from "node:fs/promises";
 import { createServer, type Server } from "node:http";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
@@ -324,22 +324,23 @@ describe("Stellar x402 payment rail", () => {
     await expect(requireToolSpendingSecret({})).rejects.toThrow(/separate tool spending key/);
   });
 
-  it("loads a spending secret from a protected file", async () => {
-    directory ||= await mkdtemp(join(tmpdir(), "agentflow-x402-secret-"));
-    const path = join(directory, "spending-key");
-    await writeFile(path, " test-secret \n", { mode: 0o600 });
-    if (process.platform === "win32") {
-      await expect(
-        requireToolSpendingSecret({ AGENT_TOOL_SPENDING_SECRET_FILE: path }),
-      ).rejects.toThrow(/cannot verify chmod-600 permissions/);
-    } else {
-      expect(await requireToolSpendingSecret({ AGENT_TOOL_SPENDING_SECRET_FILE: path })).toBe(
-        "test-secret",
-      );
-      await chmod(path, 0o644);
-      await expect(
-        requireToolSpendingSecret({ AGENT_TOOL_SPENDING_SECRET_FILE: path }),
-      ).rejects.toThrow(/chmod 600/);
-    }
+  it("loads a spending secret from the configured provider, not local files or environment", async () => {
+    const provider = {
+      getSecret: vi.fn(() => "provider-secret"),
+      getOptionalSecret: vi.fn(() => undefined),
+    };
+    expect(
+      await requireToolSpendingSecret(
+        {
+          AGENT_TOOL_SPENDING_SECRET: "local-secret",
+          AGENT_TOOL_SPENDING_SECRET_FILE: "missing.secret",
+        },
+        provider,
+      ),
+    ).toBe("provider-secret");
+    expect(provider.getSecret).toHaveBeenCalledWith("AGENT_TOOL_SPENDING_SECRET");
+    await expect(
+      requireToolSpendingSecret({ AGENT_TOOL_SPENDING_SECRET_FILE: "missing.secret" }),
+    ).rejects.toThrow(/separate tool spending key/);
   });
 });

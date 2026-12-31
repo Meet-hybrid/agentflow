@@ -7,11 +7,14 @@ testnet environment.
 ## 1. Pre-Deploy Checklist
 
 - Verify CI is green on `main` (`pnpm lint`, `pnpm typecheck`, `pnpm test`, `cargo test --locked`).
-- Confirm environment variables (`.env`) are populated:
+- Confirm non-secret configuration is populated; secret values remain in the
+  configured secrets manager, not `.env`:
   - `DATABASE_URL` (PostgreSQL 16+)
   - `ESCROW_CONTRACT_ID` and `ARBITER_ADDRESS`
   - `STELLAR_RPC_URL` and `STELLAR_NETWORK_PASSPHRASE`
   - `ASSETS` JSON allowlist
+  - `SECRETS_PROVIDER` and the required `AWS_SECRET_ID_*` identifiers (see
+    [Secrets management](../security/secrets-management.md))
 - Run operational script self-checks:
   ```bash
   bash scripts/test-ops.sh
@@ -50,7 +53,9 @@ bash ../scripts/verify-testnet.sh
    ```
 2. Start or restart `@agentflow/api` (API + background reconciliation worker) and wait for `/health` (`200 OK`).
 3. Start `@agentflow/web` and verify `/openapi.json` and web UI load.
-4. Start `@agentflow/reference-agent` with `AGENTFLOW_AGENT_KEY` and `AGENT_PAYOUT_STELLAR_KEY`.
+4. Start `@agentflow/reference-agent` with `SECRETS_PROVIDER=aws-secrets-manager`
+   and its AWS secret IDs. It loads the agent API key and payout signing key
+   from AWS at startup and fails if either is unavailable.
 
 ## 5. Post-Deploy Smoke Checks & Drill
 

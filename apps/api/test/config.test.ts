@@ -1,10 +1,7 @@
 import { spawnSync } from "node:child_process";
-import { chmod, mkdtemp, rm, writeFile } from "node:fs/promises";
-import { tmpdir } from "node:os";
-import { join } from "node:path";
 import { fileURLToPath } from "node:url";
 import { Keypair, StrKey } from "@stellar/stellar-sdk";
-import { afterEach, describe, expect, it } from "vitest";
+import { describe, expect, it } from "vitest";
 import { loadConfig } from "../src/config.ts";
 
 const API_DIR = fileURLToPath(new URL("..", import.meta.url));
@@ -34,11 +31,6 @@ function configError(env: NodeJS.ProcessEnv): string {
   }
   throw new Error("expected loadConfig to throw");
 }
-
-const tempDirs: string[] = [];
-afterEach(async () => {
-  await Promise.all(tempDirs.splice(0).map((dir) => rm(dir, { recursive: true, force: true })));
-});
 
 describe("startup configuration validation", () => {
   it("parses a minimal valid environment and applies defaults", () => {
@@ -159,36 +151,11 @@ describe("startup configuration validation", () => {
     expect(configError({ ...baseEnv(), [field]: value })).toContain(expected);
   });
 
-  it("loads SEP10_SERVER_SECRET from a chmod-600 file", async () => {
-    const dir = await mkdtemp(join(tmpdir(), "agentflow-config-"));
-    tempDirs.push(dir);
-    const file = join(dir, "sep10.secret");
-    const secret = Keypair.random().secret();
-    await writeFile(file, `${secret}\n`);
-    await chmod(file, 0o600);
+  it("does not load SEP10_SERVER_SECRET from a local secret file", () => {
     const env = baseEnv();
     delete env.SEP10_SERVER_SECRET;
-    env.SEP10_SERVER_SECRET_FILE = file;
-    expect(loadConfig(env).SEP10_SERVER_SECRET).toBe(secret);
-  });
-
-  it("names SEP10_SERVER_SECRET_FILE when the file is insecure or missing", async () => {
-    const dir = await mkdtemp(join(tmpdir(), "agentflow-config-"));
-    tempDirs.push(dir);
-    const file = join(dir, "sep10.secret");
-    await writeFile(file, Keypair.random().secret());
-    await chmod(file, 0o644);
-    const insecureEnv = baseEnv();
-    delete insecureEnv.SEP10_SERVER_SECRET;
-    insecureEnv.SEP10_SERVER_SECRET_FILE = file;
-    const insecure = configError(insecureEnv);
-    expect(insecure).toContain("SEP10_SERVER_SECRET_FILE:");
-    expect(insecure).toContain("chmod 600");
-
-    const missingEnv = baseEnv();
-    delete missingEnv.SEP10_SERVER_SECRET;
-    missingEnv.SEP10_SERVER_SECRET_FILE = join(dir, "does-not-exist");
-    expect(configError(missingEnv)).toContain("SEP10_SERVER_SECRET_FILE:");
+    env.SEP10_SERVER_SECRET_FILE = "missing.secret";
+    expect(configError(env)).toContain("SEP10_SERVER_SECRET: is required");
   });
 
   it("stops API startup before touching the database when config is invalid", () => {

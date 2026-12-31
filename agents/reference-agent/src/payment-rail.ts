@@ -2,7 +2,7 @@ import { randomUUID } from "node:crypto";
 import { chmod, mkdir, open, readFile, rename, stat, unlink, writeFile } from "node:fs/promises";
 import { join } from "node:path";
 import { setTimeout as delay } from "node:timers/promises";
-import { toBaseUnits } from "@agentflow/stellar";
+import { type SecretProvider, toBaseUnits } from "@agentflow/stellar";
 import {
   decodePaymentRequiredHeader,
   decodePaymentResponseHeader,
@@ -82,29 +82,16 @@ const LOCK_TIMEOUT_MS = 120_000;
 const STALE_LOCK_MS = 30_000;
 const processQueues = new Map<string, Promise<void>>();
 
-export async function requireToolSpendingSecret(env: NodeJS.ProcessEnv = process.env) {
-  const path = env.AGENT_TOOL_SPENDING_SECRET_FILE;
-  const secret = path ? await readProtectedSecret(path) : env.AGENT_TOOL_SPENDING_SECRET?.trim();
+export async function requireToolSpendingSecret(
+  env: NodeJS.ProcessEnv = process.env,
+  provider?: SecretProvider,
+) {
+  const secret = provider
+    ? provider.getSecret("AGENT_TOOL_SPENDING_SECRET")
+    : env.AGENT_TOOL_SPENDING_SECRET?.trim();
   if (!secret) {
-    throw new Error(
-      "set AGENT_TOOL_SPENDING_SECRET_FILE or AGENT_TOOL_SPENDING_SECRET for the separate tool spending key",
-    );
+    throw new Error("set AGENT_TOOL_SPENDING_SECRET for the separate tool spending key");
   }
-  return secret;
-}
-
-async function readProtectedSecret(path: string) {
-  if (process.platform === "win32") {
-    throw new Error(
-      "Node cannot verify chmod-600 permissions on Windows; set AGENT_TOOL_SPENDING_SECRET instead",
-    );
-  }
-  const info = await stat(path);
-  if ((info.mode & 0o077) !== 0) {
-    throw new Error(`${path} must not be readable by group or others (chmod 600)`);
-  }
-  const secret = (await readFile(path, "utf8")).trim();
-  if (!secret) throw new Error(`${path} contains an empty tool spending key`);
   return secret;
 }
 

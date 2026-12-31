@@ -1,7 +1,6 @@
 import { DEFAULT_ARTIFACT_CONTENT_TYPES } from "@agentflow/shared";
-import { resolveSecret } from "@agentflow/stellar";
 import { z } from "zod";
-import { type RuntimeKeys, vaultReader } from "./services/secretsManager.ts";
+import { type RuntimeKeys, secretsReader } from "./services/secretsManager.ts";
 
 const requiredString = (invalid: string) =>
   z.string({
@@ -253,24 +252,13 @@ const envSchema = z.object({
 export type Config = z.infer<typeof envSchema> & RuntimeKeys;
 
 export function loadConfig(env: NodeJS.ProcessEnv = process.env): Config {
-  // The SEP-10 key may come from the environment or a chmod-600 file.
-  let sep10Secret: string | undefined;
-  let sep10SecretProblem: string | undefined;
-  try {
-    sep10Secret = resolveSecret("SEP10_SERVER_SECRET", env);
-  } catch (e) {
-    const field = env.SEP10_SERVER_SECRET_FILE ? "SEP10_SERVER_SECRET_FILE" : "SEP10_SERVER_SECRET";
-    sep10SecretProblem = `  ${field}: ${e instanceof Error ? e.message : String(e)}`;
-  }
-
   const parsed = envSchema.safeParse({
     ...env,
-    SEP10_SERVER_SECRET: sep10Secret,
+    SEP10_SERVER_SECRET: env.SEP10_SERVER_SECRET,
   });
   const problems = parsed.success
     ? []
     : parsed.error.issues.map((i) => `  ${i.path.join(".") || "(root)"}: ${i.message}`);
-  if (sep10SecretProblem) problems.push(sep10SecretProblem);
   if (problems.length > 0 || !parsed.success) {
     throw new Error(`invalid configuration:\n${problems.join("\n")}`);
   }
@@ -279,10 +267,10 @@ export function loadConfig(env: NodeJS.ProcessEnv = process.env): Config {
 
 export async function loadConfigWithSecrets(
   env: NodeJS.ProcessEnv = process.env,
-  vault = vaultReader(env),
+  secrets = secretsReader(env),
 ): Promise<Config> {
-  if (!vault) return loadConfig(env);
-  const [DATABASE_URL, keys] = await Promise.all([vault.database(), vault.auth()]);
+  if (!secrets) return loadConfig(env);
+  const [DATABASE_URL, keys] = await Promise.all([secrets.database(), secrets.auth()]);
   return loadConfig({
     ...env,
     DATABASE_URL,
@@ -292,7 +280,7 @@ export async function loadConfigWithSecrets(
 }
 
 export async function loadWorkerConfig(env: NodeJS.ProcessEnv = process.env) {
-  const vault = vaultReader(env);
+  const secrets = secretsReader(env);
   const schema = envSchema.pick({
     HOST: true,
     DATABASE_URL: true,
@@ -307,7 +295,7 @@ export async function loadWorkerConfig(env: NodeJS.ProcessEnv = process.env) {
   });
   const parsed = schema.safeParse({
     ...env,
-    DATABASE_URL: vault ? await vault.database() : env.DATABASE_URL,
+    DATABASE_URL: secrets ? await secrets.database() : env.DATABASE_URL,
   });
   if (!parsed.success) throw new Error("Invalid worker database or network configuration");
   return parsed.data;

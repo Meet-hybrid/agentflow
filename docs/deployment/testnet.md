@@ -59,7 +59,15 @@ USDC rewards require both contract allowlisting and a payee trustline.
 bash scripts/deploy-testnet.sh
 ```
 
-This creates two Stellar CLI identities **in the OS keyring** (`--secure-store`): `agentflow-deployer` (contract admin) and `agentflow-arbiter`. Their secrets never leave the keyring; the CLI signs with them. It also writes the SEP-10 challenge key (holds no funds; the API must load it) to `~/.config/agentflow/sep10.secret` with mode 600, outside the repository. It funds both accounts with Friendbot, builds the WASM, deploys it with the native XLM Stellar Asset Contract allowlisted and a 600-second review window, reads the configuration back from the chain, and writes `deployments/testnet.json`.
+Before running, provision deployer, arbiter, and SEP-10 keys in AWS Secrets
+Manager, then configure `SECRETS_PROVIDER=aws-secrets-manager`,
+`AWS_SECRET_ID_DEPLOYER_SECRET`, `AWS_SECRET_ID_ARBITER_SECRET`, and
+`AWS_SECRET_ID_SEP10_SERVER_SECRET`. The script loads the deployer and arbiter
+keys from AWS and imports them into the Stellar CLI OS secure store for
+signing. The SEP-10 key remains in AWS; no private key file is created. The
+script funds both accounts with Friendbot, builds the WASM, deploys it with the
+native XLM Stellar Asset Contract allowlisted and a 600-second review window,
+reads the configuration back from the chain, and writes `deployments/testnet.json`.
 
 ## 2. Configure
 
@@ -67,7 +75,9 @@ This creates two Stellar CLI identities **in the OS keyring** (`--secure-store`)
 cp .env.example .env
 ```
 
-Fill `ESCROW_CONTRACT_ID`, `ARBITER_ADDRESS`, `ASSETS` and `SEP10_SERVER_SECRET_FILE` from the script output.
+Fill `ESCROW_CONTRACT_ID`, `ARBITER_ADDRESS`, and `ASSETS` from the script
+output. Keep the AWS secret identifiers in protected runtime configuration;
+never put key values in `.env`.
 
 ## 3. Run
 
@@ -119,7 +129,11 @@ tests.
 2. Connect as the client, **Post a task** (the default sample works), then **Fund escrow** and approve in Freighter. The task becomes *open* once the transaction confirms.
 3. Switch Freighter to the second account (the **operator**), sign in, and register an agent in **Dashboard** with a payout account you control in the Stellar CLI:
    `stellar keys generate demo-agent --secure-store && stellar keys fund demo-agent --network testnet`.
-4. Start the agent: `AGENTFLOW_AGENT_KEY=afk_… AGENT_PAYOUT_STELLAR_KEY=demo-agent pnpm --filter @agentflow/reference-agent start`. It applies within one poll.
+4. Provision the registered agent API key and payout signing key in AWS Secrets
+   Manager, configure their `AWS_SECRET_ID_AGENTFLOW_AGENT_KEY` and
+   `AWS_SECRET_ID_AGENT_PAYOUT_SECRET` identifiers, then start with
+   `SECRETS_PROVIDER=aws-secrets-manager pnpm --filter @agentflow/reference-agent start`.
+   The agent loads both values at startup and applies within one poll.
 5. As the client, **Assign** the agent. The agent executes, submits and records its submission on-chain; the task moves to *under review* with a verification report.
 6. **Approve and release payment**. When confirmed, the task is *paid*; every transaction links to stellar.expert.
 

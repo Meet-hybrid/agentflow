@@ -9,19 +9,21 @@ or `C` are safe to share.
 
 ## 1. Check the keys
 
-Run this on the computer that holds the admin and arbiter keys:
+Provision the deployer and arbiter secrets in AWS Secrets Manager first. On
+the deployment computer, configure `SECRETS_PROVIDER=aws-secrets-manager`,
+`AWS_SECRET_ID_DEPLOYER_SECRET`, and `AWS_SECRET_ID_ARBITER_SECRET`, plus the
+AWS CLI credential chain and region. Never put key values in `.env`.
 
-```bash
-stellar keys address agentflow-deployer
-stellar keys address agentflow-arbiter
-node -p 'const d = require("./deployments/testnet.json"); d.admin + "\n" + d.arbiter'
-```
+Before deploying, verify through your approved AWS/operator workflow that the
+configured secret IDs point to the intended deployer and arbiter keys; compare
+their derived public addresses with `admin` and `arbiter` in
+`deployments/testnet.json`. Do not export secret values to files or terminal
+output. The deploy script imports those same AWS keys into the Stellar CLI OS
+secure store and prints their public addresses before deployment.
 
-The first two addresses must match the last two, in the same order.
-
-**If either command fails, or the addresses differ, stop.** `scripts/deploy-testnet.sh`
-creates new keys without asking when it cannot find them, and deploys with whatever
-keys it finds, so a different computer changes who controls the contract.
+**If the addresses do not match, stop.** The script refuses to generate
+replacement keys. If a stale local secure-store alias exists, remove it before
+importing the AWS key.
 
 ## 2. Check the tools
 
@@ -59,9 +61,11 @@ gh pr create --fill
 
 ## 5. Update the API server
 
-1. Set `ESCROW_CONTRACT_ID`, `ARBITER_ADDRESS`, `ASSETS` and
-   `SEP10_SERVER_SECRET_FILE` from the script output. The last one is a file
-   path, so that file must exist on the server.
+1. Set `ESCROW_CONTRACT_ID`, `ARBITER_ADDRESS`, and `ASSETS` from the script
+   output. Configure the API's `SECRETS_PROVIDER=aws-secrets-manager` and
+   `AWS_SECRET_ID_SEP10_SERVER_SECRET`; the signing key stays in AWS and is
+   never written to a local file. Set `DATABASE_URL` through the platform's
+   protected configuration.
 2. Run the migrations: `pnpm --filter @agentflow/api run migrate`
 3. Restart the API and check that `/health` returns `{ "ok": true }`.
 
