@@ -47,6 +47,11 @@ describe("marketplace filters (#86)", () => {
       maxReward: "9",
     });
     expect(parseMarketplaceFilters(marketplaceQuery(f))).toEqual(f);
+    for (const taskType of ["python", "rubric-review"]) {
+      expect(parseMarketplaceFilters(new URLSearchParams(`taskType=${taskType}`)).taskType).toBe(
+        taskType,
+      );
+    }
   });
   it("keeps search and filters together and removes q when cleared", () => {
     const filters = parseMarketplaceFilters(

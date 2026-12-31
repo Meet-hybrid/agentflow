@@ -1,5 +1,5 @@
 import { Keypair } from "@stellar/stellar-sdk";
-import { afterEach, describe, expect, it } from "vitest";
+import { afterEach, describe, expect, it, vi } from "vitest";
 import { getAuditInsertFailureCount } from "../src/services/audit.ts";
 import { call, type Harness, setup, signIn, taskBody } from "./helpers.ts";
 
@@ -92,6 +92,13 @@ describe("redacted audit log (#144)", () => {
     });
     expect(page2.statusCode).toBe(200);
     expect(page2.json().items.length).toBeGreaterThan(0);
+
+    // Failed writes are audited after the response is sent, so wait for the 400's
+    // row before reading the table.
+    await vi.waitFor(async () => {
+      const { rows } = await h.db.query("select 1 from audit_logs where outcome_status = 400");
+      expect(rows).toHaveLength(1);
+    });
 
     // Verify no secret-looking strings or input values appear in any stored audit row.
     const { rows: stored } = await h.db.query("select * from audit_logs");

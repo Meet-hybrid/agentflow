@@ -104,8 +104,7 @@ export const ACTIONS: Record<Action, ActionRule> = {
 };
 
 export type TransitionError =
-  | { code: "FORBIDDEN"; message: string }
-  | { code: "INVALID_STATE"; message: string };
+  { code: "FORBIDDEN"; message: string } | { code: "INVALID_STATE"; message: string };
 
 /**
  * Checks whether `role` may perform `action` on a task in `status`.

@@ -1,0 +1,43 @@
+name: FlowReview reminders
+
+# Reminds quiet pull-request authors 5 and 2 days before the review deadline.
+# Off unless the repository variable REVIEW_DEADLINE (YYYY-MM-DD) is set.
+# It only comments: it never closes, labels or assigns anything.
+# See docs/FLOWREVIEW.md.
+
+on:
+  schedule:
+    - cron: "17 9 * * *"
+  workflow_dispatch:
+    inputs:
+      dry_run:
+        description: "Print the reminders instead of posting them"
+        type: boolean
+        default: true
+
+permissions: {}
+
+concurrency:
+  group: flowreview-reminders
+
+jobs:
+  remind:
+    name: Deadline reminders
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    permissions:
+      contents: read # read this script on the default branch
+      pull-requests: write # read pull requests and comment on them
+    steps:
+      - name: Check out default branch
+        uses: actions/checkout@v7
+        with:
+          ref: ${{ github.event.repository.default_branch }}
+          persist-credentials: false
+
+      - name: Remind authors
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          REVIEW_DEADLINE: ${{ vars.REVIEW_DEADLINE }}
+          REVIEW_DRY_RUN: ${{ (github.event_name == 'workflow_dispatch' && inputs.dry_run) && '1' || '0' }}
+        run: python3 scripts/flowreview/remind.py "$GITHUB_REPOSITORY" "Meet-hybrid FavorMax"
