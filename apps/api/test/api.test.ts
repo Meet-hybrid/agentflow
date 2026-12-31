@@ -689,6 +689,27 @@ describe("transaction failures never become payments", () => {
     expect(row.rows[0].status).toBe("prepared");
   });
 
+  it("does not submit the original transaction when fee-bump creation fails", async () => {
+    const { client, prepared } = await prepareFund();
+    const sponsorSecret = h.config.SPONSOR_SECRET;
+    const sentCount = h.chain.sent.length;
+    h.config.SPONSOR_SECRET = `S${"A".repeat(55)}`;
+    try {
+      const result = await call(h, "POST", `/chain-ops/${prepared.body.id}/signed`, client, {
+        signedXdr: sign(prepared.body.xdr, client.kp),
+        sponsor: true,
+      });
+      expect(result.status).toBe(400);
+      const row = await h.db.query("select status from chain_ops where id = $1", [
+        prepared.body.id,
+      ]);
+      expect(row.rows[0].status).toBe("prepared");
+      expect(h.chain.sent).toHaveLength(sentCount);
+    } finally {
+      h.config.SPONSOR_SECRET = sponsorSecret;
+    }
+  });
+
   it("marks a rejected sponsored submission failed", async () => {
     const { client, prepared } = await prepareFund();
     h.chain.next = "send_error";
