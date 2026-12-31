@@ -76,6 +76,8 @@ def closing_warnings(context, checked):
 
 
 def commit_status(context, checked, warnings):
+    if checked["state"] == "off":
+        return "none", "The requirement check is off"
     if checked["state"] == "not_checked":
         return "error", f"Not checked: {checked['reason']}"
     if not context["issues"]:
@@ -113,7 +115,9 @@ def main():
         out += ["", "Take an unfinished issue out of the description (`Closes #…`) to keep it open.", ""]
 
     out += ["### Does the code do what the issues ask?", ""]
-    if checked["state"] == "not_checked":
+    if checked["state"] == "off":
+        out += ["The automatic requirement check is off here. A maintainer compares the code with the issue.", ""]
+    elif checked["state"] == "not_checked":
         out += [f"⚪ **Not checked:** {clean(checked['reason'])}.", ""]
     elif not context["issues"]:
         out += ["This pull request does not close an issue, so there were no requirements to check.", ""]

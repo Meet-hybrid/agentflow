@@ -22,7 +22,8 @@
 #   FLOWREVIEW_DRY_RUN       optional  set to 1 to print the comment instead of posting
 #   REVIEW_MAINTAINERS        optional  logins whose comments count as review requests
 #   REVIEW_PYTHON             optional  Python with the Claude SDK installed
-#   ANTHROPIC_API_KEY         optional  enables the requirement check
+#   REQUIREMENT_CHECK         optional  set to "on" to run the requirement check
+#   ANTHROPIC_API_KEY         optional  needed when the requirement check is on
 #
 # Exit codes: 0 = handled or deliberately skipped, 1 = FlowReview could not run.
 
@@ -162,6 +163,8 @@ else
   log "posted review comment on PR #${pr_number} (${state}: ${description})."
 fi
 
+# No status when the check is off, so it cannot look like a pass or a failure.
 # Informational only: not a required check, and FlowGuard ignores it.
+[[ "$state" == "none" ]] && exit 0
 gh api -X POST "${API}/statuses/${head_sha}" -f state="$state" -f context="FlowReview / requirements" \
   -f description="$description" >/dev/null || fail "cannot set the status on ${head_sha:0:12}"
