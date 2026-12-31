@@ -164,6 +164,7 @@ const baseConfig: AppConfig = {
     maxPerTask: 20,
     contentTypes: ["application/pdf", "image/png", "text/plain"],
   },
+  sponsorshipEnabled: false,
 };
 
 const baseSession = {

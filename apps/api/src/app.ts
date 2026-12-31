@@ -1,5 +1,6 @@
-import { createReadStream } from "node:fs";
 import { randomUUID } from "node:crypto";
+import { createReadStream } from "node:fs";
+import type { Server } from "node:http";
 import {
   accountDeletionConfirmRequest,
   addTeamMemberRequest,
@@ -234,6 +235,16 @@ function parse<S extends z.ZodType>(schema: S, value: unknown): z.infer<S> {
 const idParams = z.object({ id: uuid });
 const applicationParams = z.object({ id: uuid, applicationId: uuid });
 
+export function requestLogFields(input: {
+  traceId: string;
+  method: string;
+  route: string;
+  statusCode: number;
+  durationMs: number;
+}) {
+  return { event: "request", ...input };
+}
+
 export function buildApp({ config, db, chain, sep10Accounts }: AppDeps) {
   const rateLimitsFor = (method: string, route: string) => {
     const endpoint = config.API_RATE_LIMITS.routes[`${method} ${route}`];
@@ -244,10 +255,11 @@ export function buildApp({ config, db, chain, sep10Accounts }: AppDeps) {
   };
   const userRateLimitBuckets = new Map<string, UserRateLimitBucket>();
   const registeredRateLimitRoutes = new Set<string>();
-  const app = Fastify({
-    requestIdHeader: "x-request-id",
+  const app = Fastify<Server>({
+    requestIdHeader: "x-trace-id",
     requestIdLogLabel: "trace_id",
-    genReqId: randomUUID,
+    genReqId: () => randomUUID(),
+    disableRequestLogging: true,
     logger:
       config.LOG_LEVEL === "silent"
         ? false
@@ -321,18 +333,15 @@ export function buildApp({ config, db, chain, sep10Accounts }: AppDeps) {
   app.register(helmet);
   app.register(cors, {
     origin: [config.WEB_ORIGIN],
-    methods: ["GET", "POST", "PATCH", "DELETE"],
+    methods: ["GET", "POST", "PUT", "PATCH", "DELETE"],
     allowedHeaders: [
       "authorization",
       "content-type",
       "x-artifact-filename",
       "x-artifact-sha256",
-      "x-request-id",
+      "x-trace-id",
     ],
-    exposedHeaders: ["content-disposition", "content-length", "x-request-id"],
-    methods: ["GET", "POST", "PUT", "PATCH", "DELETE"],
-    allowedHeaders: ["authorization", "content-type", "x-artifact-filename", "x-artifact-sha256"],
-    exposedHeaders: ["content-disposition", "content-length", "retry-after"],
+    exposedHeaders: ["content-disposition", "content-length", "retry-after", "x-trace-id"],
   });
   app.register(rateLimit, {
     // Routes are added before this plugin loads, so its own route hook never
@@ -347,14 +356,12 @@ export function buildApp({ config, db, chain, sep10Accounts }: AppDeps) {
   app.decorateRequest("principal", null);
   app.decorateRequest("traceId", "");
   app.addHook("onRequest", async (req) => {
-    const header = req.headers["x-request-id"];
+    const header = req.headers["x-trace-id"];
     const traceId =
-      typeof header === "string" && /^[A-Za-z0-9._-]{1,128}$/.test(header)
-        ? header
-        : randomUUID();
+      typeof header === "string" && /^[A-Za-z0-9._-]{1,128}$/.test(header) ? header : randomUUID();
     req.traceId = traceId;
     (req as FastifyRequest & { id: string }).id = traceId;
-    req.principal = await authenticate(db, req);
+  });
   app.decorateRequest("auditWritten", false);
   app.decorateRequest("auditErrorCode", null);
 
@@ -409,17 +416,17 @@ export function buildApp({ config, db, chain, sep10Accounts }: AppDeps) {
     }
   });
   app.addHook("onSend", async (req, reply) => {
-    reply.header("x-request-id", req.traceId);
+    reply.header("x-trace-id", req.traceId);
   });
   app.addHook("onResponse", async (req, reply) => {
     req.log.info(
-      {
-        event: "request",
+      requestLogFields({
         traceId: req.traceId,
         method: req.method,
-        url: req.url,
+        route: req.routeOptions.url ?? "unmatched",
         statusCode: reply.statusCode,
-      },
+        durationMs: reply.elapsedTime,
+      }),
       "request completed",
     );
   });
@@ -954,8 +961,11 @@ export function buildApp({ config, db, chain, sep10Accounts }: AppDeps) {
 
   app.post("/tasks", async (req, reply) => {
     const client = user(req);
-    const task = await withSpan(req.log, "task.create", async (ctx) =>
-      createTask(db, config, client, parse(createTaskRequest, req.body), ctx.traceId),
+    const task = await withSpan(
+      req.log,
+      "task.create",
+      (ctx) => createTask(db, config, client, parse(createTaskRequest, req.body), ctx.traceId),
+      req.traceId,
     );
     reply.status(201);
     return taskView(config, task, { includeSpec: true, viewer: client });
@@ -1197,8 +1207,8 @@ export function buildApp({ config, db, chain, sep10Accounts }: AppDeps) {
     const op = await withSpan(
       req.log,
       `task.${input.action}`,
-      () => prepareOp(db, config, chain, anyone(req), taskId, input),
-      taskId,
+      (ctx) => prepareOp(db, config, chain, anyone(req), taskId, input, ctx.traceId),
+      req.traceId,
     );
     reply.status(201);
     return op;
@@ -1209,7 +1219,7 @@ export function buildApp({ config, db, chain, sep10Accounts }: AppDeps) {
   );
 
   app.post("/chain-ops/:id/signed", async (req) => {
-    const { signedXdr } = parse(signedTxRequest, req.body);
+    const { signedXdr, sponsor = false } = parse(signedTxRequest, req.body);
     return submitSigned(
       db,
       config,
@@ -1217,6 +1227,8 @@ export function buildApp({ config, db, chain, sep10Accounts }: AppDeps) {
       anyone(req),
       parse(idParams, req.params).id,
       signedXdr,
+      sponsor,
+      req.traceId,
       req.log,
     );
   });

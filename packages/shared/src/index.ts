@@ -3,6 +3,7 @@ export * from "./digest.ts";
 export * from "./js-function.ts";
 export * from "./json-schema-validate.ts";
 export * from "./lifecycle.ts";
+export * from "./logging.ts";
 export * from "./python.ts";
 export * from "./regex-extract.ts";
 export * from "./rubric-review.ts";

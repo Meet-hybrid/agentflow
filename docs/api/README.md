@@ -17,7 +17,7 @@ All errors are `{"error": {"code", "message", "details?"}}`.
 
 ## Tracing and structured logs
 
-Requests may send `X-Request-ID`; valid identifiers are reused and returned in the response header, otherwise a new identifier is created. API request logs and worker logs use fixed allowlisted fields (`traceId`, `opId`, `taskId`, `txHash`, and `err`) and never accept arbitrary log objects as secrets. Authorization, cookie, and API-key headers are redacted.
+Requests may send `X-Trace-ID`; valid identifiers are reused and returned in the response header, otherwise a new identifier is created. API request logs include the route pattern and duration without logging query strings. Worker logs use fixed allowlisted fields (`traceId`, `opId`, `taskId`, `txHash`, and `err`). Authorization, cookie, and API-key headers are redacted.
 
 ## Fee-bump sponsorship
 

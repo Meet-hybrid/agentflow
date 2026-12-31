@@ -152,6 +152,20 @@ const envSchema = z.object({
     /^S[A-Z2-7]{55}$/,
     "must be a valid Stellar secret key (S..., 56 characters)",
   ),
+  SPONSOR_ENABLED: z
+    .enum(["true", "false"])
+    .default("false")
+    .transform((value) => value === "true"),
+  SPONSOR_SECRET: z
+    .string()
+    .regex(/^S[A-Z2-7]{55}$/, "must be a valid Stellar secret key (S..., 56 characters)")
+    .optional(),
+  SPONSOR_MAX_FEE: z.coerce
+    .number({ error: "must be a number" })
+    .int("must be an integer")
+    .min(100, "must be at least 100 stroops")
+    .max(Number.MAX_SAFE_INTEGER, "must be a safe integer")
+    .default(10_000),
   SEP10_HOME_DOMAIN: z.string().min(1, "must not be empty").default("localhost"),
   SESSION_TTL_HOURS: z.coerce
     .number({ error: "must be a number" })
@@ -253,7 +267,7 @@ const envSchema = z.object({
 export type Config = z.infer<typeof envSchema> & RuntimeKeys;
 
 export function loadConfig(env: NodeJS.ProcessEnv = process.env): Config {
-  // The SEP-10 key may come from the environment or a chmod-600 file.
+  // Signing keys may come from the environment or a chmod-600 file.
   let sep10Secret: string | undefined;
   let sep10SecretProblem: string | undefined;
   try {
@@ -262,15 +276,25 @@ export function loadConfig(env: NodeJS.ProcessEnv = process.env): Config {
     const field = env.SEP10_SERVER_SECRET_FILE ? "SEP10_SERVER_SECRET_FILE" : "SEP10_SERVER_SECRET";
     sep10SecretProblem = `  ${field}: ${e instanceof Error ? e.message : String(e)}`;
   }
+  let sponsorSecret: string | undefined;
+  let sponsorSecretProblem: string | undefined;
+  try {
+    sponsorSecret = resolveSecret("SPONSOR_SECRET", env);
+  } catch (e) {
+    const field = env.SPONSOR_SECRET_FILE ? "SPONSOR_SECRET_FILE" : "SPONSOR_SECRET";
+    sponsorSecretProblem = `  ${field}: ${e instanceof Error ? e.message : String(e)}`;
+  }
 
   const parsed = envSchema.safeParse({
     ...env,
     SEP10_SERVER_SECRET: sep10Secret,
+    SPONSOR_SECRET: sponsorSecret,
   });
   const problems = parsed.success
     ? []
     : parsed.error.issues.map((i) => `  ${i.path.join(".") || "(root)"}: ${i.message}`);
   if (sep10SecretProblem) problems.push(sep10SecretProblem);
+  if (sponsorSecretProblem) problems.push(sponsorSecretProblem);
   if (problems.length > 0 || !parsed.success) {
     throw new Error(`invalid configuration:\n${problems.join("\n")}`);
   }

@@ -147,6 +147,7 @@ export function useChainOp(taskId: string, onDone: () => void) {
         setStep("submitting");
         let current = await api<ChainOp>("POST", `/chain-ops/${prepared.id}/signed`, {
           signedXdr: signed,
+          sponsor: config.sponsorshipEnabled,
         });
         setOp(current);
         setStep("confirming");

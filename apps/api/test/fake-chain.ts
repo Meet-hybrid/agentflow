@@ -38,6 +38,7 @@ export class FakeChain implements ChainGateway {
   tasks = new Map<string, OnchainTask & { client: string }>();
   private pending = new Map<string, { source: string; call: EscrowCall }>();
   private results = new Map<string, TxOutcome>();
+  private outerHashByInner = new Map<string, string>();
   private seq = new Map<string, bigint>();
   /** Transactions the network keeps ignoring until `include` is called. */
   private dropped = new Set<string>();
@@ -152,24 +153,36 @@ export class FakeChain implements ChainGateway {
   }
 
   async send(signedXdr: string) {
-    const tx = TransactionBuilder.fromXDR(signedXdr, this.passphrase) as Transaction;
+    const tx = TransactionBuilder.fromXDR(signedXdr, this.passphrase);
+    const isFeeBump = "innerTransaction" in tx;
+    const inner = isFeeBump ? tx.innerTransaction : (tx as Transaction);
+    const innerHash = Buffer.from(inner.hash()).toString("hex");
     const hash = Buffer.from(tx.hash()).toString("hex");
+    this.outerHashByInner.set(innerHash, hash);
     this.sent.push(hash);
+    if (this.results.has(hash)) return { status: "DUPLICATE" };
     const mode = this.next;
     this.next = "include";
-    const entry = this.pending.get(hash);
-    if (this.dropped.has(hash)) return { status: "PENDING" };
-    if (mode === "send_error") return { status: "ERROR", error: "txBadSeq" };
+    const entry = this.pending.get(innerHash);
+    if (this.dropped.has(innerHash)) return { status: "PENDING" };
+    if (mode === "send_error") {
+      const outcome: TxOutcome = { status: "failed", ledger: 1, detail: "txBadSeq" };
+      this.results.set(hash, outcome);
+      this.results.set(innerHash, outcome);
+      return { status: "ERROR", error: "txBadSeq" };
+    }
     if (mode === "try_later") return { status: "TRY_AGAIN_LATER" };
     if (mode === "drop") {
-      this.dropped.add(hash);
+      this.dropped.add(innerHash);
       return { status: "PENDING" };
     }
     if (mode === "fail" || !entry) {
-      this.results.set(hash, { status: "failed", ledger: 1, detail: "txFailed" });
+      const outcome: TxOutcome = { status: "failed", ledger: 1, detail: "txFailed" };
+      this.results.set(hash, outcome);
+      this.results.set(innerHash, outcome);
       return { status: "PENDING" };
     }
-    this.include(hash);
+    this.include(innerHash);
     return { status: "PENDING" };
   }
 
@@ -183,8 +196,13 @@ export class FakeChain implements ChainGateway {
       this.apply(entry.source, entry.call);
       this.emit(hash, entry.call);
       this.results.set(hash, { status: "success", ledger: 1 });
+      const outerHash = this.outerHashByInner.get(hash);
+      if (outerHash) this.results.set(outerHash, { status: "success", ledger: 1 });
     } catch {
-      this.results.set(hash, { status: "failed", ledger: 1, detail: "txFailed" });
+      const outcome: TxOutcome = { status: "failed", ledger: 1, detail: "txFailed" };
+      this.results.set(hash, outcome);
+      const outerHash = this.outerHashByInner.get(hash);
+      if (outerHash) this.results.set(outerHash, outcome);
     }
   }
 

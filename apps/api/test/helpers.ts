@@ -37,6 +37,8 @@ export interface SetupOptions {
   adminApiKey?: string;
   /** API_RATE_LIMITS value; null uses the production defaults (tests get high limits). */
   rateLimits?: string | null;
+  sponsorEnabled?: boolean;
+  sponsorSecret?: string;
 }
 
 const TEST_RATE_LIMITS = JSON.stringify({
@@ -67,6 +69,8 @@ export async function setup(options: SetupOptions = {}): Promise<Harness> {
     LOG_LEVEL: "silent",
     ARTIFACT_DIR: artifactDir,
     ...(options.adminApiKey ? { ADMIN_API_KEY: options.adminApiKey } : {}),
+    ...(options.sponsorEnabled ? { SPONSOR_ENABLED: "true" } : {}),
+    ...(options.sponsorSecret ? { SPONSOR_SECRET: options.sponsorSecret } : {}),
     ...(options.artifactMaxBytes ? { ARTIFACT_MAX_BYTES: String(options.artifactMaxBytes) } : {}),
     ...(options.artifactMaxPerTask
       ? { ARTIFACT_MAX_PER_TASK: String(options.artifactMaxPerTask) }
@@ -111,16 +115,21 @@ export async function call(
   url: string,
   who?: Who | string | null,
   body?: unknown,
+  headers: Record<string, string> = {},
 ) {
   const token = typeof who === "string" ? who : who?.token;
   const res = await h.app.inject({
     method: method as "GET",
     url,
-    headers: token ? { authorization: `Bearer ${token}` } : {},
+    headers: { ...(token ? { authorization: `Bearer ${token}` } : {}), ...headers },
     ...(body !== undefined ? { payload: body as object } : {}),
   });
-  // biome-ignore lint/suspicious/noExplicitAny: response bodies are asserted field by field
-  return { status: res.statusCode, body: res.json() as Record<string, any> };
+  return {
+    status: res.statusCode,
+    // biome-ignore lint/suspicious/noExplicitAny: response bodies are asserted field by field
+    body: res.json() as Record<string, any>,
+    headers: res.headers,
+  };
 }
 
 export async function signIn(h: Harness, kp = Keypair.random()): Promise<Who> {

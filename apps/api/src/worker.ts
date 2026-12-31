@@ -80,11 +80,21 @@ export async function pollSubmittedOps({ db, chain, log }: WorkerDeps) {
       // One op's failure (e.g. a DB error finalising it) must not starve the
       // rest of the batch; it stays submitted and is retried next pass.
       try {
-        if (await withSpan(log, "task.confirm", () => pollOp(db, chain, op, log), op.task_id)) {
+        if (
+          await withSpan(
+            log,
+            "task.confirm",
+            () => pollOp(db, chain, op, log),
+            op.trace_id ?? ctx.traceId,
+          )
+        ) {
           finished++;
         }
       } catch (e) {
-        log.warn({ traceId: ctx.traceId, opId: op.id, err: String(e) }, "poll failed");
+        log.warn(
+          { traceId: op.trace_id ?? ctx.traceId, opId: op.id, err: String(e) },
+          "poll failed",
+        );
       }
     }
     return { checked: rows.length, finished };

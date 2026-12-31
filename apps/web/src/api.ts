@@ -56,6 +56,7 @@ export async function api<T = unknown>(method: string, path: string, body?: unkn
     res = await fetch(BASE + path, {
       method,
       headers: {
+        "x-trace-id": crypto.randomUUID(),
         ...(token ? { authorization: `Bearer ${token}` } : {}),
         ...(body !== undefined ? { "content-type": "application/json" } : {}),
       },
