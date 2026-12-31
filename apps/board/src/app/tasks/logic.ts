@@ -31,14 +31,7 @@ export type Task = {
 };
 
 export type Action =
-  | "assign"
-  | "submit"
-  | "approve"
-  | "reject"
-  | "claim"
-  | "abandon"
-  | "refund"
-  | "dispute";
+  "assign" | "submit" | "approve" | "reject" | "claim" | "abandon" | "refund" | "dispute";
 
 export type Offer = { action: Action; ready: boolean; why?: string };
 
