@@ -152,20 +152,6 @@ const envSchema = z.object({
     /^S[A-Z2-7]{55}$/,
     "must be a valid Stellar secret key (S..., 56 characters)",
   ),
-  SPONSOR_ENABLED: z
-    .enum(["true", "false"])
-    .default("false")
-    .transform((value) => value === "true"),
-  SPONSOR_SECRET: z
-    .string()
-    .regex(/^S[A-Z2-7]{55}$/, "must be a valid Stellar secret key (S..., 56 characters)")
-    .optional(),
-  SPONSOR_MAX_FEE: z.coerce
-    .number({ error: "must be a number" })
-    .int("must be an integer")
-    .min(100, "must be at least 100 stroops")
-    .max(Number.MAX_SAFE_INTEGER, "must be a safe integer")
-    .default(10_000),
   SEP10_HOME_DOMAIN: z.string().min(1, "must not be empty").default("localhost"),
   SESSION_TTL_HOURS: z.coerce
     .number({ error: "must be a number" })
@@ -262,6 +248,16 @@ const envSchema = z.object({
       }
       return parsed.data;
     }),
+  /** Optional fee-bump sponsorship; the sponsor key pays network fees. */
+  SPONSOR_ENABLED: z
+    .enum(["true", "false"])
+    .default("false")
+    .transform((v) => v === "true"),
+  SPONSOR_SECRET: z
+    .string()
+    .regex(/^S[A-Z2-7]{55}$/, "must be a valid Stellar secret key (S..., 56 characters)")
+    .optional(),
+  SPONSOR_MAX_FEE: z.coerce.number().int().min(100).max(Number.MAX_SAFE_INTEGER).default(10_000),
 });
 
 export type Config = z.infer<typeof envSchema> & RuntimeKeys;

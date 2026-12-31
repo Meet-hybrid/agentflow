@@ -26,15 +26,10 @@ export function createFeeBump(
   }
   const inner = parsed as Transaction;
   const signer = Keypair.fromPublicKey(expectedSigner);
-  const hint = signer.signatureHint();
-  const signed = inner.signatures.some((s) => {
-    const signatureHint = s.hint.toBytes();
-    return (
-      signatureHint.length === hint.length &&
-      signatureHint.every((value, i) => value === hint[i]) &&
-      signer.verify(inner.hash(), s.signature)
-    );
-  });
+  const hint = Buffer.from(signer.signatureHint());
+  const signed = inner.signatures.some(
+    (s) => Buffer.from(s.hint.value).equals(hint) && signer.verify(inner.hash(), s.signature),
+  );
   if (!signed) throw new Error(`inner transaction is not signed by ${expectedSigner}`);
 
   const sponsor = Keypair.fromSecret(sponsorSecret);

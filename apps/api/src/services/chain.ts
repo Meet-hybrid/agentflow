@@ -557,7 +557,13 @@ export async function pollOp(
   } catch (e) {
     // Network trouble: try again later; never guess a final state.
     log?.warn(
-      { traceId: op.trace_id, opId: op.id, txHash: op.tx_hash, err: String(e) },
+      {
+        event: "worker",
+        traceId: op.trace_id,
+        opId: op.id,
+        txHash: op.tx_hash,
+        err: String(e),
+      },
       "outcome check failed",
     );
     return false;
@@ -581,14 +587,18 @@ export async function pollOp(
     });
   }
   if (op.signed_xdr) {
-    await chain
-      .send(op.signed_xdr)
-      .catch((e: unknown) =>
-        log?.warn(
-          { traceId: op.trace_id, opId: op.id, txHash: op.tx_hash, err: String(e) },
-          "resend failed",
-        ),
-      );
+    await chain.send(op.signed_xdr).catch((e: unknown) =>
+      log?.warn(
+        {
+          event: "worker",
+          traceId: op.trace_id,
+          opId: op.id,
+          txHash: op.tx_hash,
+          err: String(e),
+        },
+        "resend failed",
+      ),
+    );
   }
   return false;
 }

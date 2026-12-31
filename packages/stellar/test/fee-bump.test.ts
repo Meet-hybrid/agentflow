@@ -16,7 +16,14 @@ it("creates bounded sponsored envelope for a signed inner transaction", () => {
     .build();
   inner.sign(innerSigner);
 
-  const xdr = createFeeBump(inner.toXdr(), sponsor.secret(), innerSigner.publicKey(), network, 100, 10_000);
+  const xdr = createFeeBump(
+    inner.toXdr(),
+    sponsor.secret(),
+    innerSigner.publicKey(),
+    network,
+    100,
+    10_000,
+  );
   expect("innerTransaction" in TransactionBuilder.fromXDR(xdr, network)).toBe(true);
 });
 
@@ -35,6 +42,13 @@ it("rejects unsigned inner transactions and excessive fees", () => {
   ).toThrow(/not signed/);
   inner.sign(innerSigner);
   expect(() =>
-    createFeeBump(inner.toXdr(), sponsor.secret(), innerSigner.publicKey(), network, 100_001, 100_000),
+    createFeeBump(
+      inner.toXdr(),
+      sponsor.secret(),
+      innerSigner.publicKey(),
+      network,
+      100_001,
+      100_000,
+    ),
   ).toThrow(/maximum/);
 });

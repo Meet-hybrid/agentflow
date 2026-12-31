@@ -18,7 +18,17 @@ const line = (level: string) => (obj: unknown, msg?: string) =>
       level,
       time: Date.now(),
       msg,
-      ...allowlistLogFields(obj, ["event", "traceId", "opId", "taskId", "txHash", "err"]),
+      ...allowlistLogFields(obj, [
+        "event",
+        "traceId",
+        "spanId",
+        "span",
+        "durationMs",
+        "opId",
+        "taskId",
+        "txHash",
+        "err",
+      ]),
     }),
   );
 const log = { info: line("info"), warn: line("warn"), error: line("error") };
