@@ -53,7 +53,8 @@
 #![no_std]
 
 use soroban_sdk::{
-    contract, contracterror, contractevent, contractimpl, contracttype, token, Address, BytesN, Env,
+    contract, contracterror, contractevent, contractimpl, contracttype, token, Address, BytesN,
+    ContractExecutable, Env,
 };
 
 /// Basis points in 100%.
@@ -720,7 +721,7 @@ impl TaskEscrow {
         }
         env.storage().instance().remove(&DataKey::UpgradeProposal);
         env.deployer()
-            .update_current_contract_wasm(proposal.wasm_hash.clone());
+            .update_current_contract(ContractExecutable::Wasm(proposal.wasm_hash.clone()));
         UpgradeExecuted {
             wasm_hash: proposal.wasm_hash,
         }
