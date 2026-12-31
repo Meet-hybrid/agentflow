@@ -414,11 +414,19 @@ export async function submitSigned(
       throw conflict("INVALID_STATE", `operation is already ${op.status}`);
     }
     if (op.max_time.getTime() <= Date.now()) {
-      await tx.query(
-        "update chain_ops set status = 'expired', finished_at = now(), updated_at = now() where id = $1",
+      const { rowCount } = await tx.query(
+        "update chain_ops set status = 'expired', finished_at = now(), updated_at = now() where id = $1 and status = 'prepared'",
         [op.id],
       );
-      await notifyOperation(tx, op, "expired");
+      if (rowCount) {
+        await recordEvent(tx, {
+          taskId: op.task_id,
+          actor: { type: "chain" },
+          action: "prepared_expired",
+          detail: { opId: op.id, txHash: op.tx_hash },
+        });
+        await notifyOperation(tx, op, "expired");
+      }
       return null;
     }
     try {
