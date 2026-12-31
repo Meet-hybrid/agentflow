@@ -20,6 +20,7 @@ import {
   platformMetricsSchema,
   prepareChainOpRequest,
   registerAgentRequest,
+  rubricReviewRequest,
   runEventRequest,
   signedTxRequest,
   spendingCapRequest,
@@ -271,7 +272,7 @@ const routes: [string, string, string, Auth, z.ZodType?, QueryParam[]?][] = [
   [
     "post",
     "/tasks",
-    "Create a draft task; js-function tasks may include client-only hiddenTests that agents never see",
+    "Create a draft task with a supported task specification; js-function tasks may include client-only hiddenTests",
     "user",
     createTaskRequest,
   ],
@@ -364,7 +365,7 @@ const routes: [string, string, string, Auth, z.ZodType?, QueryParam[]?][] = [
   [
     "get",
     "/tasks/{id}/history",
-    "Events, transactions, submissions, reviews, disputes and agent runs; hidden tests only for the client, and verification reports only pass/fail for the hidden set",
+    "Events, transactions, submissions, rubric scores, reviews, disputes and agent runs; authenticated non-client users can inspect rubric submissions while they are under review",
     "none",
     undefined,
     [
@@ -403,6 +404,13 @@ const routes: [string, string, string, Auth, z.ZodType?, QueryParam[]?][] = [
     "Submit a result; returns the digest to record on-chain and a verification report that reveals only pass/fail for any hidden tests",
     "agent",
     submissionRequest,
+  ],
+  [
+    "post",
+    "/tasks/{id}/rubric-reviews",
+    "Submit one rubric score per authenticated non-client reviewer; returns the aggregated final score",
+    "user",
+    rubricReviewRequest,
   ],
   [
     "get",

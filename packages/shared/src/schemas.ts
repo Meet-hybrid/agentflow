@@ -21,11 +21,13 @@ import {
   jsonSchemaValidateSpecSchema,
 } from "./json-schema-validate.ts";
 import { TASK_STATUSES } from "./lifecycle.ts";
+import { pythonOutputSchema, pythonSpecSchema } from "./python.ts";
 import {
   REGEX_EXTRACT,
   regexExtractOutputSchema,
   regexExtractSpecSchema,
 } from "./regex-extract.ts";
+import { rubricReviewOutputSchema, rubricReviewSpecSchema } from "./rubric-review.ts";
 import { MAX_TEMPLATE_VARIABLES, taskTemplateVariableNames } from "./task-templates.ts";
 
 export const stellarAddress = z
@@ -67,6 +69,8 @@ export const TASK_TYPES = [
   "js-function",
   "regex-extract",
   "json-schema-validate",
+  "python",
+  "rubric-review",
 ] as const;
 export type TaskType = (typeof TASK_TYPES)[number];
 
@@ -92,6 +96,8 @@ export const capabilitySchema = z.discriminatedUnion("taskType", [
   z.object({ taskType: z.literal("js-function") }),
   z.object({ taskType: z.literal("regex-extract") }),
   z.object({ taskType: z.literal("json-schema-validate") }),
+  z.object({ taskType: z.literal("python") }),
+  z.object({ taskType: z.literal("rubric-review") }),
 ]);
 
 /** A task's input, by task type. */
@@ -100,6 +106,8 @@ export const taskSpecSchema = z.discriminatedUnion("type", [
   jsFunctionSpecSchema,
   regexExtractSpecSchema,
   jsonSchemaValidateSpecSchema,
+  pythonSpecSchema,
+  rubricReviewSpecSchema,
 ]);
 export type TaskSpec = z.infer<typeof taskSpecSchema>;
 
@@ -115,6 +123,8 @@ export const OUTPUT_SCHEMAS = {
   "js-function": jsFunctionOutputSchema,
   "regex-extract": regexExtractOutputSchema,
   "json-schema-validate": jsonSchemaValidateOutputSchema,
+  python: pythonOutputSchema,
+  "rubric-review": rubricReviewOutputSchema,
 } as const;
 
 export const registerAgentRequest = z.object({
@@ -417,6 +427,7 @@ export const historyQuery = z.object({
   chainOpsCursor: historyCursor,
   submissionsCursor: historyCursor,
   reviewsCursor: historyCursor,
+  rubricReviewsCursor: historyCursor,
   disputesCursor: historyCursor,
   agentRunsCursor: historyCursor,
 });
@@ -954,11 +965,7 @@ export const accountDeletionConfirmRequest = z.object({
 export type AccountDeletionConfirmRequest = z.infer<typeof accountDeletionConfirmRequest>;
 
 export type AccountDeletionBlockerType =
-  | "active_agent"
-  | "open_task"
-  | "pending_chain_op"
-  | "open_dispute"
-  | "unpaid_reward";
+  "active_agent" | "open_task" | "pending_chain_op" | "open_dispute" | "unpaid_reward";
 
 export interface AccountDeletionBlocker {
   type: AccountDeletionBlockerType;
