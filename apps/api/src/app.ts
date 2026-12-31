@@ -1,5 +1,5 @@
-import { createReadStream } from "node:fs";
 import { randomUUID } from "node:crypto";
+import { createReadStream } from "node:fs";
 import {
   accountDeletionConfirmRequest,
   addTeamMemberRequest,
@@ -247,7 +247,7 @@ export function buildApp({ config, db, chain, sep10Accounts }: AppDeps) {
   const app = Fastify({
     requestIdHeader: "x-request-id",
     requestIdLogLabel: "trace_id",
-    genReqId: randomUUID,
+    genReqId: () => randomUUID(),
     logger:
       config.LOG_LEVEL === "silent"
         ? false
@@ -321,7 +321,7 @@ export function buildApp({ config, db, chain, sep10Accounts }: AppDeps) {
   app.register(helmet);
   app.register(cors, {
     origin: [config.WEB_ORIGIN],
-    methods: ["GET", "POST", "PATCH", "DELETE"],
+    methods: ["GET", "POST", "PUT", "PATCH", "DELETE"],
     allowedHeaders: [
       "authorization",
       "content-type",
@@ -329,10 +329,7 @@ export function buildApp({ config, db, chain, sep10Accounts }: AppDeps) {
       "x-artifact-sha256",
       "x-request-id",
     ],
-    exposedHeaders: ["content-disposition", "content-length", "x-request-id"],
-    methods: ["GET", "POST", "PUT", "PATCH", "DELETE"],
-    allowedHeaders: ["authorization", "content-type", "x-artifact-filename", "x-artifact-sha256"],
-    exposedHeaders: ["content-disposition", "content-length", "retry-after"],
+    exposedHeaders: ["content-disposition", "content-length", "retry-after", "x-request-id"],
   });
   app.register(rateLimit, {
     // Routes are added before this plugin loads, so its own route hook never
@@ -349,12 +346,10 @@ export function buildApp({ config, db, chain, sep10Accounts }: AppDeps) {
   app.addHook("onRequest", async (req) => {
     const header = req.headers["x-request-id"];
     const traceId =
-      typeof header === "string" && /^[A-Za-z0-9._-]{1,128}$/.test(header)
-        ? header
-        : randomUUID();
+      typeof header === "string" && /^[A-Za-z0-9._-]{1,128}$/.test(header) ? header : randomUUID();
     req.traceId = traceId;
     (req as FastifyRequest & { id: string }).id = traceId;
-    req.principal = await authenticate(db, req);
+  });
   app.decorateRequest("auditWritten", false);
   app.decorateRequest("auditErrorCode", null);
 
@@ -1197,7 +1192,7 @@ export function buildApp({ config, db, chain, sep10Accounts }: AppDeps) {
     const op = await withSpan(
       req.log,
       `task.${input.action}`,
-      () => prepareOp(db, config, chain, anyone(req), taskId, input),
+      () => prepareOp(db, config, chain, anyone(req), taskId, input, req.traceId),
       taskId,
     );
     reply.status(201);
@@ -1209,7 +1204,7 @@ export function buildApp({ config, db, chain, sep10Accounts }: AppDeps) {
   );
 
   app.post("/chain-ops/:id/signed", async (req) => {
-    const { signedXdr } = parse(signedTxRequest, req.body);
+    const { signedXdr, sponsor } = parse(signedTxRequest, req.body);
     return submitSigned(
       db,
       config,
@@ -1218,6 +1213,7 @@ export function buildApp({ config, db, chain, sep10Accounts }: AppDeps) {
       parse(idParams, req.params).id,
       signedXdr,
       req.log,
+      sponsor,
     );
   });
 

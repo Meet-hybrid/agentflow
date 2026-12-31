@@ -248,6 +248,16 @@ const envSchema = z.object({
       }
       return parsed.data;
     }),
+  /** Optional fee-bump sponsorship; the sponsor key pays network fees. */
+  SPONSOR_ENABLED: z
+    .enum(["true", "false"])
+    .default("false")
+    .transform((v) => v === "true"),
+  SPONSOR_SECRET: z
+    .string()
+    .regex(/^S[A-Z2-7]{55}$/)
+    .optional(),
+  SPONSOR_MAX_FEE: z.coerce.number().int().min(1).max(100_000_000).default(10_000),
 });
 
 export type Config = z.infer<typeof envSchema> & RuntimeKeys;
@@ -263,9 +273,11 @@ export function loadConfig(env: NodeJS.ProcessEnv = process.env): Config {
     sep10SecretProblem = `  ${field}: ${e instanceof Error ? e.message : String(e)}`;
   }
 
+  const sponsorSecret = resolveSecret("SPONSOR_SECRET", env);
   const parsed = envSchema.safeParse({
     ...env,
     SEP10_SERVER_SECRET: sep10Secret,
+    ...(sponsorSecret ? { SPONSOR_SECRET: sponsorSecret } : {}),
   });
   const problems = parsed.success
     ? []

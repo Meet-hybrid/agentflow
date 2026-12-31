@@ -1,4 +1,5 @@
 import { createServer } from "node:http";
+import { allowlistLogFields } from "@agentflow/shared";
 import { loadWorkerConfig } from "./config.ts";
 import { migrate } from "./db/migrate.ts";
 import { createPool } from "./db/pool.ts";
@@ -20,6 +21,9 @@ const line = (level: string) => (obj: unknown, msg?: string) =>
       ...allowlistLogFields(obj, [
         "event",
         "traceId",
+        "spanId",
+        "span",
+        "durationMs",
         "opId",
         "taskId",
         "txHash",

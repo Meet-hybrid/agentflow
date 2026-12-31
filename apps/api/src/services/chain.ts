@@ -405,6 +405,7 @@ export async function submitSigned(
   opId: string,
   signedXdr: string,
   log?: Parameters<typeof withSpan>[0],
+  sponsor = false,
 ) {
   const op = await withTx(db, async (tx) => {
     const { rows } = await tx.query<ChainOpRow>(
@@ -475,8 +476,31 @@ export async function submitSigned(
 
   if (!op) throw conflict("TX_EXPIRED", "the prepared transaction expired; prepare it again");
   if (op.status === "submitted") {
+    let submittedXdr = signedXdr;
+    if (sponsor) {
+      if (!config.SPONSOR_ENABLED || !config.SPONSOR_SECRET) {
+        throw badRequest("transaction sponsorship is not enabled");
+      }
+      try {
+        submittedXdr = createFeeBump(
+          signedXdr,
+          config.SPONSOR_SECRET,
+          op.signer,
+          config.STELLAR_NETWORK_PASSPHRASE,
+          100,
+          config.SPONSOR_MAX_FEE,
+        );
+      } catch (e) {
+        throw badRequest((e as Error).message);
+      }
+      const feeBump = TransactionBuilder.fromXDR(submittedXdr, config.STELLAR_NETWORK_PASSPHRASE);
+      await db.query(
+        "update chain_ops set tx_hash = $2, signed_xdr = $3, sponsored = true, updated_at = now() where id = $1",
+        [op.id, Buffer.from(feeBump.hash()).toString("hex"), submittedXdr],
+      );
+    }
     const send = () =>
-      chain.send(signedXdr).catch((e: unknown) => ({ status: "UNKNOWN", error: String(e) }));
+      chain.send(submittedXdr).catch((e: unknown) => ({ status: "UNKNOWN", error: String(e) }));
     const sent = await (log ? withSpan(log, "task.broadcast", send, op.task_id) : send());
     metrics.txSubmissions.inc({ outcome: sent.status.toLowerCase() });
     if (sent.status === "ERROR") {
@@ -520,7 +544,13 @@ export async function pollOp(
   } catch (e) {
     // Network trouble: try again later; never guess a final state.
     log?.warn(
-      { traceId: op.task_id, opId: op.id, txHash: op.tx_hash, err: String(e) },
+      {
+        event: "worker",
+        traceId: op.trace_id ?? op.task_id,
+        opId: op.id,
+        txHash: op.tx_hash,
+        err: String(e),
+      },
       "outcome check failed",
     );
     return false;
@@ -544,14 +574,18 @@ export async function pollOp(
     });
   }
   if (op.signed_xdr) {
-    await chain
-      .send(op.signed_xdr)
-      .catch((e: unknown) =>
-        log?.warn(
-          { traceId: op.task_id, opId: op.id, txHash: op.tx_hash, err: String(e) },
-          "resend failed",
-        ),
-      );
+    await chain.send(op.signed_xdr).catch((e: unknown) =>
+      log?.warn(
+        {
+          event: "worker",
+          traceId: op.trace_id ?? op.task_id,
+          opId: op.id,
+          txHash: op.tx_hash,
+          err: String(e),
+        },
+        "resend failed",
+      ),
+    );
   }
   return false;
 }

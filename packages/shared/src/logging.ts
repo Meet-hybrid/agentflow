@@ -7,7 +7,7 @@ export function allowlistLogFields(
   const source = value as Record<string, unknown>;
   const out: Record<string, unknown> = {};
   for (const key of allowed) {
-    if (Object.prototype.hasOwnProperty.call(source, key)) out[key] = source[key];
+    if (Object.hasOwn(source, key)) out[key] = source[key];
   }
   return out;
 }

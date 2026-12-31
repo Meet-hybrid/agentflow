@@ -159,6 +159,7 @@ const baseConfig: AppConfig = {
   escrowContractId: `C${"A".repeat(55)}`,
   arbiter: `G${"A".repeat(55)}`,
   assets: [{ code: "XLM", contractId: `C${"B".repeat(55)}`, decimals: 7 }],
+  sponsorshipEnabled: false,
   artifacts: {
     maxBytes: 10 * 1024 * 1024,
     maxPerTask: 20,

@@ -1,4 +1,4 @@
-import { Keypair, TransactionBuilder, type Transaction } from "@stellar/stellar-sdk";
+import { Keypair, type Transaction, TransactionBuilder } from "@stellar/stellar-sdk";
 
 /** Builds and signs a fee-bump envelope without network or filesystem access. */
 export function createFeeBump(
@@ -26,12 +26,9 @@ export function createFeeBump(
   }
   const inner = parsed as Transaction;
   const signer = Keypair.fromPublicKey(expectedSigner);
-  const hint = signer.signatureHint();
+  const hint = Buffer.from(signer.signatureHint());
   const signed = inner.signatures.some(
-    (s) =>
-      s.hint.length === hint.length &&
-      s.hint.every((v, i) => v === hint[i]) &&
-      signer.verify(inner.hash(), s.signature),
+    (s) => Buffer.from(s.hint.value).equals(hint) && signer.verify(inner.hash(), s.signature),
   );
   if (!signed) throw new Error(`inner transaction is not signed by ${expectedSigner}`);
 
