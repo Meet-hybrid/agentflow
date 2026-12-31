@@ -154,6 +154,17 @@ SQL
 DATABASE_URL="$source_url" "$BASH" "$SCRIPT_DIR/db-backup.sh" "$dump"
 DATABASE_URL="$source_url" "$BASH" "$SCRIPT_DIR/db-verify.sh" "$dump"
 
+for tool in pg_dump pg_restore; do
+  printf '#!/usr/bin/env bash\necho "%s (PostgreSQL) 99.1"\n' "$tool" > "$work_dir/$tool-99"
+  chmod +x "$work_dir/$tool-99"
+done
+expect_failure_with "refusing to back up with a newer pg_dump" "pg_dump 99 is newer" \
+  env DATABASE_URL="$source_url" PG_DUMP_BIN="$work_dir/pg_dump-99" \
+  "$BASH" "$SCRIPT_DIR/db-backup.sh" "$work_dir/newer.dump"
+expect_failure_with "refusing to restore with a newer pg_restore" "pg_restore 99 is newer" \
+  env DATABASE_URL="$restore_url" PG_RESTORE_BIN="$work_dir/pg_restore-99" \
+  "$BASH" "$SCRIPT_DIR/db-restore.sh" "$dump" --yes
+
 corrupt_dump="$work_dir/corrupt.dump"
 cp "$dump" "$corrupt_dump"
 printf 'corrupt' >> "$corrupt_dump"

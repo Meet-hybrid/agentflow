@@ -29,6 +29,14 @@ cleanup() {
 }
 trap cleanup EXIT
 
+# A newer pg_dump writes settings that an older server rejects on restore.
+server_major="$("$PSQL_BIN" -XAt --dbname="$DATABASE_URL" \
+  -c "select current_setting('server_version_num')::int / 10000")"
+client_major="$("$$PG_DUMP_BIN" --version | sed -E 's/^[^0-9]*([0-9]+).*/\1/')"
+if ((client_major > server_major)); then
+  echo "pg_dump $client_major is newer than the Postgres $server_major server; use pg_dump $server_major" >&2
+  exit 1
+fi
 "$PG_DUMP_BIN" --dbname="$DATABASE_URL" --format=custom --no-owner --file="$partial"
 dump_hash="$("$SHA256SUM_BIN" "$partial" | awk '{print $1}')"
 database="$("$PSQL_BIN" -XAt --dbname="$DATABASE_URL" -c 'select current_database()')"

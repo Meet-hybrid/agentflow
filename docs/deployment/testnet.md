@@ -107,6 +107,9 @@ It only reads. It reports missing migrations, chain operations whose task is gon
 or that are still `submitted` an hour after they expired, and tasks whose status
 disagrees with their latest history event. It exits non-zero if it finds any.
 
+Use `pg_dump` and `pg_restore` no newer than the Postgres server. The scripts
+refuse newer ones, whose dumps an older server cannot restore cleanly.
+
 Restore into a freshly provisioned, empty database by setting `DATABASE_URL` to
 that database, then:
 

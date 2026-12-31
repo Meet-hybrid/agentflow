@@ -41,6 +41,14 @@ actual_hash="$("$SHA256SUM_BIN" "$dump" | awk '{print $1}')"
 }
 "$PG_RESTORE_BIN" --list "$dump" >/dev/null
 
+# A newer pg_restore writes settings that an older server rejects on restore.
+server_major="$("$PSQL_BIN" -XAt --dbname="$DATABASE_URL" \
+  -c "select current_setting('server_version_num')::int / 10000")"
+client_major="$("$$PG_RESTORE_BIN" --version | sed -E 's/^[^0-9]*([0-9]+).*/\1/')"
+if ((client_major > server_major)); then
+  echo "pg_restore $client_major is newer than the Postgres $server_major server; use pg_restore $server_major" >&2
+  exit 1
+fi
 tables="$("$PSQL_BIN" -XAt --dbname="$DATABASE_URL" \
   -c "select count(*) from pg_tables where schemaname = 'public'")"
 if [[ "$tables" != "0" && "$force" != 1 ]]; then
