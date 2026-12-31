@@ -162,12 +162,23 @@ class Requirements(RepoCase):
     def test_missing_key_is_reported_not_hidden(self):
         Path("context.json").write_text(json.dumps(context()))
         out = io.StringIO()
-        with mock.patch.dict(os.environ, {"ANTHROPIC_API_KEY": ""}), contextlib.redirect_stdout(out), \
+        with mock.patch.dict(os.environ, {"ANTHROPIC_API_KEY": "", "REQUIREMENT_CHECK": "on"}), contextlib.redirect_stdout(out), \
                 mock.patch.object(sys, "argv", ["x", "context.json", self.base, self.base]):
             req.main()
         result = json.loads(out.getvalue())
         self.assertEqual(result["state"], "not_checked")
         self.assertEqual({r["status"] for r in result["requirements"]}, {"not_checked"})
+
+    def test_check_is_off_unless_turned_on(self):
+        Path("context.json").write_text(json.dumps(context()))
+        for value in ("", "off"):
+            out = io.StringIO()
+            with mock.patch.dict(os.environ, {"ANTHROPIC_API_KEY": "key", "REQUIREMENT_CHECK": value}), \
+                    contextlib.redirect_stdout(out), mock.patch.object(req, "call_claude") as call, \
+                    mock.patch.object(sys, "argv", ["x", "context.json", self.base, self.base]):
+                req.main()
+            call.assert_not_called()
+            self.assertEqual(json.loads(out.getvalue())["state"], "off")
 
 
 USAGE = Obj(input_tokens=1000, cache_creation_input_tokens=0, cache_read_input_tokens=0, output_tokens=100)
@@ -362,6 +373,14 @@ class Comment(unittest.TestCase):
         self.assertEqual(status, {"state": "error", "description": "Not checked: no key"})
         self.assertIn("**Not checked:** no key", body)
         self.assertNotIn("0 of 3 done", body)
+
+    def test_off_sets_no_status_but_keeps_the_warnings(self):
+        finding = {"level": "medium", "message": "code disappeared"}
+        body, status = self.write(context(author="bob"), self.checked(state="off"), [finding])
+        self.assertEqual(status["state"], "none")
+        self.assertIn("requirement check is off", body)
+        self.assertIn("#7 is assigned to `alice`, not to `bob`", body)
+        self.assertIn("code disappeared", body)
 
     def test_untrusted_text_is_neutralized(self):
         text = "ping @maintainer ![x](https://t.example/p.png) [go](https://evil.example) <!-- flowreview --> closes #9 | <b>x</b>"

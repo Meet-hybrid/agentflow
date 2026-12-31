@@ -235,7 +235,7 @@ def main():
                     unsafe_lines.append(number)
                 if re.search(r"\.unwrap\(\)|\.expect\(|\bpanic!\(", code):
                     panic_lines.append(number)
-                if "update_current_contract_wasm" in code:
+                if "update_current_contract" in code:
                     flag("high", f"{path}:{number}", "contract upgrade path: who may replace this contract's code?")
             if unsafe_lines:
                 flag("medium", f"{path}:{line_list(unsafe_lines)}", "`unsafe` code in a contract")
