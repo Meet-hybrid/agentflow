@@ -39,6 +39,9 @@ export interface SetupOptions {
   rateLimits?: string | null;
   sponsorEnabled?: boolean;
   sponsorSecret?: string;
+  logLevel?: string;
+  /** Receives every request log line; needs a logLevel other than silent. */
+  logStream?: { write(line: string): void };
 }
 
 const TEST_RATE_LIMITS = JSON.stringify({
@@ -66,7 +69,7 @@ export async function setup(options: SetupOptions = {}): Promise<Harness> {
       ],
     ),
     SEP10_SERVER_SECRET: Keypair.random().secret(),
-    LOG_LEVEL: "silent",
+    LOG_LEVEL: options.logLevel ?? "silent",
     ARTIFACT_DIR: artifactDir,
     ...(options.adminApiKey ? { ADMIN_API_KEY: options.adminApiKey } : {}),
     ...(options.sponsorEnabled ? { SPONSOR_ENABLED: "true" } : {}),
@@ -89,6 +92,7 @@ export async function setup(options: SetupOptions = {}): Promise<Harness> {
     db,
     chain,
     sep10Accounts: async (accountId) => sep10Accounts.get(accountId) ?? null,
+    ...(options.logStream ? { logStream: options.logStream } : {}),
   });
   await app.ready();
   return {

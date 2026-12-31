@@ -1,4 +1,3 @@
-import { randomUUID } from "node:crypto";
 import { createReadStream } from "node:fs";
 import type { Server } from "node:http";
 import {
@@ -87,6 +86,7 @@ import {
   unauthorized,
   unsupportedMediaType,
 } from "./errors.ts";
+import { traceIdFrom } from "./observability.ts";
 import { openApiDocument } from "./openapi.ts";
 import {
   confirmAccountDeletion,
@@ -214,6 +214,8 @@ export interface AppDeps {
   chain: ChainGateway;
   /** Optional SEP-10 signer lookup; defaults to Horizon. */
   sep10Accounts?: Sep10AccountLoader;
+  /** Where request logs are written; defaults to stdout. */
+  logStream?: { write(line: string): void };
 }
 
 interface UserRateLimitBucket {
@@ -235,6 +237,12 @@ function parse<S extends z.ZodType>(schema: S, value: unknown): z.infer<S> {
 const idParams = z.object({ id: uuid });
 const applicationParams = z.object({ id: uuid, applicationId: uuid });
 
+/** Tells the client that the API will pay the network fee, and up to how much. */
+function sponsorshipOffer(config: Config) {
+  if (!config.SPONSOR_ENABLED) return null;
+  return { network: config.STELLAR_NETWORK_PASSPHRASE, maxFee: config.SPONSOR_MAX_FEE };
+}
+
 export function requestLogFields(input: {
   traceId: string;
   method: string;
@@ -245,7 +253,7 @@ export function requestLogFields(input: {
   return { event: "request", ...input };
 }
 
-export function buildApp({ config, db, chain, sep10Accounts }: AppDeps) {
+export function buildApp({ config, db, chain, sep10Accounts, logStream }: AppDeps) {
   const rateLimitsFor = (method: string, route: string) => {
     const endpoint = config.API_RATE_LIMITS.routes[`${method} ${route}`];
     return {
@@ -256,9 +264,8 @@ export function buildApp({ config, db, chain, sep10Accounts }: AppDeps) {
   const userRateLimitBuckets = new Map<string, UserRateLimitBucket>();
   const registeredRateLimitRoutes = new Set<string>();
   const app = Fastify<Server>({
-    requestIdHeader: "x-trace-id",
     requestIdLogLabel: "trace_id",
-    genReqId: () => randomUUID(),
+    genReqId: (req) => traceIdFrom(req.headers["x-trace-id"]),
     disableRequestLogging: true,
     logger:
       config.LOG_LEVEL === "silent"
@@ -266,6 +273,7 @@ export function buildApp({ config, db, chain, sep10Accounts }: AppDeps) {
         : {
             level: config.LOG_LEVEL,
             redact: ["req.headers.authorization", "req.headers.cookie", "req.headers.x-api-key"],
+            ...(logStream ? { stream: logStream } : {}),
           },
     bodyLimit: 1024 * 1024,
     trustProxy: false,
@@ -356,11 +364,7 @@ export function buildApp({ config, db, chain, sep10Accounts }: AppDeps) {
   app.decorateRequest("principal", null);
   app.decorateRequest("traceId", "");
   app.addHook("onRequest", async (req) => {
-    const header = req.headers["x-trace-id"];
-    const traceId =
-      typeof header === "string" && /^[A-Za-z0-9._-]{1,128}$/.test(header) ? header : randomUUID();
-    req.traceId = traceId;
-    (req as FastifyRequest & { id: string }).id = traceId;
+    req.traceId = req.id;
   });
   app.decorateRequest("auditWritten", false);
   app.decorateRequest("auditErrorCode", null);
@@ -964,7 +968,7 @@ export function buildApp({ config, db, chain, sep10Accounts }: AppDeps) {
     const task = await withSpan(
       req.log,
       "task.create",
-      (ctx) => createTask(db, config, client, parse(createTaskRequest, req.body), ctx.traceId),
+      () => createTask(db, config, client, parse(createTaskRequest, req.body)),
       req.traceId,
     );
     reply.status(201);
@@ -1211,7 +1215,7 @@ export function buildApp({ config, db, chain, sep10Accounts }: AppDeps) {
       req.traceId,
     );
     reply.status(201);
-    return op;
+    return { ...op, sponsorship: sponsorshipOffer(config) };
   });
 
   app.get("/chain-ops/:id", async (req) =>

@@ -1,9 +1,9 @@
 import { createServer } from "node:http";
-import { allowlistLogFields } from "@agentflow/shared";
 import { loadWorkerConfig } from "./config.ts";
 import { migrate } from "./db/migrate.ts";
 import { createPool } from "./db/pool.ts";
 import { stellarGateway } from "./gateway.ts";
+import { jsonLogger } from "./observability.ts";
 import { metrics } from "./services/metrics.ts";
 import { startWorker } from "./worker.ts";
 
@@ -11,27 +11,7 @@ const config = await loadWorkerConfig();
 const db = createPool(config.DATABASE_URL);
 await migrate(db);
 const chain = stellarGateway(config);
-// Structured JSON lines, matching the API's log format.
-const line = (level: string) => (obj: unknown, msg?: string) =>
-  console.log(
-    JSON.stringify({
-      level,
-      time: Date.now(),
-      msg,
-      ...allowlistLogFields(obj, [
-        "event",
-        "traceId",
-        "spanId",
-        "span",
-        "durationMs",
-        "opId",
-        "taskId",
-        "txHash",
-        "err",
-      ]),
-    }),
-  );
-const log = { info: line("info"), warn: line("warn"), error: line("error") };
+const log = jsonLogger(config.LOG_LEVEL);
 const server = createServer((req, res) => {
   if (req.method !== "GET" || req.url !== "/metrics") {
     res.writeHead(404).end();

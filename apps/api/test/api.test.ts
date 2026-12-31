@@ -710,6 +710,57 @@ describe("transaction failures never become payments", () => {
     }
   });
 
+  it("sponsors a transaction with a realistic resource fee, up to the limit", async () => {
+    try {
+      h.chain.resourceFee = 950_000;
+      const ok = await prepareFund();
+      expect(ok.prepared.body.sponsorship).toEqual({
+        network: h.config.STELLAR_NETWORK_PASSPHRASE,
+        maxFee: h.config.SPONSOR_MAX_FEE,
+      });
+      const accepted = await call(
+        h,
+        "POST",
+        `/chain-ops/${ok.prepared.body.id}/signed`,
+        ok.client,
+        { signedXdr: sign(ok.prepared.body.xdr, ok.client.kp), sponsor: true },
+      );
+      expect(accepted.body).toMatchObject({ status: "submitted", sponsored: true });
+
+      h.chain.resourceFee = h.config.SPONSOR_MAX_FEE;
+      const tooHigh = await prepareFund();
+      const sentCount = h.chain.sent.length;
+      const refused = await call(
+        h,
+        "POST",
+        `/chain-ops/${tooHigh.prepared.body.id}/signed`,
+        tooHigh.client,
+        { signedXdr: sign(tooHigh.prepared.body.xdr, tooHigh.client.kp), sponsor: true },
+      );
+      expect(refused.status).toBe(400);
+      expect(refused.body.error.message).toContain("exceeds configured maximum");
+      expect(h.chain.sent).toHaveLength(sentCount);
+    } finally {
+      h.chain.resourceFee = 0;
+    }
+  });
+
+  it("refuses to sponsor when sponsorship is off", async () => {
+    h.config.SPONSOR_ENABLED = false;
+    try {
+      const { client, prepared } = await prepareFund();
+      expect(prepared.body.sponsorship).toBeNull();
+      const result = await call(h, "POST", `/chain-ops/${prepared.body.id}/signed`, client, {
+        signedXdr: sign(prepared.body.xdr, client.kp),
+        sponsor: true,
+      });
+      expect(result.status).toBe(400);
+      expect(result.body.error.message).toContain("not enabled");
+    } finally {
+      h.config.SPONSOR_ENABLED = true;
+    }
+  });
+
   it("marks a rejected sponsored submission failed", async () => {
     const { client, prepared } = await prepareFund();
     h.chain.next = "send_error";

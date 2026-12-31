@@ -17,6 +17,7 @@ import {
   Account,
   BASE_FEE,
   Contract,
+  SorobanDataBuilder,
   type Transaction,
   TransactionBuilder,
 } from "@stellar/stellar-sdk";
@@ -44,6 +45,8 @@ export class FakeChain implements ChainGateway {
   private dropped = new Set<string>();
   /** What happens to the next transaction that is sent. */
   next: Mode = "include";
+  /** Soroban resource fee, in stroops, added to prepared transactions. */
+  resourceFee = 0;
   now = Math.floor(Date.now() / 1000);
   closeTime = this.now;
   sent: string[] = [];
@@ -133,13 +136,16 @@ export class FakeChain implements ChainGateway {
     this.check(source, call); // simulation fails like the contract would
     const seq = this.seq.get(source) ?? 100n;
     this.seq.set(source, seq + 1n);
-    const tx = new TransactionBuilder(new Account(source, seq.toString()), {
-      fee: BASE_FEE,
+    const builder = new TransactionBuilder(new Account(source, seq.toString()), {
+      fee: String(Number(BASE_FEE) + this.resourceFee),
       networkPassphrase: this.passphrase,
     })
       .addOperation(new Contract(this.contractId).call(call.fn, ...encodeArgs(call)))
-      .setTimeout(300)
-      .build();
+      .setTimeout(300);
+    if (this.resourceFee > 0) {
+      builder.setSorobanData(new SorobanDataBuilder().setResourceFee(this.resourceFee).build());
+    }
+    const tx = builder.build();
     const hash = Buffer.from(tx.hash()).toString("hex");
     this.pending.set(hash, { source, call });
     return { xdr: tx.toXdr(), hash, source, maxTime: Number(tx.timeBounds?.maxTime) };

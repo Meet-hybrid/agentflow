@@ -1,5 +1,6 @@
 import { DEFAULT_ARTIFACT_CONTENT_TYPES } from "@agentflow/shared";
 import { resolveSecret } from "@agentflow/stellar";
+import { StrKey } from "@stellar/stellar-sdk";
 import { z } from "zod";
 import { type RuntimeKeys, vaultReader } from "./services/secretsManager.ts";
 
@@ -255,9 +256,13 @@ const envSchema = z.object({
     .transform((v) => v === "true"),
   SPONSOR_SECRET: z
     .string()
-    .regex(/^S[A-Z2-7]{55}$/, "must be a valid Stellar secret key (S..., 56 characters)")
+    .refine(
+      (key) => StrKey.isValidEd25519SecretSeed(key),
+      "must be a valid Stellar secret key (S..., 56 characters)",
+    )
     .optional(),
-  SPONSOR_MAX_FEE: z.coerce.number().int().min(100).max(Number.MAX_SAFE_INTEGER).default(10_000),
+  /** Most the sponsor pays per transaction, in stroops, including the Soroban resource fee. */
+  SPONSOR_MAX_FEE: z.coerce.number().int().min(100).max(Number.MAX_SAFE_INTEGER).default(2_000_000),
 });
 
 export type Config = z.infer<typeof envSchema> & RuntimeKeys;
@@ -327,6 +332,7 @@ export async function loadWorkerConfig(env: NodeJS.ProcessEnv = process.env) {
     EMAIL_API_URL: true,
     EMAIL_API_KEY: true,
     EMAIL_FROM: true,
+    LOG_LEVEL: true,
   });
   const parsed = schema.safeParse({
     ...env,
