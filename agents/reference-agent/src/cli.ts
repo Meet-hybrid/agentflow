@@ -62,8 +62,8 @@ import { type ExternalPluginExecutor, loadPluginExecutors } from "./plugins.ts";
 import { loadTaskRulesFile, type TaskRules } from "./task-rules.ts";
 import type { UnsafeTransactionApprover } from "./transaction-policy.ts";
 
-function payoutSigner(provider?: SecretProvider): Signer {
-  if (provider) return keypairSigner(provider.getSecret("AGENT_PAYOUT_SECRET"));
+async function payoutSigner(provider?: SecretProvider): Promise<Signer> {
+  if (provider) return keypairSigner(await provider.getSecret("AGENT_PAYOUT_SECRET"));
   const alias = process.env.AGENT_PAYOUT_STELLAR_KEY;
   if (alias) return cliSigner(alias);
   const secret = process.env.AGENT_PAYOUT_SECRET?.trim();
@@ -124,7 +124,7 @@ if (process.env.SECRETS_PROVIDER === "aws-secrets-manager") {
   process.exit(2);
 }
 const key = secretProvider
-  ? secretProvider.getSecret("AGENTFLOW_AGENT_KEY")
+  ? await secretProvider.getSecret("AGENTFLOW_AGENT_KEY")
   : process.env.AGENTFLOW_AGENT_KEY;
 if (!key) {
   console.error("AGENTFLOW_AGENT_KEY is required");
@@ -202,7 +202,7 @@ const sandbox: CreateExecutorsOptions["sandbox"] = containerTaskTypes.length
   : undefined;
 
 const apiUrl = process.env.AGENTFLOW_API_URL ?? "http://127.0.0.1:8787";
-const agentSigner = payoutSigner(secretProvider);
+const agentSigner = await payoutSigner(secretProvider);
 
 // Tool payments stay off until the operator sets a cap; from then on the
 // separate spending key is required and checked before the agent starts.

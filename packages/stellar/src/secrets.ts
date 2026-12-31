@@ -9,60 +9,65 @@
  *   SEP-10 challenge key) from NAME or a chmod-600 file at NAME_FILE.
  * - `AwsSecretsManagerProvider` reads named production credentials from AWS.
  */
-import { execFileSync } from "node:child_process";
+import { execFile, execFileSync } from "node:child_process";
 import { readFileSync, statSync } from "node:fs";
+import { promisify } from "node:util";
 import { Keypair, TransactionBuilder } from "@stellar/stellar-sdk";
 
 export interface SecretProvider {
-  getSecret(name: string): string;
-  getOptionalSecret(name: string): string | undefined;
+  getSecret(name: string): Promise<string>;
+  getOptionalSecret(name: string): Promise<string | undefined>;
 }
 
-type ReadSecret = (secretId: string) => string;
+type ReadSecret = (secretId: string) => string | Promise<string>;
+
+const run = promisify(execFile);
+
+/** Runs the AWS CLI without blocking: the API reloads its keys while serving requests. */
+async function readAwsSecret(secretId: string): Promise<string> {
+  const { stdout } = await run(
+    "aws",
+    [
+      "secretsmanager",
+      "get-secret-value",
+      "--secret-id",
+      secretId,
+      "--query",
+      "SecretString",
+      "--output",
+      "text",
+    ],
+    { encoding: "utf8", timeout: 15_000 },
+  );
+  return stdout;
+}
 
 export class AwsSecretsManagerProvider implements SecretProvider {
   private readonly env: NodeJS.ProcessEnv;
   private readonly readSecret: ReadSecret;
 
-  constructor(
-    env: NodeJS.ProcessEnv = process.env,
-    readSecret: ReadSecret = (secretId) =>
-      execFileSync(
-        "aws",
-        [
-          "secretsmanager",
-          "get-secret-value",
-          "--secret-id",
-          secretId,
-          "--query",
-          "SecretString",
-          "--output",
-          "text",
-        ],
-        { encoding: "utf8", stdio: ["ignore", "pipe", "ignore"], timeout: 15_000 },
-      ),
-  ) {
+  constructor(env: NodeJS.ProcessEnv = process.env, readSecret: ReadSecret = readAwsSecret) {
     this.env = env;
     this.readSecret = readSecret;
   }
 
-  getSecret(name: string): string {
-    const secret = this.read(name);
+  async getSecret(name: string): Promise<string> {
+    const secret = await this.read(name);
     if (secret === undefined) throw new Error(`missing required AWS secret id: ${name}`);
     return secret;
   }
 
-  getOptionalSecret(name: string): string | undefined {
+  async getOptionalSecret(name: string): Promise<string | undefined> {
     return this.read(name);
   }
 
-  private read(name: string): string | undefined {
+  private async read(name: string): Promise<string | undefined> {
     if (!/^[A-Z][A-Z0-9_]*$/.test(name)) throw new Error("invalid secret name");
     const secretId = this.env[`AWS_SECRET_ID_${name}`];
     if (!secretId?.trim()) return undefined;
 
     try {
-      const value = this.readSecret(secretId).trim();
+      const value = (await this.readSecret(secretId)).trim();
       if (!value || value === "None") throw new Error();
       return value;
     } catch {

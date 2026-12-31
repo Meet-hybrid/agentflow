@@ -97,6 +97,16 @@ counts, and SHA-256. Verification checks the archive is readable, its hash
 matches, and the selected database has the recorded migration and table counts.
 Store the dump and manifest together in protected storage.
 
+To check a running database without a dump, use live mode:
+
+```bash
+bash scripts/db-verify.sh --live
+```
+
+It only reads. It reports missing migrations, chain operations whose task is gone
+or that are still `submitted` an hour after they expired, and tasks whose status
+disagrees with their latest history event. It exits non-zero if it finds any.
+
 Restore into a freshly provisioned, empty database by setting `DATABASE_URL` to
 that database, then:
 
@@ -112,10 +122,15 @@ for confirmation and replaces objects in the archive. `--yes` suppresses the
 prompt only for an explicitly controlled automation or test harness. Neither
 command deletes backups or a database.
 
-To test the scripts without a database, set `PSQL_BIN`, `PG_DUMP_BIN`,
-`PG_RESTORE_BIN`, `SHA256SUM_BIN`, and `PNPM_BIN` to harness-provided test
-doubles. Never use production credentials or a production database for tool
-tests.
+To test the scripts, point them at a disposable Postgres server. The test creates
+and removes its own databases:
+
+```bash
+AGENTFLOW_DB_TOOLS_TEST_ADMIN_URL=postgres://agentflow:agentflow-dev@127.0.0.1:55432/agentflow_test \
+  bash scripts/test-db-tools.sh
+```
+
+Never use production credentials or a production database for tool tests.
 
 ## 4. Demo walkthrough (manual)
 

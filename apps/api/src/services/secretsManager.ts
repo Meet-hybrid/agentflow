@@ -110,8 +110,10 @@ export function awsSecretsReader(
       return env.DATABASE_URL;
     },
     auth: async () => {
-      const SEP10_SERVER_SECRET = provider.getSecret("SEP10_SERVER_SECRET");
-      const ADMIN_API_KEY = provider.getOptionalSecret("ADMIN_API_KEY");
+      const [SEP10_SERVER_SECRET, ADMIN_API_KEY] = await Promise.all([
+        provider.getSecret("SEP10_SERVER_SECRET"),
+        provider.getOptionalSecret("ADMIN_API_KEY"),
+      ]);
       try {
         Keypair.fromSecret(SEP10_SERVER_SECRET);
         if (ADMIN_API_KEY !== undefined && ADMIN_API_KEY.length < 16) throw new Error();

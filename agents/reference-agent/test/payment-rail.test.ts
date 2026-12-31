@@ -326,8 +326,8 @@ describe("Stellar x402 payment rail", () => {
 
   it("loads a spending secret from the configured provider, not local files or environment", async () => {
     const provider = {
-      getSecret: vi.fn(() => "provider-secret"),
-      getOptionalSecret: vi.fn(() => undefined),
+      getSecret: vi.fn(async () => "provider-secret"),
+      getOptionalSecret: vi.fn(async () => undefined),
     };
     expect(
       await requireToolSpendingSecret(

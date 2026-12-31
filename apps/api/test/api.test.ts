@@ -69,6 +69,9 @@ async function registerAgent(
 
 const agentWho = (a: Agent): Who => ({ token: a.key, kp: a.payout });
 
+/** Timing gaps do not show up every time, so each race runs five times. */
+const race = (name: string, fn: () => Promise<void>) => it(name, { repeats: 4 }, fn);
+
 async function releaseTogether<T>(requests: Array<() => Promise<T>>): Promise<T[]> {
   const results = await concurrently(requests);
   return results.map((result) => {
@@ -772,7 +775,7 @@ describe("idempotency and races", () => {
     await worker();
   });
 
-  it("records both agents applying to the same task when released together", async () => {
+  race("records both agents applying to the same task when released together", async () => {
     const { client, id } = await fundedTask();
     const agents = [await registerAgent(), await registerAgent()];
     const applications = await releaseTogether(
@@ -794,7 +797,7 @@ describe("idempotency and races", () => {
     expect(events.rows[0]?.n).toBe(2);
   });
 
-  it("serializes simultaneous accepts for the same application into one chain operation", async () => {
+  race("turns simultaneous accepts of one application into one chain operation", async () => {
     const { client, id } = await fundedTask();
     const applicant = await registerAgent();
     const application = await call(h, "POST", `/tasks/${id}/applications`, applicant.key, {});
@@ -843,7 +846,7 @@ describe("idempotency and races", () => {
     expect((await h.chain.readTask(funded.onchainId))?.payee).toBe(applicant.payout.publicKey());
   });
 
-  it("allows only one of simultaneous approve and reject operations to take effect", async () => {
+  race("lets only one of simultaneous approve and reject operations take effect", async () => {
     const t = await submittedTask();
     const sentBefore = h.chain.sent.length;
     const prepared = await releaseTogether([
@@ -896,7 +899,7 @@ describe("idempotency and races", () => {
     expect(history.rows[0]?.n).toBe(1);
   });
 
-  it("allows only one of simultaneous approve and dispute operations to take effect", async () => {
+  race("lets only one of simultaneous approve and dispute operations take effect", async () => {
     const t = await submittedTask();
     const sentBefore = h.chain.sent.length;
     const prepared = await releaseTogether([
@@ -945,7 +948,7 @@ describe("idempotency and races", () => {
     );
   });
 
-  it("deduplicates simultaneous disputes initiated by both task parties", async () => {
+  race("deduplicates simultaneous disputes initiated by both task parties", async () => {
     const t = await submittedTask();
     const sentBefore = h.chain.sent.length;
     const prepared = await releaseTogether([
@@ -998,7 +1001,7 @@ describe("idempotency and races", () => {
     expect(history.rows[0]?.n).toBe(1);
   });
 
-  it("deduplicates simultaneous resolutions with one chain winner", async () => {
+  race("deduplicates simultaneous resolutions with one chain winner", async () => {
     const t = await submittedTask();
     const dispute = await chainOp(h, t.id, t.client, {
       action: "dispute",
@@ -1067,7 +1070,7 @@ describe("idempotency and races", () => {
     expect(history.rows[0]?.n).toBe(1);
   });
 
-  it("reuses one prepared transaction for simultaneous identical chain-op prepares", async () => {
+  race("reuses one prepared transaction for simultaneous identical prepares", async () => {
     const t = await submittedTask();
     const prepared = await releaseTogether([
       () => call(h, "POST", `/tasks/${t.id}/chain-ops`, t.client, { action: "approve" }),
@@ -1098,7 +1101,7 @@ describe("idempotency and races", () => {
     expect((await call(h, "GET", `/tasks/${t.id}`, t.client)).body.status).toBe("paid");
   });
 
-  it("stores one submission when simultaneous requests use the same idempotency key", async () => {
+  race("stores one submission when simultaneous requests share an idempotency key", async () => {
     const t = await assignedTask();
     const body = await buildSubmission(SPEC, "race-idempotency-key");
     const submissions = await releaseTogether([
@@ -1121,7 +1124,7 @@ describe("idempotency and races", () => {
     expect(events.rows[0]?.n).toBe(1);
   });
 
-  it("keeps signed submission and worker polling consistent when released together", async () => {
+  race("keeps signed submission and worker polling consistent when run together", async () => {
     const t = await submittedTask();
     const prepared = await call(h, "POST", `/tasks/${t.id}/chain-ops`, t.client, {
       action: "approve",
@@ -1158,7 +1161,7 @@ describe("idempotency and races", () => {
     expect(review.rows).toEqual([{ decision: "approved" }]);
   });
 
-  it("expires a prepared transaction exactly once when expiration races signed submission", async () => {
+  race("expires a prepared transaction once when expiry races a signed submission", async () => {
     const t = await submittedTask();
     const prepared = await call(h, "POST", `/tasks/${t.id}/chain-ops`, t.client, {
       action: "approve",
@@ -1198,7 +1201,7 @@ describe("idempotency and races", () => {
     expect(history.rows[0]?.n).toBe(1);
   });
 
-  it("indexes one event when two workers process the same event page together", async () => {
+  race("indexes one event when two workers process the same event page together", async () => {
     const t = await submittedTask();
     const dispute = await chainOp(h, t.id, t.client, {
       action: "dispute",
@@ -1263,7 +1266,7 @@ describe("idempotency and races", () => {
     expect((await h.chain.readTask(task.onchainId))?.state).toBe("Resolved");
   });
 
-  it("concurrent accepts assign exactly one agent", async () => {
+  race("concurrent accepts assign exactly one agent", async () => {
     const { client, id } = await fundedTask();
     const [a1, a2] = [await registerAgent(), await registerAgent()];
     const ap1 = await call(h, "POST", `/tasks/${id}/applications`, a1.key, {});

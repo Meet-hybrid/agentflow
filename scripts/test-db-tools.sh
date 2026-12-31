@@ -93,6 +93,21 @@ expect_failure() {
   printf 'ok: %s\n' "$description"
 }
 
+# Also checks that the command failed for the expected reason.
+expect_failure_with() {
+  local description="$1" reason="$2" output
+  shift 2
+  if output="$("$@" 2>&1)"; then
+    fail "$description unexpectedly succeeded"
+  fi
+  [[ "$output" == *"$reason"* ]] || fail "$description failed for another reason: $output"
+  printf 'ok: %s\n' "$description"
+}
+
+source_sql() {
+  "$PSQL_BIN" -Xq --set=ON_ERROR_STOP=1 --dbname="$source_url" "$@" >/dev/null
+}
+
 database_prefix="agentflow_db_tools_test_${$}_${RANDOM}"
 source_database="${database_prefix}_source"
 restore_database="${database_prefix}_restore"
@@ -118,6 +133,22 @@ create table public.db_tools_test_rows (
 insert into public.db_tools_test_rows (id, payload) values
   ('alpha', 'first seeded row'),
   ('beta', 'second seeded row');
+insert into users (id, stellar_address)
+values ('00000000-0000-4000-8000-000000000001', 'G' || repeat('A', 55));
+insert into tasks (id, onchain_id, client_id, title, description, acceptance_criteria, task_type,
+  spec, spec_sha256, asset_code, asset_contract, amount, deadline, max_duration_seconds, status)
+values ('00000000-0000-4000-8000-000000000002', repeat('a', 64),
+  '00000000-0000-4000-8000-000000000001', 'Seeded task', 'Seeded', 'Seeded', 'csv-aggregate',
+  '{}', repeat('b', 64), 'XLM', 'C' || repeat('A', 55), 1, now() + interval '1 day', 60, 'open');
+insert into task_events (task_id, actor_type, action, from_status, to_status)
+values ('00000000-0000-4000-8000-000000000002', 'system', 'create', null, 'draft'),
+  ('00000000-0000-4000-8000-000000000002', 'chain', 'sync', 'draft', 'open'),
+  ('00000000-0000-4000-8000-000000000002', 'agent', 'apply', null, null);
+insert into chain_ops (id, task_id, action, contract_fn, signer, requested_by_type,
+  requested_by_id, status, tx_hash, unsigned_xdr, max_time, from_status)
+values ('00000000-0000-4000-8000-000000000003', '00000000-0000-4000-8000-000000000002', 'refund',
+  'refund', 'G' || repeat('A', 55), 'user', '00000000-0000-4000-8000-000000000001', 'submitted',
+  'seeded-tx', 'seeded-xdr', now() + interval '5 minutes', 'open');
 SQL
 
 DATABASE_URL="$source_url" "$BASH" "$SCRIPT_DIR/db-backup.sh" "$dump"
@@ -166,11 +197,28 @@ restored_rows="$("$PSQL_BIN" -XAt --dbname="$restore_url" \
 [[ "$source_rows" == "$restored_rows" ]] || fail "restored rows do not match the seeded source rows"
 printf 'ok: restored rows match the source\n'
 
+# Live mode checks the current database without a dump.
+live_check=(env DATABASE_URL="$source_url" "$BASH" "$SCRIPT_DIR/db-verify.sh" --live)
+"${live_check[@]}"
+source_sql -c "update chain_ops set max_time = now() - interval '2 hours'"
+expect_failure_with "finding an operation still submitted after it expired" \
+  "orphaned chain operation" "${live_check[@]}"
+source_sql -c "update chain_ops set status = 'confirmed'"
+source_sql -c "update tasks set status = 'paid'"
+expect_failure_with "finding a task that disagrees with its history" \
+  "task state disagrees with its history" "${live_check[@]}"
+source_sql -c "update tasks set status = 'open'"
+"${live_check[@]}"
+expect_failure "rejecting a live check when Postgres is unreachable" \
+  env DATABASE_URL="postgres://127.0.0.1:1/unreachable" "$BASH" "$SCRIPT_DIR/db-verify.sh" --live
+
 latest_migration="$("$PSQL_BIN" -XAt --dbname="$source_url" \
   -c 'select name from schema_migrations order by name desc limit 1')"
 [[ -n "$latest_migration" ]] || fail "source database has no applied migration"
-"$PSQL_BIN" -X --set=ON_ERROR_STOP=1 --set=migration="$latest_migration" \
-  --dbname="$source_url" -c "delete from schema_migrations where name = :'migration'" >/dev/null
+source_sql --set=migration="$latest_migration" \
+  <<< "delete from schema_migrations where name = :'migration'"
+expect_failure_with "finding a missing migration in a live database" \
+  "missing migration: $latest_migration" "${live_check[@]}"
 missing_migration_dump="$work_dir/missing-migration.dump"
 DATABASE_URL="$source_url" "$BASH" "$SCRIPT_DIR/db-backup.sh" "$missing_migration_dump"
 

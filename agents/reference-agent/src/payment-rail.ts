@@ -87,7 +87,7 @@ export async function requireToolSpendingSecret(
   provider?: SecretProvider,
 ) {
   const secret = provider
-    ? provider.getSecret("AGENT_TOOL_SPENDING_SECRET")
+    ? await provider.getSecret("AGENT_TOOL_SPENDING_SECRET")
     : env.AGENT_TOOL_SPENDING_SECRET?.trim();
   if (!secret) {
     throw new Error("set AGENT_TOOL_SPENDING_SECRET for the separate tool spending key");
