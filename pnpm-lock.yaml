@@ -7,6 +7,7 @@ settings:
 overrides:
   axios@>=1.7.6 <1.21.0: ^1.21.0
   es-toolkit@>=1.26.0 <1.53.1: ^1.53.1
+  ws@>=8.0.0 <8.23.4: ^8.23.4
   zod@<4.6.6: 4.6.7
 
 importers:
@@ -2518,12 +2519,12 @@ packages:
   isomorphic-ws@4.0.1:
     resolution: {integrity: sha512-BhBvN2MBpWTaSHdWRb/bwdZJ1WaehQ2L1KngkCkfLUGF0mAWAT1sQUQacEmQ0jXkFw/czDXPNQSL5u2/Krsz1w==}
     peerDependencies:
-      ws: '*'
+      ws: ^8.23.4
 
   isows@1.0.7:
     resolution: {integrity: sha512-I1fSfDCZL5P0v33sVqeTDSpcstAg/N+wF5HS033mogOVIp4B+oHC7oOCsA3axAbBSGTJ8QubbNmnIRN/h8U7hg==}
     peerDependencies:
-      ws: '*'
+      ws: ^8.23.4
 
   jayson@4.3.0:
     resolution: {integrity: sha512-AauzHcUcqs8OBnCHOkJY280VaTiCm57AbuO7lqzcw7JapGj50BisE3xhksye4zlTSR1+1tAz67wLTl8tEH1obQ==}
@@ -3533,18 +3534,6 @@ packages:
     peerDependencies:
       bufferutil: ^4.0.1
       utf-8-validate: ^5.0.2
-    peerDependenciesMeta:
-      bufferutil:
-        optional: true
-      utf-8-validate:
-        optional: true
-
-  ws@8.23.1:
-    resolution: {integrity: sha512-1rzWDSN0NOi3tpwgHsQExjWRoKUGtjCkJ2gZRaaRtzhYLboMytOI9pj9PU7yCgY37auqdd4OyLofZDbkeuZmPA==}
-    engines: {node: '>=10.0.0'}
-    peerDependencies:
-      bufferutil: ^4.0.1
-      utf-8-validate: '>=5.0.2'
     peerDependenciesMeta:
       bufferutil:
         optional: true
@@ -6692,9 +6681,9 @@ snapshots:
     dependencies:
       ws: 7.5.16(bufferutil@4.3.0)(utf-8-validate@6.2.0)
 
-  isows@1.0.7(ws@8.23.1(bufferutil@4.3.0)(utf-8-validate@6.2.0)):
+  isows@1.0.7(ws@8.23.4(bufferutil@4.3.0)(utf-8-validate@6.2.0)):
     dependencies:
-      ws: 8.23.1(bufferutil@4.3.0)(utf-8-validate@6.2.0)
+      ws: 8.23.4(bufferutil@4.3.0)(utf-8-validate@6.2.0)
 
   jayson@4.3.0(bufferutil@4.3.0)(utf-8-validate@6.2.0):
     dependencies:
@@ -7528,9 +7517,9 @@ snapshots:
       '@scure/bip32': 1.7.0
       '@scure/bip39': 1.6.0
       abitype: 1.2.3(typescript@7.1.2)(zod@4.6.7)
-      isows: 1.0.7(ws@8.23.1(bufferutil@4.3.0)(utf-8-validate@6.2.0))
+      isows: 1.0.7(ws@8.23.4(bufferutil@4.3.0)(utf-8-validate@6.2.0))
       ox: 0.16.9(typescript@7.1.2)(zod@4.6.7)
-      ws: 8.23.1(bufferutil@4.3.0)(utf-8-validate@6.2.0)
+      ws: 8.23.4(bufferutil@4.3.0)(utf-8-validate@6.2.0)
     optionalDependencies:
       typescript: 7.1.2
     transitivePeerDependencies:
@@ -7618,11 +7607,6 @@ snapshots:
       strip-ansi: 6.0.1
 
   ws@7.5.16(bufferutil@4.3.0)(utf-8-validate@6.2.0):
-    optionalDependencies:
-      bufferutil: 4.3.0
-      utf-8-validate: 6.2.0
-
-  ws@8.23.1(bufferutil@4.3.0)(utf-8-validate@6.2.0):
     optionalDependencies:
       bufferutil: 4.3.0
       utf-8-validate: 6.2.0
