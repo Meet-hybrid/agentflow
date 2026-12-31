@@ -147,6 +147,7 @@ import {
 import { metrics, withSpan } from "./services/metrics.ts";
 import { platformMetrics } from "./services/platformMetrics.ts";
 import { previousKeys } from "./services/secretsManager.ts";
+import { formatTaskCsv, parseTaskCsv, type TaskImportRow } from "./services/task-transfer.ts";
 import {
   agentReputation,
   apply,
@@ -156,6 +157,7 @@ import {
   createSubmission,
   createTask,
   getSubmissionRevision,
+  getTask,
   getTaskReview,
   listApplications,
   listSubmissionRevisions,
@@ -171,7 +173,6 @@ import {
   updateDraft,
   withdrawApplication,
 } from "./services/tasks.ts";
-import { formatTaskCsv, parseTaskCsv, type TaskImportRow } from "./services/task-transfer.ts";
 import {
   acceptTeamMembership,
   addTeamMember,
@@ -232,6 +233,10 @@ function parse<S extends z.ZodType>(schema: S, value: unknown): z.infer<S> {
 
 const idParams = z.object({ id: uuid });
 const applicationParams = z.object({ id: uuid, applicationId: uuid });
+const taskImportBatch = z.union([
+  z.array(z.unknown()).max(100),
+  z.object({ tasks: z.array(z.unknown()).max(100) }),
+]);
 
 export function buildApp({ config, db, chain, sep10Accounts }: AppDeps) {
   const rateLimitsFor = (method: string, route: string) => {
@@ -984,10 +989,13 @@ export function buildApp({ config, db, chain, sep10Accounts }: AppDeps) {
 
   app.get("/tasks/export", async (req, reply) => {
     const client = user(req);
-    const format = parse(z.object({ format: z.enum(["json", "csv"]).default("json") }), req.query)
-      .format;
-    const filters = parse(taskListQuery, { ...req.query, mine: "client" });
-    const matches = await listTasks(db, config, client, filters);
+    const format = parse(
+      z.object({ format: z.enum(["json", "csv"]).default("json") }),
+      req.query,
+    ).format;
+    const filters = parse(taskListQuery, { ...(req.query as object), mine: "client" });
+    const listed = await listTasks(db, config, client, filters);
+    const matches = Array.isArray(listed) ? listed : listed.items;
     const tasks = await Promise.all(
       matches.map(async ({ id }) => {
         const task = await getTask(db, id);

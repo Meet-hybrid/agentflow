@@ -764,14 +764,16 @@ describe("idempotency and races", () => {
     const ap1 = await call(h, "POST", `/tasks/${id}/applications`, a1.key, {});
     const ap2 = await call(h, "POST", `/tasks/${id}/applications`, a2.key, {});
     const prepared = await concurrently([
-      () => call(h, "POST", `/tasks/${id}/chain-ops`, client, {
-        action: "accept_application",
-        applicationId: ap1.body.id,
-      }),
-      () => call(h, "POST", `/tasks/${id}/chain-ops`, client, {
-        action: "accept_application",
-        applicationId: ap2.body.id,
-      }),
+      () =>
+        call(h, "POST", `/tasks/${id}/chain-ops`, client, {
+          action: "accept_application",
+          applicationId: ap1.body.id,
+        }),
+      () =>
+        call(h, "POST", `/tasks/${id}/chain-ops`, client, {
+          action: "accept_application",
+          applicationId: ap2.body.id,
+        }),
     ]);
     const preparedResponses = prepared.map((result) =>
       result.status === "fulfilled" ? result.value : { status: 500, body: {} },
@@ -780,10 +782,11 @@ describe("idempotency and races", () => {
     const submitted = await concurrently(
       preparedResponses
         .filter((result) => result.status === 201)
-        .map((p) => () =>
-          call(h, "POST", `/chain-ops/${p.body.id}/signed`, client, {
-            signedXdr: sign(p.body.xdr, client.kp),
-          }),
+        .map(
+          (p) => () =>
+            call(h, "POST", `/chain-ops/${p.body.id}/signed`, client, {
+              signedXdr: sign(p.body.xdr, client.kp),
+            }),
         ),
     );
     const results = submitted.map((result) =>

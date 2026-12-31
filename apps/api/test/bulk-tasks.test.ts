@@ -31,7 +31,10 @@ describe("bulk task transfer", () => {
 
   it("exports only the caller's filtered tasks in JSON and CSV and accepts CSV imports", async () => {
     const imported = await call(h, "POST", "/tasks/import", client, {
-      tasks: [taskBody({ title: "Export this task" }), taskBody({ title: "Do not export this task" })],
+      tasks: [
+        taskBody({ title: "Export this task" }),
+        taskBody({ title: "Do not export this task" }),
+      ],
     });
     const [exportedId, hiddenId] = imported.body.results.map(
       (result: { taskId: string }) => result.taskId,

@@ -75,9 +75,9 @@ export function parseTaskCsv(input: string): TaskImportRow[] {
   } catch (error) {
     throw new Error(`invalid CSV: ${(error as Error).message}`);
   }
-  const headers = records.shift()?.map((header, index) =>
-    index === 0 ? header.replace(/^\uFEFF/, "") : header,
-  );
+  const headers = records
+    .shift()
+    ?.map((header, index) => (index === 0 ? header.replace(/^\uFEFF/, "") : header));
   const required = CSV_COLUMNS.filter((column) => column !== "hiddenTests");
   if (
     !headers ||
@@ -88,9 +88,7 @@ export function parseTaskCsv(input: string): TaskImportRow[] {
     throw new Error("CSV header must contain the supported task fields");
   }
 
-  const nonemptyRows = records.filter(
-    (row) => !(row.length === 1 && (row[0] ?? "").trim() === ""),
-  );
+  const nonemptyRows = records.filter((row) => !(row.length === 1 && (row[0] ?? "").trim() === ""));
   if (nonemptyRows.length > 100) throw new Error("CSV import is limited to 100 rows");
   return nonemptyRows.map((cells) => {
     if (cells.length !== headers.length) return { error: "CSV row has the wrong number of fields" };
@@ -116,6 +114,7 @@ export function parseTaskCsv(input: string): TaskImportRow[] {
 function csvCell(value: unknown): string {
   const text =
     typeof value === "string" ? value : value === undefined ? "" : (JSON.stringify(value) ?? "");
+  // biome-ignore lint/suspicious/noControlCharactersInRegex: leading control characters can hide a formula
   const safe = /^[\u0000-\u0020]*[=+\-@]/.test(text) ? `'${text}` : text;
   return /[",\r\n]/.test(safe) ? `"${safe.replace(/"/g, '""')}"` : safe;
 }
@@ -123,9 +122,7 @@ function csvCell(value: unknown): string {
 export function formatTaskCsv(tasks: Array<Record<string, unknown>>): string {
   const lines = [
     CSV_COLUMNS.map(csvCell).join(","),
-    ...tasks.map((task) =>
-      CSV_COLUMNS.map((column) => csvCell(task[column])).join(","),
-    ),
+    ...tasks.map((task) => CSV_COLUMNS.map((column) => csvCell(task[column])).join(",")),
   ];
   return `${lines.join("\r\n")}\r\n`;
 }
