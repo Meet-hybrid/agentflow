@@ -15,6 +15,8 @@
  *   AGENT_TOOL_SPENDING_SECRET_FILE or AGENT_TOOL_SPENDING_SECRET
  *                              separate x402 key (chmod 600 file on POSIX; env on Windows);
  *                              required once the config file sets a tool spending cap
+ *   SECRETS_PROVIDER           aws-secrets-manager reads all three keys from AWS instead,
+ *                              using AWS_SECRET_ID_*; required with NODE_ENV=production
  *   AGENT_TOOL_PAYMENT_NETWORK Stellar x402 network (default stellar:testnet)
  *   AGENT_MIN_REWARD           minimum reward to apply for (default 1)
  *   AGENT_CONFIG_FILE          JSON file with operator task rules: minimum
@@ -44,7 +46,14 @@
  */
 import { delimiter, dirname } from "node:path";
 import { createInterface } from "node:readline/promises";
-import { cliSigner, keypairSigner, resolveSecret, type Signer } from "@agentflow/stellar";
+import {
+  AwsSecretsManagerProvider,
+  cliSigner,
+  keypairSigner,
+  resolveSecret,
+  type SecretProvider,
+  type Signer,
+} from "@agentflow/stellar";
 import { ReferenceAgent } from "./agent.ts";
 import { ApiClient } from "./api-client.ts";
 import { ClaudeCodeWriter } from "./executors/claude-writer.ts";
@@ -58,7 +67,8 @@ import { type ExternalPluginExecutor, loadPluginExecutors } from "./plugins.ts";
 import { loadTaskRulesFile, type TaskRules } from "./task-rules.ts";
 import type { UnsafeTransactionApprover } from "./transaction-policy.ts";
 
-function payoutSigner(): Signer {
+async function payoutSigner(provider?: SecretProvider): Promise<Signer> {
+  if (provider) return keypairSigner(await provider.getSecret("AGENT_PAYOUT_SECRET"));
   const alias = process.env.AGENT_PAYOUT_STELLAR_KEY;
   if (alias) return cliSigner(alias);
   const secret = resolveSecret("AGENT_PAYOUT_SECRET");
@@ -110,7 +120,19 @@ const approveUnsafeTransaction: UnsafeTransactionApprover | undefined =
     : undefined;
 
 const command = process.argv[2] ?? "run";
-const key = process.env.AGENTFLOW_AGENT_KEY;
+let secretProvider: SecretProvider | undefined;
+if (process.env.SECRETS_PROVIDER === "aws-secrets-manager") {
+  secretProvider = new AwsSecretsManagerProvider(process.env);
+} else if (process.env.NODE_ENV === "production") {
+  console.error("SECRETS_PROVIDER=aws-secrets-manager is required in production");
+  process.exit(2);
+} else if (process.env.SECRETS_PROVIDER && process.env.SECRETS_PROVIDER !== "environment") {
+  console.error("the reference agent supports AWS Secrets Manager as its production provider");
+  process.exit(2);
+}
+const key = secretProvider
+  ? await secretProvider.getSecret("AGENTFLOW_AGENT_KEY")
+  : process.env.AGENTFLOW_AGENT_KEY;
 if (!key) {
   console.error("AGENTFLOW_AGENT_KEY is required");
   process.exit(2);
@@ -187,7 +209,7 @@ const sandbox: CreateExecutorsOptions["sandbox"] = containerTaskTypes.length
   : undefined;
 
 const apiUrl = process.env.AGENTFLOW_API_URL ?? "http://127.0.0.1:8787";
-const agentSigner = payoutSigner();
+const agentSigner = await payoutSigner(secretProvider);
 
 // Tool payments stay off until the operator sets a cap; from then on the
 // separate spending key is required and checked before the agent starts.
@@ -199,7 +221,7 @@ if (
   try {
     const apiClient = new ApiClient({ baseUrl: apiUrl, token: key });
     const rail = new X402StellarPaymentRail({
-      spendingSecret: await requireToolSpendingSecret(),
+      spendingSecret: await requireToolSpendingSecret(process.env, secretProvider),
       network: process.env.AGENT_TOOL_PAYMENT_NETWORK ?? "stellar:testnet",
       stateDir: process.env.AGENT_STATE_DIR ?? ".agent-state",
       defaultCap: taskRules?.defaultToolSpendingCap,

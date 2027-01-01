@@ -9,9 +9,9 @@ import { loadConfigWithSecrets } from "./config.ts";
 import { requireAdmin } from "./services/audit.ts";
 import { previousKeys, refreshKeys, vaultReader } from "./services/secretsManager.ts";
 
-it("requires Vault in production and refuses plaintext fallback", () => {
+it("requires a secrets provider in production and refuses plaintext fallback", () => {
   expect(() => vaultReader({ NODE_ENV: "production", SEP10_SERVER_SECRET: "ignored" })).toThrow(
-    "Vault configuration required",
+    "Secrets provider configuration required",
   );
 });
 it("loads a versioned snapshot, audits without values, overlaps keys and keeps valid keys on failure", async () => {

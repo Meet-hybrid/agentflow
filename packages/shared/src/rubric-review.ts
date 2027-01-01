@@ -1,4 +1,5 @@
 import { z } from "zod";
+import { defineTaskType, verifyFormatOnly } from "./task-type.ts";
 
 const rubricCriterionSchema = z.object({
   id: z.string().regex(/^[a-z0-9][a-z0-9-]{0,39}$/),
@@ -49,3 +50,13 @@ export const rubricReviewRequest = z.object({
 
 export type RubricReviewSpec = z.infer<typeof rubricReviewSpecSchema>;
 export type RubricScores = z.infer<typeof rubricScoresSchema>;
+
+export const rubricReviewTaskType = defineTaskType({
+  name: "rubric-review",
+  version: 1,
+  specSchema: rubricReviewSpecSchema,
+  outputSchema: rubricReviewOutputSchema,
+  capabilitySchema: z.object({ taskType: z.literal("rubric-review") }),
+  verify: verifyFormatOnly,
+  executorKey: null,
+});

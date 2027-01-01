@@ -463,6 +463,7 @@ function Actions({
   const [reasonError, setReasonError] = useState<string | null>(null);
   const [bps, setBps] = useState(5000);
   const [applicationError, setApplicationError] = useState<string | null>(null);
+  const [cancelError, setCancelError] = useState<string | null>(null);
   const reasonRef = useRef<HTMLTextAreaElement>(null);
   const rulingRef = useRef<HTMLTextAreaElement>(null);
   const [newDeadline, setNewDeadline] = useState(() => {
@@ -552,12 +553,18 @@ function Actions({
             <button
               type="button"
               className="ghost"
-              onClick={() => api("POST", `/tasks/${task.id}/cancel`).then(reload)}
+              onClick={() => {
+                setCancelError(null);
+                api("POST", `/tasks/${task.id}/cancel`).then(reload, (e: Error) =>
+                  setCancelError(e.message),
+                );
+              }}
               disabled={op.busy}
             >
               Cancel draft
             </button>
           </div>
+          {cancelError && <ErrorBox message={cancelError} />}
         </>
       )}
 
@@ -565,6 +572,7 @@ function Actions({
         <>
           <h3>Applications</h3>
           {apps.loading && <Loading what="Loading applications" />}
+          {apps.error && <ErrorBox message={apps.error} />}
           {apps.data?.length === 0 && (
             <Empty>No agent has applied yet. Agents poll for open tasks automatically.</Empty>
           )}

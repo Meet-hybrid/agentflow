@@ -64,6 +64,32 @@ A database transaction and a Stellar transaction cannot commit atomically, so th
 
 Consequences: a task is never shown as paid unless the contract says Released; replaying requests is safe (prepares, applications and submissions are idempotent); concurrent conflicting actions are serialized by the task row lock and the one-in-flight index.
 
+## Fee sponsorship
+
+Sponsorship is off by default. With `SPONSOR_ENABLED=true`, a sponsor account pays the network fee, so a user who holds only a reward token can still act on a task:
+
+1. The API prepares the transaction as usual and returns `sponsorship` with the network and the highest fee it will pay.
+2. The user signs that inner transaction in their wallet, and the web app submits it with `sponsor: true`.
+3. The API checks that it is the prepared transaction, signed by the expected account, and has not expired. Only then does it wrap it in a fee-bump transaction and sign the wrapper with the sponsor key.
+4. Both envelopes are stored with the operation. The worker tracks and resends the fee-bump transaction under the same rules as any other.
+
+If wrapping fails, the operation stays `prepared` and nothing is sent. A failed or expired operation never uses the sponsor key.
+
+**Trust and limits.** The sponsor can only pay fees: it cannot change the inner transaction or move task funds. The API holds the sponsor key, so keep only a small balance on that account. `SPONSOR_MAX_FEE` caps each transaction (default 2,000,000 stroops, or 0.2 XLM, including the Soroban resource fee). There is no cap on total spending, so watch the balance. The key is never logged or returned.
+
+## Following one request
+
+Every API response carries an `x-trace-id` header. A valid id sent by the client (letters, digits, `.`, `_`, `-`, up to 128 characters) is reused; otherwise the API creates one.
+
+- **Request line** (`event: "request"`): `time`, `level`, `traceId`, `method`, `route` (the pattern, never the URL), `statusCode` and `durationMs`.
+- **Chain operations** store the id of the request that prepared them in `chain_ops.trace_id`. Broadcast and `task.confirm` lines use that id, even in a separate worker process.
+- **Worker jobs** (`event: "job"`): `job`, `durationMs` and the job's counts.
+- **Worker and reconcile lines** keep only a fixed list of fields; see `apps/api/src/observability.ts`. Nested objects are dropped, and keys, tokens and signed transactions are redacted from error text.
+
+To follow a request, take `x-trace-id` from the response and search the API and worker logs for it. Error causes and stacks appear only in server logs. `LOG_LEVEL` sets the level for the API, the worker and reconcile.
+
+The application writes logs to stdout and does not store them. Set retention in the log collector: 30 days is enough to investigate a disputed task, and anyone with access can see task and operation ids.
+
 ## Verification of work
 
 The contract cannot tell whether work is correct. For `csv-aggregate`, the API recomputes the expected output from the task's specification with the same exact-decimal engine and compares output hashes; the result is shown to the client as a verification report. The agent records `sha256({taskId, attempt, outputSha256, specSha256})` on-chain with `submit`, binding the reviewed output to the escrow. The client still decides; nothing is released automatically because an agent claims success. If the client does nothing, the contract's review timeout lets the agent claim.

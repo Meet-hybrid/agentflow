@@ -2,7 +2,7 @@ import { randomUUID } from "node:crypto";
 import { chmod, mkdir, open, readFile, rename, stat, unlink, writeFile } from "node:fs/promises";
 import { join } from "node:path";
 import { setTimeout as delay } from "node:timers/promises";
-import { toBaseUnits } from "@agentflow/stellar";
+import { type SecretProvider, toBaseUnits } from "@agentflow/stellar";
 import {
   decodePaymentRequiredHeader,
   decodePaymentResponseHeader,
@@ -82,7 +82,11 @@ const LOCK_TIMEOUT_MS = 120_000;
 const STALE_LOCK_MS = 30_000;
 const processQueues = new Map<string, Promise<void>>();
 
-export async function requireToolSpendingSecret(env: NodeJS.ProcessEnv = process.env) {
+export async function requireToolSpendingSecret(
+  env: NodeJS.ProcessEnv = process.env,
+  provider?: SecretProvider,
+) {
+  if (provider) return provider.getSecret("AGENT_TOOL_SPENDING_SECRET");
   const path = env.AGENT_TOOL_SPENDING_SECRET_FILE;
   const secret = path ? await readProtectedSecret(path) : env.AGENT_TOOL_SPENDING_SECRET?.trim();
   if (!secret) {

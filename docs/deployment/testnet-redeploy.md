@@ -23,6 +23,12 @@ The first two addresses must match the last two, in the same order.
 creates new keys without asking when it cannot find them, and deploys with whatever
 keys it finds, so a different computer changes who controls the contract.
 
+If the keys are kept in AWS Secrets Manager instead, set
+`SECRETS_PROVIDER=aws-secrets-manager`, `AWS_SECRET_ID_DEPLOYER_SECRET` and
+`AWS_SECRET_ID_ARBITER_SECRET`. The script uses the keys without storing them on
+this computer. Check that the secret IDs hold
+the keys for `admin` and `arbiter` before you deploy.
+
 ## 2. Check the tools
 
 ```bash
@@ -62,6 +68,8 @@ gh pr create --fill
 1. Set `ESCROW_CONTRACT_ID`, `ARBITER_ADDRESS`, `ASSETS` and
    `SEP10_SERVER_SECRET_FILE` from the script output. The last one is a file
    path, so that file must exist on the server.
+   With AWS, set `SECRETS_PROVIDER=aws-secrets-manager` and
+   `AWS_SECRET_ID_SEP10_SERVER_SECRET` in place of the file.
 2. Run the migrations: `pnpm --filter @agentflow/api run migrate`
 3. Restart the API and check that `/health` returns `{ "ok": true }`.
 

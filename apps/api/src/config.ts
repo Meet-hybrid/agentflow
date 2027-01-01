@@ -1,7 +1,8 @@
 import { DEFAULT_ARTIFACT_CONTENT_TYPES } from "@agentflow/shared";
 import { resolveSecret } from "@agentflow/stellar";
+import { StrKey } from "@stellar/stellar-sdk";
 import { z } from "zod";
-import { type RuntimeKeys, vaultReader } from "./services/secretsManager.ts";
+import { type RuntimeKeys, secretsReader } from "./services/secretsManager.ts";
 
 const requiredString = (invalid: string) =>
   z.string({
@@ -248,12 +249,26 @@ const envSchema = z.object({
       }
       return parsed.data;
     }),
+  /** Optional fee-bump sponsorship; the sponsor key pays network fees. */
+  SPONSOR_ENABLED: z
+    .enum(["true", "false"])
+    .default("false")
+    .transform((v) => v === "true"),
+  SPONSOR_SECRET: z
+    .string()
+    .refine(
+      (key) => StrKey.isValidEd25519SecretSeed(key),
+      "must be a valid Stellar secret key (S..., 56 characters)",
+    )
+    .optional(),
+  /** Most the sponsor pays per transaction, in stroops, including the Soroban resource fee. */
+  SPONSOR_MAX_FEE: z.coerce.number().int().min(100).max(Number.MAX_SAFE_INTEGER).default(2_000_000),
 });
 
 export type Config = z.infer<typeof envSchema> & RuntimeKeys;
 
 export function loadConfig(env: NodeJS.ProcessEnv = process.env): Config {
-  // The SEP-10 key may come from the environment or a chmod-600 file.
+  // Signing keys may come from the environment or a chmod-600 file.
   let sep10Secret: string | undefined;
   let sep10SecretProblem: string | undefined;
   try {
@@ -262,27 +277,40 @@ export function loadConfig(env: NodeJS.ProcessEnv = process.env): Config {
     const field = env.SEP10_SERVER_SECRET_FILE ? "SEP10_SERVER_SECRET_FILE" : "SEP10_SERVER_SECRET";
     sep10SecretProblem = `  ${field}: ${e instanceof Error ? e.message : String(e)}`;
   }
+  let sponsorSecret: string | undefined;
+  let sponsorSecretProblem: string | undefined;
+  try {
+    sponsorSecret = resolveSecret("SPONSOR_SECRET", env);
+  } catch (e) {
+    const field = env.SPONSOR_SECRET_FILE ? "SPONSOR_SECRET_FILE" : "SPONSOR_SECRET";
+    sponsorSecretProblem = `  ${field}: ${e instanceof Error ? e.message : String(e)}`;
+  }
 
   const parsed = envSchema.safeParse({
     ...env,
     SEP10_SERVER_SECRET: sep10Secret,
+    SPONSOR_SECRET: sponsorSecret,
   });
   const problems = parsed.success
     ? []
     : parsed.error.issues.map((i) => `  ${i.path.join(".") || "(root)"}: ${i.message}`);
   if (sep10SecretProblem) problems.push(sep10SecretProblem);
+  if (sponsorSecretProblem) problems.push(sponsorSecretProblem);
   if (problems.length > 0 || !parsed.success) {
     throw new Error(`invalid configuration:\n${problems.join("\n")}`);
+  }
+  if (parsed.data.SPONSOR_ENABLED && !parsed.data.SPONSOR_SECRET) {
+    throw new Error("invalid configuration:\n  SPONSOR_SECRET: required when SPONSOR_ENABLED=true");
   }
   return parsed.data;
 }
 
 export async function loadConfigWithSecrets(
   env: NodeJS.ProcessEnv = process.env,
-  vault = vaultReader(env),
+  secrets = secretsReader(env),
 ): Promise<Config> {
-  if (!vault) return loadConfig(env);
-  const [DATABASE_URL, keys] = await Promise.all([vault.database(), vault.auth()]);
+  if (!secrets) return loadConfig(env);
+  const [DATABASE_URL, keys] = await Promise.all([secrets.database(), secrets.auth()]);
   return loadConfig({
     ...env,
     DATABASE_URL,
@@ -292,7 +320,7 @@ export async function loadConfigWithSecrets(
 }
 
 export async function loadWorkerConfig(env: NodeJS.ProcessEnv = process.env) {
-  const vault = vaultReader(env);
+  const secrets = secretsReader(env);
   const schema = envSchema.pick({
     HOST: true,
     DATABASE_URL: true,
@@ -304,10 +332,11 @@ export async function loadWorkerConfig(env: NodeJS.ProcessEnv = process.env) {
     EMAIL_API_URL: true,
     EMAIL_API_KEY: true,
     EMAIL_FROM: true,
+    LOG_LEVEL: true,
   });
   const parsed = schema.safeParse({
     ...env,
-    DATABASE_URL: vault ? await vault.database() : env.DATABASE_URL,
+    DATABASE_URL: secrets ? await secrets.database() : env.DATABASE_URL,
   });
   if (!parsed.success) throw new Error("Invalid worker database or network configuration");
   return parsed.data;

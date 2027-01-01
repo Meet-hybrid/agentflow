@@ -1,4 +1,5 @@
 import { readFile } from "node:fs/promises";
+import { AwsSecretsManagerProvider, type SecretProvider } from "@agentflow/stellar";
 import { Keypair } from "@stellar/stellar-sdk";
 import { z } from "zod";
 
@@ -30,7 +31,12 @@ export function previousKeys(keys: RuntimeKeys): Keys | undefined {
 }
 
 // A Vault agent renews the token file. This process never needs write access.
-export function vaultReader(
+export interface SecretsReader {
+  database(): Promise<string>;
+  auth(): Promise<Keys>;
+}
+
+function vaultBackend(
   env: NodeJS.ProcessEnv,
   request: typeof fetch = fetch,
   audit: Audit = (event) => console.info(JSON.stringify({ time: Date.now(), ...event })),
@@ -90,6 +96,56 @@ export function vaultReader(
         return keys;
       }),
   };
+}
+
+export function awsSecretsReader(
+  env: NodeJS.ProcessEnv,
+  provider: SecretProvider = new AwsSecretsManagerProvider(env),
+): SecretsReader {
+  return {
+    database: async () => {
+      if (!env.DATABASE_URL?.trim()) {
+        throw new Error("DATABASE_URL is required when using AWS Secrets Manager");
+      }
+      return env.DATABASE_URL;
+    },
+    auth: async () => {
+      const [SEP10_SERVER_SECRET, ADMIN_API_KEY] = await Promise.all([
+        provider.getSecret("SEP10_SERVER_SECRET"),
+        provider.getOptionalSecret("ADMIN_API_KEY"),
+      ]);
+      try {
+        Keypair.fromSecret(SEP10_SERVER_SECRET);
+        if (ADMIN_API_KEY !== undefined && ADMIN_API_KEY.length < 16) throw new Error();
+      } catch {
+        throw new Error("AWS authentication secret value invalid");
+      }
+      return { SEP10_SERVER_SECRET, ADMIN_API_KEY };
+    },
+  };
+}
+
+export function secretsReader(
+  env: NodeJS.ProcessEnv,
+  request: typeof fetch = fetch,
+  audit: Audit = (event) => console.info(JSON.stringify({ time: Date.now(), ...event })),
+  awsProvider: SecretProvider = new AwsSecretsManagerProvider(env),
+): SecretsReader | undefined {
+  const name = env.SECRETS_PROVIDER;
+  if (!name && env.NODE_ENV !== "production") return undefined;
+  if (name === "vault") return vaultBackend(env, request, audit);
+  if (name === "aws-secrets-manager") return awsSecretsReader(env, awsProvider);
+  if (name === "environment" && env.NODE_ENV !== "production") return undefined;
+  throw new Error("Secrets provider configuration required");
+}
+
+// Kept for the migration CLI's existing import; the selected provider may be AWS.
+export function vaultReader(
+  env: NodeJS.ProcessEnv,
+  request: typeof fetch = fetch,
+  audit: Audit = (event) => console.info(JSON.stringify({ time: Date.now(), ...event })),
+) {
+  return secretsReader(env, request, audit);
 }
 
 export async function refreshKeys(active: RuntimeKeys, load: () => Promise<Keys>) {

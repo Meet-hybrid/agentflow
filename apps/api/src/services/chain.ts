@@ -24,12 +24,14 @@ import {
   type TaskStatus,
 } from "@agentflow/shared";
 import {
+  createFeeBump,
   type EscrowCall,
   EscrowError,
   type PreparedTx,
   type TxOutcome,
   verifySigned,
 } from "@agentflow/stellar";
+import { TransactionBuilder } from "@stellar/stellar-sdk";
 import type { Principal } from "../auth.ts";
 import type { Config } from "../config.ts";
 import { type Db, isUniqueViolation, type Tx, withTx } from "../db/pool.ts";
@@ -59,12 +61,15 @@ export interface ChainOpRow {
   tx_hash: string;
   unsigned_xdr: string;
   signed_xdr: string | null;
+  signed_inner_xdr: string | null;
   max_time: Date;
   from_status: TaskStatus;
   pending_status: TaskStatus | null;
   created_at: Date;
   error: string | null;
   ledger: number | null;
+  trace_id: string | null;
+  sponsored: boolean;
 }
 
 export function opView(op: ChainOpRow) {
@@ -267,6 +272,7 @@ export async function prepareOp(
   who: Principal,
   taskId: string,
   req: PrepareChainOpRequest,
+  traceId: string,
 ) {
   return withTx(db, async (tx) => {
     const task = await lockTask(tx, taskId);
@@ -311,8 +317,8 @@ export async function prepareOp(
     );
     const { rows } = await tx.query<ChainOpRow>(
       `insert into chain_ops (task_id, action, contract_fn, params, signer, requested_by_type, requested_by_id,
-         tx_hash, unsigned_xdr, max_time, from_status, pending_status)
-       values ($1,$2,$3,$4,$5,$6,$7,$8,$9,to_timestamp($10),$11,$12) returning *`,
+         tx_hash, unsigned_xdr, max_time, from_status, pending_status, trace_id)
+       values ($1,$2,$3,$4,$5,$6,$7,$8,$9,to_timestamp($10),$11,$12,$13) returning *`,
       [
         task.id,
         p.action,
@@ -326,6 +332,7 @@ export async function prepareOp(
         prepared.maxTime,
         task.status,
         ACTION_FOR_ROLE_PENDING[p.action] ?? null,
+        traceId,
       ],
     );
     const op = rows[0] as ChainOpRow;
@@ -398,8 +405,11 @@ export async function submitSigned(
   who: Principal,
   opId: string,
   signedXdr: string,
+  sponsor = false,
+  traceId?: string,
   log?: Parameters<typeof withSpan>[0],
 ) {
+  let alreadySubmitted = false;
   const op = await withTx(db, async (tx) => {
     const { rows } = await tx.query<ChainOpRow>(
       "select * from chain_ops where id = $1 for update",
@@ -409,16 +419,29 @@ export async function submitSigned(
     if (!op || op.requested_by_id !== who.id || op.requested_by_type !== who.kind)
       throw notFound("chain operation");
     if (op.status !== "prepared") {
-      // Re-sending the same signed tx is harmless; report current state.
-      if (op.signed_xdr === signedXdr) return op;
+      if (
+        (op.signed_inner_xdr === signedXdr && op.sponsored === sponsor) ||
+        (!op.sponsored && op.signed_xdr === signedXdr && !sponsor)
+      ) {
+        alreadySubmitted = true;
+        return op;
+      }
       throw conflict("INVALID_STATE", `operation is already ${op.status}`);
     }
     if (op.max_time.getTime() <= Date.now()) {
-      await tx.query(
-        "update chain_ops set status = 'expired', finished_at = now(), updated_at = now() where id = $1",
+      const { rowCount } = await tx.query(
+        "update chain_ops set status = 'expired', finished_at = now(), updated_at = now() where id = $1 and status = 'prepared'",
         [op.id],
       );
-      await notifyOperation(tx, op, "expired");
+      if (rowCount) {
+        await recordEvent(tx, {
+          taskId: op.task_id,
+          actor: { type: "chain" },
+          action: "prepared_expired",
+          detail: { opId: op.id, txHash: op.tx_hash },
+        });
+        await notifyOperation(tx, op, "expired");
+      }
       return null;
     }
     try {
@@ -430,6 +453,27 @@ export async function submitSigned(
     } catch (e) {
       throw badRequest((e as Error).message);
     }
+    let submittedXdr = signedXdr;
+    let submittedHash = op.tx_hash;
+    if (sponsor) {
+      if (!config.SPONSOR_ENABLED || !config.SPONSOR_SECRET) {
+        throw badRequest("transaction sponsorship is not enabled");
+      }
+      try {
+        submittedXdr = createFeeBump(
+          signedXdr,
+          config.SPONSOR_SECRET,
+          op.signer,
+          config.STELLAR_NETWORK_PASSPHRASE,
+          100,
+          config.SPONSOR_MAX_FEE,
+        );
+      } catch (e) {
+        throw badRequest((e as Error).message);
+      }
+      const feeBump = TransactionBuilder.fromXDR(submittedXdr, config.STELLAR_NETWORK_PASSPHRASE);
+      submittedHash = Buffer.from(feeBump.hash()).toString("hex");
+    }
 
     const task = await lockTask(tx, op.task_id);
     if (task.status !== op.from_status) {
@@ -440,9 +484,11 @@ export async function submitSigned(
     }
     try {
       const { rows: updated } = await tx.query<ChainOpRow>(
-        `update chain_ops set status = 'submitted', signed_xdr = $2, submitted_at = now(), updated_at = now()
+        `update chain_ops
+         set status = 'submitted', signed_xdr = $2, signed_inner_xdr = $3, tx_hash = $4,
+             sponsored = $5, submitted_at = now(), updated_at = now()
          where id = $1 returning *`,
-        [op.id, signedXdr],
+        [op.id, submittedXdr, signedXdr, submittedHash, sponsor],
       );
       if (op.pending_status) {
         await tx.query("update tasks set status = $2, updated_at = now() where id = $1", [
@@ -456,7 +502,7 @@ export async function submitSigned(
         action: `submit_${op.action}`,
         from: task.status,
         to: op.pending_status ?? task.status,
-        detail: { opId: op.id, txHash: op.tx_hash },
+        detail: { opId: op.id, txHash: submittedHash },
       });
       return updated[0] as ChainOpRow;
     } catch (e) {
@@ -468,10 +514,15 @@ export async function submitSigned(
   });
 
   if (!op) throw conflict("TX_EXPIRED", "the prepared transaction expired; prepare it again");
-  if (op.status === "submitted") {
+  if (op.status === "submitted" && !alreadySubmitted) {
     const send = () =>
-      chain.send(signedXdr).catch((e: unknown) => ({ status: "UNKNOWN", error: String(e) }));
-    const sent = await (log ? withSpan(log, "task.broadcast", send, op.task_id) : send());
+      chain.send(op.signed_xdr ?? signedXdr).catch((e: unknown) => ({
+        status: "UNKNOWN",
+        error: String(e),
+      }));
+    const sent = await (log
+      ? withSpan(log, "task.broadcast", send, op.trace_id ?? traceId)
+      : send());
     metrics.txSubmissions.inc({ outcome: sent.status.toLowerCase() });
     if (sent.status === "ERROR") {
       // Rejected before inclusion: it can never succeed.
@@ -489,7 +540,7 @@ export async function submitSigned(
     }
   }
   const { rows } = await db.query<ChainOpRow>("select * from chain_ops where id = $1", [opId]);
-  return opView(rows[0] as ChainOpRow);
+  return { ...opView(rows[0] as ChainOpRow), sponsored: (rows[0] as ChainOpRow).sponsored };
 }
 
 /** Minimal logger shape for poll diagnostics. */
@@ -514,7 +565,13 @@ export async function pollOp(
   } catch (e) {
     // Network trouble: try again later; never guess a final state.
     log?.warn(
-      { traceId: op.task_id, opId: op.id, txHash: op.tx_hash, err: String(e) },
+      {
+        event: "worker",
+        traceId: op.trace_id,
+        opId: op.id,
+        txHash: op.tx_hash,
+        err: String(e),
+      },
       "outcome check failed",
     );
     return false;
@@ -538,14 +595,18 @@ export async function pollOp(
     });
   }
   if (op.signed_xdr) {
-    await chain
-      .send(op.signed_xdr)
-      .catch((e: unknown) =>
-        log?.warn(
-          { traceId: op.task_id, opId: op.id, txHash: op.tx_hash, err: String(e) },
-          "resend failed",
-        ),
-      );
+    await chain.send(op.signed_xdr).catch((e: unknown) =>
+      log?.warn(
+        {
+          event: "worker",
+          traceId: op.trace_id,
+          opId: op.id,
+          txHash: op.tx_hash,
+          err: String(e),
+        },
+        "resend failed",
+      ),
+    );
   }
   return false;
 }

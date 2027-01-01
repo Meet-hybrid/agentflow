@@ -276,6 +276,31 @@ const routes: [string, string, string, Auth, z.ZodType?, QueryParam[]?][] = [
     "user",
     createTaskRequest,
   ],
+  ["post", "/tasks/import", "Import up to 100 JSON or CSV tasks with per-row results", "user"],
+  [
+    "get",
+    "/tasks/export",
+    "Export your own tasks with task filters in JSON or CSV",
+    "user",
+    undefined,
+    [
+      { name: "format", description: "json (default) or csv", schema: { type: "string" } },
+      {
+        name: "status",
+        description: "Task status; repeat or comma-separate for several",
+        schema: { type: "string" },
+      },
+      { name: "taskType", description: "Task type", schema: { type: "string" } },
+      { name: "asset", description: "Reward asset code", schema: { type: "string" } },
+      { name: "minReward", description: "Minimum reward (decimal)", schema: { type: "string" } },
+      { name: "maxReward", description: "Maximum reward (decimal)", schema: { type: "string" } },
+      {
+        name: "limit",
+        description: "Maximum exported rows (1-100)",
+        schema: { type: "integer", minimum: 1, maximum: 100 },
+      },
+    ],
+  ],
   [
     "patch",
     "/tasks/{id}",
