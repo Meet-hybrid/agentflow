@@ -3,10 +3,11 @@ import {
   MAX_REGEX_MATCHES,
   type RegexExtractSpec,
   regexExtractSpecSchema,
+  regexExtractTaskType,
   runRegexExtract,
   TaskInputError,
 } from "../src/index.ts";
-import { runRegexExtractIsolated } from "../src/regex-extract-runner.ts";
+import { computeTaskOutput } from "../src/task-type-runner.ts";
 
 const spec = (overrides: Partial<RegexExtractSpec> = {}): RegexExtractSpec => ({
   type: "regex-extract",
@@ -45,15 +46,17 @@ describe("regex-extract", () => {
   });
 
   it("gives the same result in the isolated runner", async () => {
-    expect(await runRegexExtractIsolated(spec(), { timeoutMs: 20_000 })).toEqual(
-      runRegexExtract(spec()),
-    );
+    expect(await computeTaskOutput(regexExtractTaskType, spec(), { timeoutMs: 20_000 })).toEqual({
+      ok: true,
+      output: runRegexExtract(spec()),
+    });
   }, 30_000);
 
   it("stops a slow pattern that passes the static check at the time limit", async () => {
     const slow = spec({ text: "a".repeat(60), pattern: "(a|a)*b" });
     expect(regexExtractSpecSchema.safeParse(slow).success).toBe(true);
-    expect(await runRegexExtractIsolated(slow, { timeoutMs: 1500 })).toEqual({
+    expect(await computeTaskOutput(regexExtractTaskType, slow, { timeoutMs: 1500 })).toEqual({
+      ok: false,
       error: expect.stringContaining("time limit exceeded"),
     });
   }, 30_000);

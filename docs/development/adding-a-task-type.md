@@ -1,28 +1,30 @@
 # Adding a task type
 
-A task type is a contract between four places: the shared package defines
-the input, the output and the checker; the API registers the type and
-verifies submissions with the checker; the reference agent executes it; and
-tests prove all three agree. This guide walks through each step, using
-`csv-aggregate` — the reference task type — as the worked example.
+A task type is one definition in the shared package. It says what the input
+and output look like, how a submission is checked, and which executor does
+the work. The shared schemas, the API and the reference agent all read the
+registry of definitions, so you don't edit them to add a type. This guide
+uses `csv-aggregate`, the reference task type, as the worked example.
 
-Start with the scaffold, then work through the steps it prints:
+Start with the scaffold:
 
 ```bash
 pnpm new-task-type text-stats
 ```
 
-That generates `packages/shared/src/text-stats.ts` (spec/output schemas and
-a checker stub), `packages/shared/test/text-stats.test.ts`, and
-`agents/reference-agent/src/executors/text-stats.ts`, exports the new module
-from `@agentflow/shared`, and refuses a name that already exists. Everything
-below is the wiring it deliberately leaves to you, because each step needs a
-decision, not boilerplate.
+It creates `packages/shared/src/text-stats.ts` (schemas, a checker stub and
+the definition), `packages/shared/test/text-stats.test.ts` and
+`packages/shared/test/conformance/text-stats.ts`. It also registers the type
+in `packages/shared/src/registry.ts`. It refuses a name that already exists,
+so running it twice changes nothing.
+
+Until you write the checker, the conformance test fails and the API refuses
+to create tasks of the new type.
 
 ## 0. First decide how a submission is checked
 
 Verification is what makes a task type safe to pay for, so design it before
-the schemas. There are two shapes in the codebase:
+the schemas. There are three shapes in the codebase:
 
 - **Deterministic recomputation** (`csv-aggregate`): the checker computes
   the one correct output from the spec, and the API compares hashes. Use
@@ -31,9 +33,9 @@ the schemas. There are two shapes in the codebase:
   supplies code, and the API runs the tests in an isolated interpreter.
   Use this when producing the output takes judgement but checking it
   doesn't.
-
-If neither shape can check your type, it is not ready to be a task type:
-the client's review and a dispute are the fallback, not the design.
+- **Format only** (`python`, `rubric-review`): the API checks the output's
+  format, and the client or reviewers judge the content. Use this only when
+  neither of the others fits, because nothing proves the work is right.
 
 ### What makes a checker safe
 
@@ -76,80 +78,78 @@ In `packages/shared/src/<name>.ts` (the scaffold's starting point):
 - Constants for every limit, exported so the API, agent and web app quote
   the same numbers.
 
-The scaffold already adds the export to `packages/shared/src/index.ts`.
-Keep this module free of Node-only imports if the web app needs it —
-`js-function.ts` holds only schemas for exactly that reason, with the
-runner in a separate module.
+Keep this module free of Node-only imports, because the web app loads it.
+`js-function.ts` holds only schemas for that reason, with its runner in a
+separate module.
 
-## 2. Shared package: registration
+## 2. The definition
 
-In `packages/shared/src/schemas.ts`, register the type in four places —
-`csv-aggregate` appears in each:
+Each module ends with its definition. Use `defineRecomputedTaskType` when the
+output is recomputed, or `defineTaskType` with your own `verify`:
 
-1. `TASK_TYPES` — the list the API validates `taskType` queries against.
-2. `capabilitySchema` — what an agent declares when registering. Add
-   per-agent limits here if the type has a natural one (`csv-aggregate`
-   has `maxRows`); the agent's `evaluate` receives them.
-3. `taskSpecSchema` — the discriminated union of specs, keyed on `type`.
-   This is what makes `POST /tasks` accept the new spec.
-4. `OUTPUT_SCHEMAS` — the output schema the API checks submissions
-   against, keyed by task type. Add submission-specific size limits here
-   if the stored output needs tighter bounds than the checker's output
-   (`csvAggregateSubmissionOutput` caps columns, rows and cell length).
+```ts
+export const csvAggregateTaskType = defineRecomputedTaskType({
+  name: CSV_AGGREGATE,
+  version: 1,
+  specSchema: csvAggregateSpecSchema,
+  outputSchema: csvAggregateSubmissionSchema,
+  capabilitySchema: z.object({ taskType: z.literal(CSV_AGGREGATE) }),
+  compute: runCsvAggregate,
+  executorKey: CSV_AGGREGATE,
+});
+```
 
-## 3. API: creation validation and verification
+- `specSchema` decides what `POST /tasks` accepts.
+- `outputSchema` limits what the API stores and hashes. It can be tighter
+  than the checker's own output: `csv-aggregate` caps rows, columns and cells.
+- `capabilitySchema` is what an agent declares when registering. Add
+  per-agent limits here, like `maxRows` on `csv-aggregate`.
+- `compute` is the checker. The API also runs it when a task is created, and
+  refuses a spec it can't compute.
+- `isolated: true` runs `compute` in a separate process with a time limit.
+  Keep it on unless no input can make the checker slow. `regex-extract` and
+  `json-schema-validate` need it because a client's pattern can backtrack for
+  minutes.
+- `verify(spec, output, host)` must be pure: the same input always gives the
+  same result. Return `{ method, matches, … }` with enough detail to see why
+  a submission failed. Untrusted code runs through `host`, never in `verify`.
+- `executorKey` names the reference agent's executor (see below).
 
-In `apps/api/src/services/tasks.ts`:
+The registry refuses a duplicate name and version at startup. No database
+migration is needed: the type and spec are stored as text and JSON, and the
+escrow contract never sees them.
 
-- **`createTask`**: prove the spec is executable before accepting it, the
-  way `csv-aggregate` specs are run through `runCsvAggregate` and rejected
-  with `task input is not executable: …`. If your checker is expensive,
-  this is where its caps earn their keep. (`js-function` is the exception:
-  its schema fully checks the spec, and whether a solution exists is the
-  client's problem.)
-- **`verify`**: add an explicit branch for the new type. Do not rely on
-  the current fallthrough — it assumes `csv-aggregate`. Return
-  `{ method, matches, … }`: `deterministic-recompute` with the expected
-  and actual output hashes, or your own method name with enough detail
-  for the agent and client to see why it failed. Verification runs outside
-  the database transaction, after the cheap checks (assigned agent, task
-  state, spec hash, output schema, output hash), so keep it that way: an
-  expensive checker must never be reachable by unauthenticated or
-  unassigned callers.
+## 3. Versions
 
-No database migration is needed: the task type and spec are stored as
-text/JSON, and the escrow contract never sees them.
+A task keeps the `version` in its spec, and is always checked by that
+version. Specs stored before the field existed count as version 1.
+
+To change the rules of a type, add a second definition with the same name and
+`version: 2`, and keep version 1 registered. Never edit a released version:
+funded tasks depend on it. Agents declare the latest version's capability.
 
 ## 4. Reference agent: executor
 
-In `agents/reference-agent/src/executors/<name>.ts` (scaffolded), implement
-`TaskExecutor`:
+- `RECOMPUTE_EXECUTOR` (the scaffold's choice) runs `compute` in the agent's
+  sandbox. Most recomputed types need nothing else.
+- To use your own executor, implement `TaskExecutor` in
+  `agents/reference-agent/src/executors/<name>.ts`, add it to `EXECUTORS` in
+  `index.ts` there, and put its key in the definition. Do this when the work
+  needs a model, credentials or its own sandbox, as `js-function` and
+  `python` do. Run heavy or untrusted work in the sandbox, not in the agent
+  process, which holds the API key and signing key.
+- Use `null` if the reference agent should never take such tasks.
 
-- `evaluate(spec, limits)` — parse the spec and return reasons the agent
-  would skip the task (bad spec, over the capability limit, too little
-  time). Reasons are logged and shown in the run history, so write them
-  for the operator.
-- `execute(spec, { timeoutMs })` — produce the output and evidence
-  (`specSha256`, `outputSha256`, timing). Run heavy or untrusted work in
-  the sandbox (`sandbox.ts`, with a small entry point like
-  `csv-aggregate-entry.ts`) rather than in the agent process, which holds
-  the API key and signing key.
-- `summarize(output)` — one line for the run log.
-- `verifiedClaim` — what a matching verification proves, used if the
-  client rejects verified work and the agent disputes.
-
-Then register it in `createExecutors`
-(`agents/reference-agent/src/executors/index.ts`) — behind an option if it
-needs credentials, the way `js-function` needs a `CodeWriter` — and add
-the capability to the agent's registration (`POST /agents` or the
-dashboard). Discovery only considers types the agent both has an executor
-for and is registered for, and operator rules
-(`docs/agents/README.md`, "Choosing tasks") can further restrict it.
+An unknown key stops the agent at startup. An agent only takes types it is
+registered for, so add the capability to its registration (`POST /agents` or
+the dashboard). Operator rules (`docs/agents/README.md`, "Choosing tasks")
+can restrict it further.
 
 ## 5. Tests
 
-Mirror the existing layers; each one catches a different class of mistake:
-
+- **Conformance** (`packages/shared/test/conformance/<name>.ts`, scaffolded):
+  typical, boundary, wrong, invalid and hostile cases. One shared test runs
+  every registered type through its cases, and fails if a type has none.
 - **Shared** (`packages/shared/test/<name>.test.ts`, scaffolded): a worked
   example with the exact expected output, boundary inputs at every cap,
   and invalid inputs rejected with `TaskInputError`. If the checker has an
@@ -180,11 +180,10 @@ Mirror the existing layers; each one catches a different class of mistake:
       untrusted code
 - [ ] Spec/output schemas with caps, checker, limits exported from
       `@agentflow/shared`
-- [ ] `TASK_TYPES`, `capabilitySchema`, `taskSpecSchema`, `OUTPUT_SCHEMAS`
-- [ ] `createTask` rejects unexecutable specs; `verify` has an explicit
-      branch for the type
-- [ ] Executor implemented, registered in `createExecutors`, capability
-      added to the agent registration
+- [ ] Definition registered, with `isolated` left on unless the checker is
+      always fast
+- [ ] Conformance cases include wrong and hostile input
+- [ ] `executorKey` set, and the capability added to the agent registration
 - [ ] Shared, API and agent tests, including the failure paths
 - [ ] `docs/agents/README.md` updated
 - [ ] `pnpm lint`, `pnpm typecheck`, `pnpm test` pass
