@@ -17,7 +17,7 @@ import {
   signIn,
   taskBody,
 } from "../../../apps/api/test/helpers.ts";
-import { ReferenceAgent } from "../src/agent.ts";
+import { type AgentConfig, ReferenceAgent } from "../src/agent.ts";
 import { createExecutors } from "../src/executors/index.ts";
 import type { CodeWriter } from "../src/executors/js-function.ts";
 import type { TaskRules } from "../src/task-rules.ts";
@@ -48,6 +48,7 @@ async function newAgent(
     capabilities?: Record<string, unknown>[];
     writer?: CodeWriter;
     taskRules?: TaskRules;
+    approveUnsafeTransaction?: AgentConfig["approveUnsafeTransaction"];
   } = {},
 ) {
   const operator = await signIn(h);
@@ -63,6 +64,7 @@ async function newAgent(
     signer: keypairSigner(payout.secret()),
     minReward,
     taskRules: opts.taskRules,
+    approveUnsafeTransaction: opts.approveUnsafeTransaction,
     stateDir: await mkdtemp(join(tmpdir(), "agentflow-agent-")),
     maxExecutionAttempts: 2,
     maxFeeStroops: 50_000_000n,
@@ -127,6 +129,31 @@ describe("reference agent", () => {
     await waitFor(async () => (await status(id)) === "paid");
   });
 
+  it("runs a regex-extract task end to end, and the platform checks the matches", async () => {
+    const { agent } = await newAgent("1", { capabilities: [{ taskType: "regex-extract" }] });
+    const { client, id } = await openTask({
+      spec: {
+        type: "regex-extract",
+        version: 1,
+        text: "order A-12, order B-7",
+        pattern: "[A-Z]-\\d+",
+        flags: "g",
+      },
+    });
+    await agent.runOnce();
+    const apps = await call(h, "GET", `/tasks/${id}/applications`, client);
+    expect(apps.body).toHaveLength(1);
+    await chainOp(h, id, client, { action: "accept_application", applicationId: apps.body[0].id });
+    await waitFor(async () => (await status(id)) === "assigned");
+    await agent.runOnce();
+    expect(await status(id)).toBe("under_review");
+    const history = await call(h, "GET", `/tasks/${id}/history`, client);
+    expect(history.body.submissions[0].output).toEqual({ matches: ["A-12", "B-7"] });
+    expect(history.body.submissions[0].verification.matches).toBe(true);
+    await chainOp(h, id, client, { action: "approve" });
+    await waitFor(async () => (await status(id)) === "paid");
+  });
+
   it("declines tasks below its minimum reward and does not apply", async () => {
     const { agent } = await newAgent("1000");
     const { client, id } = await openTask();
@@ -174,6 +201,31 @@ describe("reference agent", () => {
     );
   });
 
+  it("abandons a rejected output that was only schema-checked", async () => {
+    const { agent } = await newAgent();
+    const { client, id } = await openTask();
+    await agent.runOnce();
+    const apps = await call(h, "GET", `/tasks/${id}/applications`, client);
+    await chainOp(h, id, client, { action: "accept_application", applicationId: apps.body[0].id });
+    await waitFor(async () => (await status(id)) === "assigned");
+    await agent.runOnce();
+    expect(await status(id)).toBe("under_review");
+
+    await h.db.query(
+      `update submissions
+       set verification=jsonb_set(verification, '{method}', '"output-schema"'::jsonb)
+       where task_id=$1`,
+      [id],
+    );
+    await chainOp(h, id, client, { action: "reject", reason: "Needs substantive review" });
+    await waitFor(async () => (await status(id)) === "rejected");
+    await agent.runOnce();
+    await waitFor(async () => (await status(id)) === "open");
+
+    const history = await call(h, "GET", `/tasks/${id}/history`, client);
+    expect(history.body.disputes).toHaveLength(0);
+  });
+
   it("refuses to sign a transaction that is not the expected escrow call", async () => {
     const { agent } = await newAgent();
     const { client, id } = await openTask();
@@ -192,6 +244,33 @@ describe("reference agent", () => {
       true,
     );
     expect(await status(id)).toBe("in_progress");
+  });
+
+  it("allows an explicit operator approval for a decoded policy mismatch", async () => {
+    const approvals: { reasons: string[] }[] = [];
+    const { agent } = await newAgent("1", {
+      approveUnsafeTransaction: ({ reasons }) => {
+        approvals.push({ reasons });
+        return true;
+      },
+    });
+    const { client, id } = await openTask();
+    await agent.runOnce();
+    const apps = await call(h, "GET", `/tasks/${id}/applications`, client);
+    await chainOp(h, id, client, {
+      action: "accept_application",
+      applicationId: apps.body.at(-1).id,
+    });
+    await waitFor(async () => (await status(id)) === "assigned");
+
+    (agent as unknown as { escrowContract: string }).escrowContract = "C".padEnd(56, "A");
+    await agent.runOnce();
+
+    expect(approvals).toHaveLength(1);
+    expect(approvals[0]?.reasons.join(" ")).toContain("is not the escrow");
+    expect(
+      logs.some((entry) => entry.event === "transaction_override_approved" && entry.taskId === id),
+    ).toBe(true);
   });
 });
 

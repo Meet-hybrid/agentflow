@@ -8,7 +8,7 @@
  *   --start-ledger N   First ledger to scan (default: 1000 ledgers before tip)
  *   --fix              Update the database to match the chain (default: report only)
  */
-import { loadConfig } from "./config.ts";
+import { loadWorkerConfig } from "./config.ts";
 import { migrate } from "./db/migrate.ts";
 import { createPool } from "./db/pool.ts";
 import { stellarGateway } from "./gateway.ts";
@@ -70,7 +70,7 @@ const line =
   };
 const log = { info: line("info"), warn: line("warn"), error: line("error") };
 
-const config = loadConfig();
+const config = await loadWorkerConfig();
 const db = createPool(config.DATABASE_URL);
 await migrate(db);
 

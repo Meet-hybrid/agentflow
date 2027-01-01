@@ -15,21 +15,29 @@
     "lint": "biome check .",
     "format": "biome format --write .",
     "test": "pnpm -r --workspace-concurrency=1 run test && vitest run scripts/new-task-type.test.ts",
+    "test:migrations": "vitest run --config apps/api/vitest.config.ts apps/api/test/migrations.test.ts",
     "new-task-type": "node scripts/new-task-type.ts",
     "hygiene": "bash scripts/check-repo-hygiene.sh",
     "contract:build": "cd contracts && stellar contract build",
     "contract:test": "cd contracts && cargo test --locked",
     "db:up": "bash scripts/db.sh up",
     "db:down": "bash scripts/db.sh down",
-    "db:migrate": "pnpm --filter @agentflow/api run migrate"
+    "db:migrate": "pnpm --filter @agentflow/api run migrate",
+    "db:rollback": "pnpm --filter @agentflow/api run migrate:rollback"
   },
   "pnpm": {
-    "onlyBuiltDependencies": []
+    "onlyBuiltDependencies": [],
+    "overrides": {
+      "axios@>=1.7.6 <1.21.0": "^1.21.0",
+      "es-toolkit@>=1.26.0 <1.53.1": "^1.53.1",
+      "ws@>=8.0.0 <8.23.4": "^8.23.4",
+      "zod@<4.6.6": "4.6.7"
+    }
   },
   "devDependencies": {
-    "@biomejs/biome": "2.6.8",
+    "@biomejs/biome": "2.6.12",
     "@types/node": "26.6.12",
-    "typescript": "7.0.2",
+    "typescript": "7.1.2",
     "vitest": "5.1.2"
   }
 }

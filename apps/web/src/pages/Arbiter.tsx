@@ -77,7 +77,7 @@ export function ArbiterDisputeCard({ dispute: d }: { dispute: ArbiterDispute }) 
             · {d.formatted_amount} {d.asset_code}
           </>
         )}{" "}
-        · opened by {d.opened_by_type} {fmtDate(d.created_at)}
+        · opened by {d.opened_by_type} <time dateTime={d.created_at}>{fmtDate(d.created_at)}</time>
         <br />
         <q className="muted">{d.reason}</q>
         {d.onchain_evidence_digest && (
@@ -131,10 +131,18 @@ export function Arbiter() {
             Rule against the task's acceptance criteria, the submitted output and the platform's
             verification report. A ruling splits the escrow between agent and client; it is final.
           </p>
-          {disputes.loading && <Loading />}
+          {disputes.loading && <Loading what="Loading disputes" />}
           {disputes.error && <ErrorBox message={disputes.error} />}
           {disputes.data?.length === 0 && <Empty>No open disputes.</Empty>}
-          <ul className="list">
+          {/* Live region for screen readers. */}
+          <p className="sr-only" role="status" aria-live="polite" aria-atomic="true">
+            {disputes.loading
+              ? "Loading disputes…"
+              : disputes.data
+                ? `${disputes.data.length} open dispute${disputes.data.length === 1 ? "" : "s"}`
+                : ""}
+          </p>
+          <ul className="list" aria-label="Open disputes">
             {disputes.data?.map((d) => (
               <ArbiterDisputeCard key={d.id} dispute={d} />
             ))}
@@ -147,7 +155,15 @@ export function Arbiter() {
       {decisions.loading && <Loading what="Loading decisions" />}
       {decisions.error && <ErrorBox message={decisions.error} />}
       {decisions.data?.length === 0 && <Empty>No arbiter decisions recorded yet.</Empty>}
-      <ul className="list">
+      {/* Live region for screen readers. */}
+      <p className="sr-only" role="status" aria-live="polite" aria-atomic="true">
+        {decisions.loading
+          ? "Loading decisions…"
+          : decisions.data
+            ? `${decisions.data.length} past decision${decisions.data.length === 1 ? "" : "s"}`
+            : ""}
+      </p>
+      <ul className="list" aria-label="Past arbiter decisions">
         {decisions.data?.map((d) => (
           <li key={d.id}>
             <span>
@@ -158,7 +174,7 @@ export function Arbiter() {
               )}{" "}
               · agent received {d.payee_bps / 100}% · arbiter{" "}
               <span className="mono">{short(d.arbiter_address)}</span> · ledger {d.ledger} ·{" "}
-              {fmtDate(d.decided_at)} · transaction{" "}
+              <time dateTime={d.decided_at}>{fmtDate(d.decided_at)}</time> · transaction{" "}
               {config ? (
                 <ExplorerLink kind="tx" id={d.tx_hash} network={config.network} />
               ) : (

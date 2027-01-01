@@ -27,7 +27,7 @@ export interface AgentPrincipal {
 }
 export type Principal = UserPrincipal | AgentPrincipal;
 
-const sha256 = (s: string) => createHash("sha256").update(s).digest();
+export const sha256 = (s: string) => createHash("sha256").update(s).digest();
 
 export function newSessionToken(): string {
   return `afs_${randomBytes(32).toString("base64url")}`;
@@ -76,7 +76,7 @@ export async function authenticate(db: Db, req: FastifyRequest): Promise<Princip
   if (token.startsWith("afs_")) {
     const { rows } = await db.query<{ id: string; stellar_address: string }>(
       `select u.id, u.stellar_address from sessions s join users u on u.id = s.user_id
-       where s.token_hash = $1 and s.expires_at > now()`,
+       where s.token_hash = $1 and s.expires_at > now() and u.deleted_at is null`,
       [sha256(token)],
     );
     const row = rows[0];
@@ -93,7 +93,8 @@ export async function authenticate(db: Db, req: FastifyRequest): Promise<Princip
     }>(
       `update agent_keys k set last_used_at = now()
        from agents a
-       where k.key_hash = $1 and k.revoked_at is null and a.id = k.agent_id and a.status = 'active'
+       join users u on u.id = a.operator_id
+       where k.key_hash = $1 and k.revoked_at is null and a.id = k.agent_id and a.status = 'active' and u.deleted_at is null
        returning k.scopes,a.id, a.operator_id, a.payout_address, a.capabilities`,
       [sha256(token)],
     );
@@ -122,7 +123,9 @@ export async function revokeSession(db: Db, req: FastifyRequest) {
 export function requiredScope(method: string, path: string): AgentScope | undefined {
   if (!path.startsWith("/tasks") && !path.startsWith("/chain-ops")) return;
   if (method === "GET" || method === "HEAD") return "tasks:read";
-  if (path.endsWith("/applications")) return "tasks:apply";
+  if (path.endsWith("/applications") || /^\/tasks\/[^/]+\/applications\/[^/]+$/.test(path)) {
+    return "tasks:apply";
+  }
   if (path.endsWith("/chain-ops") || path.endsWith("/signed") || path.endsWith("/sync"))
     return "chain_ops:write";
   return "tasks:work";

@@ -1,7 +1,9 @@
+import { hashJson, type RubricReviewSpec } from "@agentflow/shared";
 import { encodeArgs } from "@agentflow/stellar";
 import { Account, BASE_FEE, Contract, Keypair, TransactionBuilder } from "@stellar/stellar-sdk";
 import { afterAll, beforeAll, describe, expect, it } from "vitest";
-import { pollSubmittedOps, reconcileTasks } from "../src/worker.ts";
+import { refreshKeys } from "../src/services/secretsManager.ts";
+import { pollSubmittedOps, reconcileTasks, recordWorkerIteration } from "../src/worker.ts";
 import {
   buildSubmission,
   call,
@@ -19,6 +21,15 @@ import {
 let h: Harness;
 const log = { info() {}, warn() {}, error() {} };
 const worker = () => pollSubmittedOps({ db: h.db, chain: h.chain, log });
+const RUBRIC_SPEC: RubricReviewSpec = {
+  type: "rubric-review",
+  version: 1,
+  prompt: "Write a concise summary of the proposal.",
+  criteria: [
+    { id: "accuracy", title: "Accuracy", description: "The summary reflects the source." },
+    { id: "clarity", title: "Clarity", description: "The summary is clear and concise." },
+  ],
+};
 
 beforeAll(async () => {
   h = await setup();
@@ -34,13 +45,16 @@ interface Agent {
   operator: Who;
 }
 
-async function registerAgent(name = `agent-${crypto.randomUUID().slice(0, 8)}`): Promise<Agent> {
+async function registerAgent(
+  name = `agent-${crypto.randomUUID().slice(0, 8)}`,
+  taskType: "csv-aggregate" | "rubric-review" = "csv-aggregate",
+): Promise<Agent> {
   const operator = await signIn(h);
   const payout = Keypair.random();
   const res = await call(h, "POST", "/agents", operator, {
     name,
     payoutAddress: payout.publicKey(),
-    capabilities: [{ taskType: "csv-aggregate" }],
+    capabilities: [{ taskType }],
   });
   expect(res.status).toBe(201);
   return { id: res.body.agent.id, key: res.body.apiKey, payout, operator };
@@ -119,6 +133,99 @@ describe("auth", () => {
     expect(res.status).toBe(401);
   });
 
+  it("signs in a multisig account only after the signer weights meet the threshold", async () => {
+    const account = Keypair.random();
+    const signerA = Keypair.random();
+    const signerB = Keypair.random();
+    h.sep10Accounts.set(account.publicKey(), {
+      threshold: 3,
+      signers: [
+        { key: account.publicKey(), weight: 1, type: "ed25519_public_key" },
+        { key: signerA.publicKey(), weight: 1, type: "ed25519_public_key" },
+        { key: signerB.publicKey(), weight: 2, type: "ed25519_public_key" },
+      ],
+    });
+    const ch = await call(h, "POST", "/auth/challenge", null, { address: account.publicKey() });
+    const tx = TransactionBuilder.fromXDR(ch.body.transaction, PASS);
+
+    tx.sign(signerA);
+    const partial = await call(h, "POST", "/auth/token", null, { transaction: tx.toXdr() });
+    expect(partial.status).toBe(401);
+    expect(
+      (await h.db.query("select 1 from users where stellar_address = $1", [account.publicKey()]))
+        .rowCount,
+    ).toBe(0);
+    expect(
+      (
+        await h.db.query(
+          `select count(*)::int as n from sessions s
+           join users u on u.id = s.user_id where u.stellar_address = $1`,
+          [account.publicKey()],
+        )
+      ).rows[0],
+    ).toEqual({ n: 0 });
+
+    // A failed attempt does not consume the challenge; the second signature completes it.
+    tx.sign(signerB);
+    const full = await call(h, "POST", "/auth/token", null, { transaction: tx.toXdr() });
+    expect(full.status).toBe(200);
+    expect(full.body.user.address).toBe(account.publicKey());
+    expect((await call(h, "GET", "/me", full.body.token)).body.user.address).toBe(
+      account.publicKey(),
+    );
+    expect((await call(h, "POST", "/auth/token", null, { transaction: tx.toXdr() })).status).toBe(
+      401,
+    );
+  });
+
+  it("accepts one multisig signer whose weight alone meets the threshold", async () => {
+    const account = Keypair.random();
+    const signer = Keypair.random();
+    h.sep10Accounts.set(account.publicKey(), {
+      threshold: 2,
+      signers: [{ key: signer.publicKey(), weight: 2, type: "ed25519_public_key" }],
+    });
+    const ch = await call(h, "POST", "/auth/challenge", null, { address: account.publicKey() });
+    const res = await call(h, "POST", "/auth/token", null, {
+      transaction: sign(ch.body.transaction, signer),
+    });
+    expect(res.status).toBe(200);
+    expect(res.body.user.address).toBe(account.publicKey());
+  });
+
+  it("rejects a partial multisig signature when the challenge was signed with the previous server key", async () => {
+    const account = Keypair.random();
+    const cosigner = Keypair.random();
+    h.sep10Accounts.set(account.publicKey(), {
+      threshold: 2,
+      signers: [
+        { key: account.publicKey(), weight: 1, type: "ed25519_public_key" },
+        { key: cosigner.publicKey(), weight: 1, type: "ed25519_public_key" },
+      ],
+    });
+    const ch = await call(h, "POST", "/auth/challenge", null, { address: account.publicKey() });
+    const tx = TransactionBuilder.fromXDR(ch.body.transaction, PASS);
+    tx.sign(account);
+    const oldSecret = h.config.SEP10_SERVER_SECRET;
+    await refreshKeys(h.config, async () => ({ SEP10_SERVER_SECRET: Keypair.random().secret() }));
+    try {
+      const partial = await call(h, "POST", "/auth/token", null, { transaction: tx.toXdr() });
+      expect(partial.status).toBe(401);
+      expect(
+        (await h.db.query("select 1 from users where stellar_address = $1", [account.publicKey()]))
+          .rowCount,
+      ).toBe(0);
+
+      tx.sign(cosigner);
+      const full = await call(h, "POST", "/auth/token", null, { transaction: tx.toXdr() });
+      expect(full.status).toBe(200);
+      expect(full.body.user.address).toBe(account.publicKey());
+    } finally {
+      h.config.SEP10_SERVER_SECRET = oldSecret;
+      delete h.config.previous;
+    }
+  });
+
   it("rejects bad tokens and rotated agent keys", async () => {
     expect((await call(h, "GET", "/me", "afs_nope")).status).toBe(401);
     const agent = await registerAgent();
@@ -155,9 +262,218 @@ describe("task creation", () => {
     const cancelled = await call(h, "POST", `/tasks/${draft.body.id}/cancel`, client);
     expect(cancelled.body.status).toBe("cancelled");
   });
+
+  it("accepts valid rubric tasks and rejects duplicate criterion ids", async () => {
+    const client = await signIn(h);
+    const valid = await call(
+      h,
+      "POST",
+      "/tasks",
+      client,
+      taskBody({
+        spec: RUBRIC_SPEC,
+        title: "Review a proposal",
+        acceptanceCriteria: "Provide a concise response that addresses both rubric criteria.",
+      }),
+    );
+    expect(valid.status).toBe(201);
+    expect(valid.body.taskType).toBe("rubric-review");
+
+    const invalid = await call(
+      h,
+      "POST",
+      "/tasks",
+      client,
+      taskBody({
+        spec: {
+          ...RUBRIC_SPEC,
+          criteria: [
+            { id: "accuracy", title: "First", description: "First criterion." },
+            { id: "accuracy", title: "Second", description: "Second criterion." },
+          ],
+        },
+      }),
+    );
+    expect(invalid.status).toBe(400);
+  });
+});
+
+describe("worker health", () => {
+  it("reports a healthy worker and indexer state", async () => {
+    await recordWorkerIteration(h.db);
+    await h.db.query(
+      `insert into indexer_state (key, cursor, ledger, updated_at)
+       values ('escrow', 'test-cursor', 1234, now())
+       on conflict (key) do update set cursor = excluded.cursor, ledger = excluded.ledger`,
+    );
+    const res = await call(h, "GET", "/health");
+    expect(res.status).toBe(200);
+    expect(res.body.ok).toBe(true);
+    expect(res.body.workerStale).toBe(false);
+    expect(res.body.workerLastSuccessAt).toBeTruthy();
+    expect(res.body.indexerLedger).toBe(1234);
+    expect(res.body.staleSubmittedOps).toBe(0);
+  });
+
+  it("reports stale worker progress and old submitted operations", async () => {
+    const t = await fundedTask();
+    await h.db.query(
+      `insert into indexer_state (key, cursor, ledger, updated_at)
+       values ('worker', $1, null, now())
+       on conflict (key) do update set cursor = excluded.cursor, updated_at = now()`,
+      [new Date(Date.now() - 5 * 60_000).toISOString()],
+    );
+    const res = await call(h, "GET", "/health");
+    expect(res.status).toBe(200);
+    expect(res.body.workerStale).toBe(true);
+
+    await h.db.query(
+      `update chain_ops set status = 'submitted', submitted_at = now() - interval '11 minutes'
+       where task_id = $1 and action = 'fund'`,
+      [t.id],
+    );
+    const stale = await call(h, "GET", "/health");
+    expect(stale.body.staleSubmittedOps).toBeGreaterThanOrEqual(1);
+  });
 });
 
 describe("full task-to-payment workflow", () => {
+  it("collects one score per reviewer and stores the arithmetic mean", async () => {
+    const client = await signIn(h);
+    const firstReviewer = await signIn(h);
+    const secondReviewer = await signIn(h);
+    const outsider = await signIn(h);
+    const agent = await registerAgent(undefined, "rubric-review");
+    const created = await call(
+      h,
+      "POST",
+      "/tasks",
+      client,
+      taskBody({
+        spec: RUBRIC_SPEC,
+        title: "Review a proposal",
+        acceptanceCriteria: "Provide a concise response that addresses both rubric criteria.",
+        isPrivate: true,
+        invitedAddresses: [
+          agent.payout.publicKey(),
+          firstReviewer.kp.publicKey(),
+          secondReviewer.kp.publicKey(),
+        ],
+      }),
+    );
+    expect(created.status).toBe(201);
+    const id = created.body.id as string;
+    await chainOp(h, id, client, { action: "fund" });
+    await worker();
+
+    const application = await call(h, "POST", `/tasks/${id}/applications`, agent.key, {
+      message: "I can complete this proposal review",
+    });
+    const accepted = await chainOp(h, id, client, {
+      action: "accept_application",
+      applicationId: application.body.id,
+    });
+    expect(accepted.status).toBe(200);
+    await worker();
+
+    const output = { response: "A clear and accurate proposal summary." };
+    const submission = await call(h, "POST", `/tasks/${id}/submissions`, agent.key, {
+      idempotencyKey: crypto.randomUUID(),
+      output,
+      evidence: {
+        executor: "test",
+        specSha256: await hashJson(RUBRIC_SPEC),
+        outputSha256: await hashJson(output),
+        startedAt: new Date().toISOString(),
+        finishedAt: new Date().toISOString(),
+        durationMs: 1,
+      },
+    });
+    expect(submission.status).toBe(201);
+    expect(submission.body.verification).toMatchObject({ method: "output-schema", matches: true });
+    const submitted = await chainOp(h, id, agentWho(agent), {
+      action: "submit",
+      submissionId: submission.body.id,
+    });
+    expect(submitted.status).toBe(200);
+    await worker();
+    expect((await call(h, "GET", `/tasks/${id}`, firstReviewer)).body.status).toBe("under_review");
+
+    const firstScores = [
+      { criterionId: "accuracy", score: 5 },
+      { criterionId: "clarity", score: 4 },
+    ];
+    const first = await call(h, "POST", `/tasks/${id}/rubric-reviews`, firstReviewer, {
+      submissionId: submission.body.id,
+      scores: firstScores,
+    });
+    expect(first.status).toBe(201);
+    expect(first.body.finalScore).toBe(4.5);
+    expect(first.body.reviewCount).toBe(1);
+
+    expect(
+      (
+        await call(h, "POST", `/tasks/${id}/rubric-reviews`, outsider, {
+          submissionId: submission.body.id,
+          scores: firstScores,
+        })
+      ).status,
+    ).toBe(404);
+    expect(
+      (
+        await call(h, "POST", `/tasks/${id}/rubric-reviews`, agent.operator, {
+          submissionId: submission.body.id,
+          scores: firstScores,
+        })
+      ).status,
+    ).toBe(403);
+    expect(
+      (
+        await call(h, "POST", `/tasks/${id}/rubric-reviews`, firstReviewer, {
+          submissionId: submission.body.id,
+          scores: [{ criterionId: "unknown", score: 5 }],
+        })
+      ).status,
+    ).toBe(400);
+    expect(
+      (
+        await call(h, "POST", `/tasks/${id}/rubric-reviews`, firstReviewer, {
+          submissionId: submission.body.id,
+          scores: firstScores,
+        })
+      ).status,
+    ).toBe(409);
+    expect(
+      (
+        await call(h, "POST", `/tasks/${id}/rubric-reviews`, client, {
+          submissionId: submission.body.id,
+          scores: firstScores,
+        })
+      ).status,
+    ).toBe(403);
+
+    const second = await call(h, "POST", `/tasks/${id}/rubric-reviews`, secondReviewer, {
+      submissionId: submission.body.id,
+      scores: [
+        { criterionId: "accuracy", score: 3 },
+        { criterionId: "clarity", score: 2 },
+      ],
+    });
+    expect(second.status).toBe(201);
+    expect(second.body.finalScore).toBe(3.5);
+    expect(second.body.reviewCount).toBe(2);
+
+    const history = await call(h, "GET", `/tasks/${id}/history`, secondReviewer);
+    expect(history.body.submissions[0].output).toEqual(output);
+    expect(history.body.submissions[0].rubric_final_score).toBeUndefined();
+    expect(history.body.rubricReviews).toEqual([]);
+    expect(JSON.stringify(history.body.events)).not.toContain("finalScore");
+    const clientHistory = await call(h, "GET", `/tasks/${id}/history`, client);
+    expect(clientHistory.body.submissions[0].rubric_final_score).toBe("3.50");
+    expect(clientHistory.body.submissions[0].rubric_review_count).toBe(2);
+    expect(clientHistory.body.rubricReviews).toHaveLength(2);
+  });
+
   it("funds, assigns, executes, submits, approves and pays", async () => {
     const t = await submittedTask();
     const history = await call(h, "GET", `/tasks/${t.id}/history`, t.client);
@@ -339,6 +655,58 @@ describe("transaction failures never become payments", () => {
 });
 
 describe("idempotency and races", () => {
+  it("extends deadlines for the client, enforces permissions/states, and reconciles idempotently", async () => {
+    const t = await fundedTask();
+    const task = (await call(h, "GET", `/tasks/${t.id}`, t.client)).body;
+    const newDeadline = new Date(new Date(task.deadline).getTime() + 86_400_000).toISOString();
+
+    const stranger = await signIn(h);
+    expect(
+      (
+        await call(h, "POST", `/tasks/${t.id}/chain-ops`, stranger, {
+          action: "extend_deadline",
+          newDeadline,
+        })
+      ).status,
+    ).toBe(403);
+
+    const first = await call(h, "POST", `/tasks/${t.id}/chain-ops`, t.client, {
+      action: "extend_deadline",
+      newDeadline,
+    });
+    expect(first.status).toBe(201);
+    const repeated = await call(h, "POST", `/tasks/${t.id}/chain-ops`, t.client, {
+      action: "extend_deadline",
+      newDeadline,
+    });
+    expect(repeated.body.id).toBe(first.body.id);
+
+    const sent = await call(h, "POST", `/chain-ops/${first.body.id}/signed`, t.client, {
+      signedXdr: sign(first.body.xdr, t.client.kp),
+    });
+    expect(sent.status).toBe(200);
+    await worker();
+    const updated = (await call(h, "GET", `/tasks/${t.id}`, t.client)).body;
+    expect(updated.deadline).toBe(newDeadline);
+  });
+
+  it("rejects deadline extension in terminal task states", async () => {
+    const t = await fundedTask();
+    const task = (await call(h, "GET", `/tasks/${t.id}`, t.client)).body;
+    h.chain.direct(t.client.kp.publicKey(), { fn: "refund", taskId: task.onchainId });
+    await h.db.query("update tasks set last_synced_at = null where id = $1", [t.id]);
+    await reconcileTasks({ db: h.db, chain: h.chain, log }, 0);
+    const newDeadline = new Date(new Date(task.deadline).getTime() + 86_400_000).toISOString();
+    expect(
+      (
+        await call(h, "POST", `/tasks/${t.id}/chain-ops`, t.client, {
+          action: "extend_deadline",
+          newDeadline,
+        })
+      ).status,
+    ).toBe(409);
+  });
+
   it("returns the same prepared transaction for a repeated request", async () => {
     const t = await submittedTask();
     const a = await call(h, "POST", `/tasks/${t.id}/chain-ops`, t.client, { action: "approve" });
@@ -415,6 +783,65 @@ describe("idempotency and races", () => {
     await worker();
     const apps = await call(h, "GET", `/tasks/${id}/applications`, client);
     expect(apps.body.filter((a: { status: string }) => a.status === "accepted")).toHaveLength(1);
+  });
+
+  it("serializes an application withdrawal against acceptance", async () => {
+    const { client, id } = await fundedTask();
+    const applicant = await registerAgent();
+    const application = await call(h, "POST", `/tasks/${id}/applications`, applicant.key, {});
+
+    const [accept, withdraw] = await Promise.all([
+      call(h, "POST", `/tasks/${id}/chain-ops`, client, {
+        action: "accept_application",
+        applicationId: application.body.id,
+      }),
+      call(h, "DELETE", `/tasks/${id}/applications/${application.body.id}`, applicant.key),
+    ]);
+
+    expect([accept.status, withdraw.status].sort((a, b) => a - b)).toEqual(
+      accept.status === 201 ? [201, 409] : [200, 409],
+    );
+    const saved = await call(h, "GET", `/tasks/${id}/applications`, client);
+    expect(saved.body[0].status).toBe(withdraw.status === 200 ? "withdrawn" : "pending");
+  });
+
+  it("rejects withdrawing an accepted application", async () => {
+    const { client, id } = await fundedTask();
+    const applicant = await registerAgent();
+    const application = await call(h, "POST", `/tasks/${id}/applications`, applicant.key, {});
+    await chainOp(h, id, client, {
+      action: "accept_application",
+      applicationId: application.body.id,
+    });
+    await worker();
+
+    const withdrawn = await call(
+      h,
+      "DELETE",
+      `/tasks/${id}/applications/${application.body.id}`,
+      applicant.key,
+    );
+    expect(withdrawn.status).toBe(409);
+    expect(withdrawn.body.error.code).toBe("INVALID_STATE");
+  });
+});
+
+describe("application withdrawal authorization", () => {
+  it("allows only the applicant or its operator to withdraw", async () => {
+    const { id } = await fundedTask();
+    const applicant = await registerAgent();
+    const other = await registerAgent();
+    const application = await call(h, "POST", `/tasks/${id}/applications`, applicant.key, {});
+    const path = `/tasks/${id}/applications/${application.body.id}`;
+
+    expect((await call(h, "DELETE", path, other.key)).status).toBe(404);
+    expect((await call(h, "DELETE", path, await signIn(h))).status).toBe(404);
+    expect(
+      (await call(h, "GET", `/tasks/${id}/applications`, applicant.operator)).body.map(
+        (entry: { id: string }) => entry.id,
+      ),
+    ).toEqual([application.body.id]);
+    expect((await call(h, "DELETE", path, applicant.operator)).body.status).toBe("withdrawn");
   });
 });
 

@@ -14,6 +14,7 @@ must be satisfied before any future mainnet launch is considered.
   residual risks.
 - [Testnet deployment and demo](deployment/testnet.md) — testnet-only setup,
   deployment, verification, and reconciliation procedures.
+- [Key management, secrets policy, and leak response](ops/key-management.md)
 - [Mainnet readiness checklist](mainnet-readiness.md) — future audit, build,
   deployment, operations, incident, and go/no-go gates.
 

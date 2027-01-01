@@ -24,7 +24,7 @@ A pull request is merged only when **all** of these hold:
 1. **The scan is clean.** Any finding, of either level, means a maintainer
    merges by hand.
 2. **CI is green.** Every check on the head commit has passed (Vercel previews
-   are ignored), and `Repo hygiene`, `Contract`, `TypeScript` and
+   and the advisory FlowReview status are ignored), and `Repo hygiene`, `Contract`, `TypeScript` and
    `Security Audit` exist.
 3. **A maintainer approved the current head.** At least one user with write
    access approved the exact head commit, the author's own approval does not
