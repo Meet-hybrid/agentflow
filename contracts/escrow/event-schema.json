@@ -181,6 +181,23 @@
         "payee_bps": "u32",
         "state": "TaskState"
       }
+    },
+    {
+      "name": "upgrade_proposed",
+      "topics": ["event_name", "wasm_hash"],
+      "payload": {
+        "executable_at": "u64"
+      }
+    },
+    {
+      "name": "upgrade_executed",
+      "topics": ["event_name", "wasm_hash"],
+      "payload": {}
+    },
+    {
+      "name": "upgrade_cancelled",
+      "topics": ["event_name", "wasm_hash"],
+      "payload": {}
     }
   ]
 }

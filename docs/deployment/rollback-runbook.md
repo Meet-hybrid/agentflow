@@ -21,7 +21,9 @@ error rates, or causes worker/chain reconciliation failures.
 
 ## 3. Soroban Contract Considerations
 
-Soroban contract deployments are immutable by contract ID:
+A redeploy creates a new contract ID. An [upgrade](../contracts/escrow.md#upgrading-the-contract)
+keeps the ID, but takes at least 24 hours, so neither is a quick rollback. Pause the contract to
+stop new work in the meantime.
 - Do **not** overwrite `deployments/testnet.json` without a verified new contract ID.
 - On-chain tasks already funded under the previous `ESCROW_CONTRACT_ID` continue to be reconciled by the worker from chain state.
 

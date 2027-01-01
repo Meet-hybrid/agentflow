@@ -40,6 +40,7 @@ Scope: the escrow contract, API and worker, web app, reference agent and reposit
 
 - The contract is **not audited**.
 - The arbiter is a single key; it can decide disputed funds arbitrarily, and can stall them only until the dispute timeout, after which anyone can force the default 50/50 split — which may reward a bad-faith dispute by the party who would have lost.
+- The admin can replace the contract code 24 hours after proposing it on-chain, so a stolen or dishonest admin key can take money already in escrow. Watch for `upgrade_proposed` events; the real admin can still sign `cancel_upgrade`. Some tasks cannot be closed within 24 hours.
 - The admin can set the protocol fee up to 5% and choose the treasury address for **future** tasks (including charging the fee on refunds); clients must verify `get_fee_bps` and `get_treasury` before funding if they do not want to accept the current fee terms. If a treasury account is later frozen or rejects transfers, payouts for tasks that snapshotted that treasury and owe a non-zero fee will fail atomically until the token issue is resolved.
 - Node 22's permission model does not restrict network access from the sandbox; the shipped executor never opens connections, but this is not enforced. Use `EXECUTOR_MODE=container` to enforce it.
 - Wallet users must still read what they sign; Freighter shows the contract call.
