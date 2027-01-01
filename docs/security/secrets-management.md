@@ -32,11 +32,9 @@ the repository, image, deployment manifest, logs, or command history.
 The API, reference agent, and deploy script read AWS values directly and fail
 closed when a required ID is missing or AWS cannot return its value. The
 reference agent ignores environment and file-based credentials when the AWS
-provider is selected. With this provider, the deploy script imports deployer and
-arbiter keys into the Stellar CLI OS secure store only for signing; it does not
-create private key files. Without it, the script uses the keys already in that
-store. Keep that secure store protected and remove imported aliases from
-operator machines when no longer needed.
+provider is selected. The deploy script passes the deployer key to the Stellar
+CLI through its environment and never stores either key. Without this provider it
+uses the keys in the Stellar CLI's OS keyring.
 
 ## Vault
 

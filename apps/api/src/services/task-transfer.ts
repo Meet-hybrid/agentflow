@@ -7,8 +7,14 @@ const CSV_COLUMNS = [
   "deadline",
   "constraints",
   "hiddenTests",
+  "category",
+  "isPrivate",
 ] as const;
-const JSON_COLUMNS = new Set(["spec", "reward", "constraints", "hiddenTests"]);
+const OPTIONAL_COLUMNS = new Set<string>(["hiddenTests", "category", "isPrivate"]);
+const JSON_COLUMNS = new Set(["spec", "reward", "constraints", "hiddenTests", "isPrivate"]);
+/** Text a spreadsheet would run as a formula. Leading control characters can hide one. */
+// biome-ignore lint/suspicious/noControlCharactersInRegex: the control characters are the point
+const FORMULA = /^[\u0000-\u0020]*[=+\-@]/;
 
 export type TaskImportRow = { value: unknown } | { error: string };
 
@@ -78,7 +84,7 @@ export function parseTaskCsv(input: string): TaskImportRow[] {
   const headers = records
     .shift()
     ?.map((header, index) => (index === 0 ? header.replace(/^\uFEFF/, "") : header));
-  const required = CSV_COLUMNS.filter((column) => column !== "hiddenTests");
+  const required = CSV_COLUMNS.filter((column) => !OPTIONAL_COLUMNS.has(column));
   if (
     !headers ||
     new Set(headers).size !== headers.length ||
@@ -96,7 +102,7 @@ export function parseTaskCsv(input: string): TaskImportRow[] {
     for (let i = 0; i < headers.length; i += 1) {
       const header = headers[i] as string;
       const cell = cells[i] as string;
-      if (header === "hiddenTests" && cell === "") continue;
+      if (OPTIONAL_COLUMNS.has(header) && cell === "") continue;
       if (JSON_COLUMNS.has(header)) {
         try {
           value[header] = JSON.parse(cell);
@@ -104,7 +110,8 @@ export function parseTaskCsv(input: string): TaskImportRow[] {
           return { error: `CSV field ${header} must contain valid JSON` };
         }
       } else {
-        value[header] = cell;
+        // Undo the quote the export puts before text that looks like a formula.
+        value[header] = cell[0] === "'" && FORMULA.test(cell.slice(1)) ? cell.slice(1) : cell;
       }
     }
     return { value };
@@ -114,8 +121,7 @@ export function parseTaskCsv(input: string): TaskImportRow[] {
 function csvCell(value: unknown): string {
   const text =
     typeof value === "string" ? value : value === undefined ? "" : (JSON.stringify(value) ?? "");
-  // biome-ignore lint/suspicious/noControlCharactersInRegex: leading control characters can hide a formula
-  const safe = /^[\u0000-\u0020]*[=+\-@]/.test(text) ? `'${text}` : text;
+  const safe = FORMULA.test(text) ? `'${text}` : text;
   return /[",\r\n]/.test(safe) ? `"${safe.replace(/"/g, '""')}"` : safe;
 }
 

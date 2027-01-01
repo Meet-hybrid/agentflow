@@ -7,6 +7,16 @@ if [ "$#" -eq 1 ] && [ "$1" = "--version" ]; then
   exit 0
 fi
 
+# Checks the key without ever printing it.
+case "$1 ${2:-}" in
+  "contract deploy" | "contract invoke")
+    if [ -n "${OPS_EXPECT_ACCOUNT:-}" ] && [ "${STELLAR_ACCOUNT:-}" != "$OPS_EXPECT_ACCOUNT" ]; then
+      echo "signed with the wrong account" >&2
+      exit 1
+    fi
+    ;;
+esac
+
 case "$1 ${2:-}" in
   "keys address")
     case "${3:-}" in

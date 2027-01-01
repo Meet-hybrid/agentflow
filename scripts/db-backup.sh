@@ -24,7 +24,7 @@ if ! mkdir "$lock" 2>/dev/null; then
   exit 1
 fi
 cleanup() {
-  rm -f "$partial" "$partial_manifest"
+  rm -f "$partial" "$partial.done" "$partial_manifest"
   rmdir "$lock" 2>/dev/null || true
 }
 trap cleanup EXIT
@@ -37,24 +37,39 @@ if ((client_major > server_major)); then
   echo "pg_dump $client_major is newer than the Postgres $server_major server; use pg_dump $server_major" >&2
   exit 1
 fi
-"$PG_DUMP_BIN" --dbname="$DATABASE_URL" --format=custom --no-owner --file="$partial"
-dump_hash="$("$SHA256SUM_BIN" "$partial" | awk '{print $1}')"
-database="$("$PSQL_BIN" -XAt --dbname="$DATABASE_URL" -c 'select current_database()')"
-migration="$("$PSQL_BIN" -XAt --dbname="$DATABASE_URL" -c \
-  "select name from schema_migrations order by name desc limit 1")"
-counts="$("$PSQL_BIN" -XAt --dbname="$DATABASE_URL" <<'SQL'
+# The dump and the row counts share one snapshot, so a backup taken while the app
+# is writing still matches its manifest.
+export DATABASE_URL PG_DUMP_BIN DUMP_FILE="$partial" DUMP_DONE="$partial.done"
+facts="$("$PSQL_BIN" -XAtq -v ON_ERROR_STOP=1 --dbname="$DATABASE_URL" <<'SQL'
+begin isolation level repeatable read read only;
+select pg_export_snapshot() as snapshot \gset
+\setenv DUMP_SNAPSHOT :snapshot
+\! "$PG_DUMP_BIN" --dbname="$DATABASE_URL" --snapshot="$DUMP_SNAPSHOT" --format=custom --no-owner --file="$DUMP_FILE" && : > "$DUMP_DONE"
+select current_database();
+select coalesce(max(name), 'none') from schema_migrations;
 select format('select %L, count(*) from %I.%I', tablename, schemaname, tablename)
 from pg_tables
 where schemaname = 'public'
 order by tablename
 \gexec
+commit;
 SQL
 )"
+[[ -e "$DUMP_DONE" ]] || {
+  echo "pg_dump failed; no backup was written" >&2
+  exit 1
+}
+dump_hash="$("$SHA256SUM_BIN" "$partial" | awk '{print $1}')"
+{
+  read -r database
+  read -r migration
+  counts="$(cat)"
+} <<< "$facts"
 
 {
   printf 'created_at=%s\n' "$(date -u +%Y-%m-%dT%H:%M:%SZ)"
   printf 'database=%s\n' "$database"
-  printf 'migration=%s\n' "${migration:-none}"
+  printf 'migration=%s\n' "$migration"
   printf 'sha256=%s\n' "$dump_hash"
   printf 'table_count=%s\n' "$(printf '%s\n' "$counts" | awk 'NF { n++ } END { print n+0 }')"
   while IFS='|' read -r table count; do

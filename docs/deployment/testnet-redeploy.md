@@ -25,8 +25,8 @@ keys it finds, so a different computer changes who controls the contract.
 
 If the keys are kept in AWS Secrets Manager instead, set
 `SECRETS_PROVIDER=aws-secrets-manager`, `AWS_SECRET_ID_DEPLOYER_SECRET` and
-`AWS_SECRET_ID_ARBITER_SECRET`. The script imports both keys into the OS keyring,
-and stops if either alias already exists there. Check that the secret IDs hold
+`AWS_SECRET_ID_ARBITER_SECRET`. The script uses the keys without storing them on
+this computer. Check that the secret IDs hold
 the keys for `admin` and `arbiter` before you deploy.
 
 ## 2. Check the tools

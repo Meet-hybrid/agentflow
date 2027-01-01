@@ -1066,6 +1066,8 @@ export function buildApp({ config, db, chain, sep10Accounts, logStream }: AppDep
           reward: { asset: view.reward.asset, amount: view.reward.amount },
           deadline: view.deadline,
           constraints: view.constraints,
+          category: view.category,
+          isPrivate: view.isPrivate,
         };
       }),
     );

@@ -204,6 +204,52 @@ contains "$deploy_log" "--tokens [\"CFAKEXLMASSETCONTRACTID"
 ' "$deploy_repo/deployments/testnet.json" "$("$GIT_BIN" -C "$deploy_repo" rev-parse HEAD)" || fail "successful deploy produced an invalid deployment file"
 pass "deploy-testnet.sh: successful fixture deploy and recorded contract upload/instantiate arguments"
 
+# The keys come from AWS here. They may reach stellar only through its environment.
+deploy_aws="$WORK/deploy-aws"
+aws_bin="$WORK/deploy-aws-bin"
+make_deploy_repo "$deploy_aws" "$aws_bin"
+aws_deployer="S$(printf 'A%.0s' {1..55})"
+aws_arbiter="S$(printf 'B%.0s' {1..55})"
+cat > "$aws_bin/aws" <<SH
+#!/usr/bin/env bash
+case "\$*" in
+  *"--secret-id test/deployer "*) echo "$aws_deployer" ;;
+  *"--secret-id test/arbiter "*) echo "$aws_arbiter" ;;
+  *) echo "no such secret" >&2; exit 254 ;;
+esac
+SH
+# Stands in for the SDK, which is not installed here.
+cat > "$aws_bin/node" <<SH
+#!/usr/bin/env bash
+case "\${STELLAR_SECRET:-}" in
+  "$aws_deployer") echo GAWSDEPLOYER ;;
+  "$aws_arbiter") echo GAWSARBITER ;;
+  *) exec "$NODE_BIN" "\$@" ;;
+esac
+SH
+chmod +x "$aws_bin/aws" "$aws_bin/node"
+run_aws_deploy() {
+  SECRETS_PROVIDER=aws-secrets-manager AWS_SECRET_ID_DEPLOYER_SECRET=test/deployer \
+    AWS_SECRET_ID_ARBITER_SECRET="$1" OPS_EXPECT_ACCOUNT="$aws_deployer" \
+    run_deploy "$deploy_aws" "$aws_bin" "$WORK/deploy-aws.log"
+}
+if output="$(run_aws_deploy test/missing 2>&1)"; then status=0; else status=$?; fi
+assert_status "$status" 2 "$output"
+contains "$output" "could not load required AWS secret: ARBITER_SECRET"
+[ ! -s "$WORK/deploy-aws.log" ] || fail "a missing AWS secret still called stellar"
+[ ! -e "$deploy_aws/deployments/testnet.json" ] || fail "a missing AWS secret left a deployment file"
+if output="$(run_aws_deploy test/arbiter 2>&1)"; then status=0; else status=$?; fi
+assert_status "$status" 0 "$output"
+contains "$(cat "$WORK/deploy-aws.log")" "--admin GAWSDEPLOYER --arbiter GAWSARBITER"
+contains "$output" "AWS_SECRET_ID_SEP10_SERVER_SECRET="
+for secret in "$aws_deployer" "$aws_arbiter"; do
+  case "$output$(cat "$WORK/deploy-aws.log")" in
+    *"$secret"*) fail "an AWS key was printed or passed on a command line" ;;
+  esac
+  ! grep -rqF "$secret" "$deploy_aws" || fail "an AWS key was written to disk"
+done
+pass "deploy-testnet.sh: AWS keys are used without being printed, stored or passed as arguments"
+
 deploy_dirty="$WORK/deploy-dirty"
 dirty_bin="$WORK/deploy-dirty-bin"
 make_deploy_repo "$deploy_dirty" "$dirty_bin"

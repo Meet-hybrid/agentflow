@@ -1472,7 +1472,7 @@ describe("idempotency and races", () => {
     const [a1, a2] = [await registerAgent(), await registerAgent()];
     const ap1 = await call(h, "POST", `/tasks/${id}/applications`, a1.key, {});
     const ap2 = await call(h, "POST", `/tasks/${id}/applications`, a2.key, {});
-    const prepared = await concurrently([
+    const prepared = await releaseTogether([
       () =>
         call(h, "POST", `/tasks/${id}/chain-ops`, client, {
           action: "accept_application",
@@ -1484,12 +1484,9 @@ describe("idempotency and races", () => {
           applicationId: ap2.body.id,
         }),
     ]);
-    const preparedResponses = prepared.map((result) =>
-      result.status === "fulfilled" ? result.value : { status: 500, body: {} },
-    );
-    expect(preparedResponses.every((result) => [201, 409].includes(result.status))).toBe(true);
-    const submitted = await concurrently(
-      preparedResponses
+    expect(prepared.every((result) => [201, 409].includes(result.status))).toBe(true);
+    const results = await releaseTogether(
+      prepared
         .filter((result) => result.status === 201)
         .map(
           (p) => () =>
@@ -1497,9 +1494,6 @@ describe("idempotency and races", () => {
               signedXdr: sign(p.body.xdr, client.kp),
             }),
         ),
-    );
-    const results = submitted.map((result) =>
-      result.status === "fulfilled" ? result.value : { status: 500, body: {} },
     );
     expect(results.map((result) => result.status).sort()).toEqual([200, 409]);
     expect(results.filter((r) => r.status === 200)).toHaveLength(1);

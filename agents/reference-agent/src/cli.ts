@@ -7,12 +7,16 @@
  *
  * Configuration (environment):
  *   AGENTFLOW_API_URL          API base URL (default http://127.0.0.1:8787)
- *   AGENTFLOW_AGENT_KEY        agent API key (local development only)
+ *   AGENTFLOW_AGENT_KEY        agent API key (afk_...)
  *   AGENT_PAYOUT_STELLAR_KEY   Stellar CLI identity that signs for the payout account
- *                              (local development only)
- *   AGENT_PAYOUT_SECRET        payout secret (local development only)
- *   SECRETS_PROVIDER           aws-secrets-manager in production; set the
- *                              corresponding AWS_SECRET_ID_* values
+ *                              (preferred: with --secure-store the key stays in the OS keyring)
+ *   AGENT_PAYOUT_SECRET_FILE   or a file holding the secret (chmod 600)
+ *   AGENT_PAYOUT_SECRET        or the secret itself (local testnet only)
+ *   AGENT_TOOL_SPENDING_SECRET_FILE or AGENT_TOOL_SPENDING_SECRET
+ *                              separate x402 key (chmod 600 file on POSIX; env on Windows);
+ *                              required once the config file sets a tool spending cap
+ *   SECRETS_PROVIDER           aws-secrets-manager reads all three keys from AWS instead,
+ *                              using AWS_SECRET_ID_*; required with NODE_ENV=production
  *   AGENT_TOOL_PAYMENT_NETWORK Stellar x402 network (default stellar:testnet)
  *   AGENT_MIN_REWARD           minimum reward to apply for (default 1)
  *   AGENT_CONFIG_FILE          JSON file with operator task rules: minimum
@@ -46,6 +50,7 @@ import {
   AwsSecretsManagerProvider,
   cliSigner,
   keypairSigner,
+  resolveSecret,
   type SecretProvider,
   type Signer,
 } from "@agentflow/stellar";
@@ -66,9 +71,11 @@ async function payoutSigner(provider?: SecretProvider): Promise<Signer> {
   if (provider) return keypairSigner(await provider.getSecret("AGENT_PAYOUT_SECRET"));
   const alias = process.env.AGENT_PAYOUT_STELLAR_KEY;
   if (alias) return cliSigner(alias);
-  const secret = process.env.AGENT_PAYOUT_SECRET?.trim();
+  const secret = resolveSecret("AGENT_PAYOUT_SECRET");
   if (!secret) {
-    throw new Error("set AGENT_PAYOUT_STELLAR_KEY (local development only) or AGENT_PAYOUT_SECRET");
+    throw new Error(
+      "set AGENT_PAYOUT_STELLAR_KEY (Stellar CLI identity), AGENT_PAYOUT_SECRET_FILE, or AGENT_PAYOUT_SECRET",
+    );
   }
   return keypairSigner(secret);
 }

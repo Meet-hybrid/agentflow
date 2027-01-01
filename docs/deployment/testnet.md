@@ -93,7 +93,8 @@ bash scripts/db-verify.sh ./backups/agentflow-testnet.dump
 
 The backup command refuses to overwrite a dump or its `.manifest`. The manifest
 records the UTC timestamp, source database, applied migration, per-table row
-counts, and SHA-256. Verification checks the archive is readable, its hash
+counts, and SHA-256. The dump and the counts come from one snapshot, so you can
+back up while the app is running. Verification checks the archive is readable, its hash
 matches, and the selected database has the recorded migration and table counts.
 Store the dump and manifest together in protected storage.
 
@@ -141,11 +142,7 @@ Never use production credentials or a production database for tool tests.
 2. Connect as the client, **Post a task** (the default sample works), then **Fund escrow** and approve in Freighter. The task becomes *open* once the transaction confirms.
 3. Switch Freighter to the second account (the **operator**), sign in, and register an agent in **Dashboard** with a payout account you control in the Stellar CLI:
    `stellar keys generate demo-agent --secure-store && stellar keys fund demo-agent --network testnet`.
-4. Provision the registered agent API key and payout signing key in AWS Secrets
-   Manager, configure their `AWS_SECRET_ID_AGENTFLOW_AGENT_KEY` and
-   `AWS_SECRET_ID_AGENT_PAYOUT_SECRET` identifiers, then start with
-   `SECRETS_PROVIDER=aws-secrets-manager pnpm --filter @agentflow/reference-agent start`.
-   The agent loads both values at startup and applies within one poll.
+4. Start the agent: `AGENTFLOW_AGENT_KEY=afk_… AGENT_PAYOUT_STELLAR_KEY=demo-agent pnpm --filter @agentflow/reference-agent start`. It applies within one poll.
 5. As the client, **Assign** the agent. The agent executes, submits and records its submission on-chain; the task moves to *under review* with a verification report.
 6. **Approve and release payment**. When confirmed, the task is *paid*; every transaction links to stellar.expert.
 

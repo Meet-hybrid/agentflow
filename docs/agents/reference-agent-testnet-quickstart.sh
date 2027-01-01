@@ -21,12 +21,16 @@ if ! node --env-file-if-exists=.env -e '
     missing.push("SECRETS_PROVIDER=aws-secrets-manager");
   } else {
     if (!process.env.AGENTFLOW_AGENT_KEY) missing.push("AGENTFLOW_AGENT_KEY");
-    if (!process.env.AGENT_PAYOUT_STELLAR_KEY && !process.env.AGENT_PAYOUT_SECRET) {
-      missing.push("AGENT_PAYOUT_STELLAR_KEY or AGENT_PAYOUT_SECRET");
+    if (
+      !process.env.AGENT_PAYOUT_STELLAR_KEY &&
+      !process.env.AGENT_PAYOUT_SECRET_FILE &&
+      !process.env.AGENT_PAYOUT_SECRET
+    ) {
+      missing.push("AGENT_PAYOUT_STELLAR_KEY or AGENT_PAYOUT_SECRET_FILE");
     }
   }
   if (missing.length) {
-    console.error(`Configure ${missing.join(" and ")} in protected runtime configuration`);
+    console.error(`Configure ${missing.join(" and ")} in the environment or root .env`);
     process.exit(1);
   }
 '; then

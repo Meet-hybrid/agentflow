@@ -111,16 +111,19 @@ source_sql() {
 database_prefix="agentflow_db_tools_test_${$}_${RANDOM}"
 source_database="${database_prefix}_source"
 restore_database="${database_prefix}_restore"
+busy_database="${database_prefix}_busy"
 nonempty_database="${database_prefix}_nonempty"
 missing_migration_database="${database_prefix}_missing"
 source_url="$(database_url "$source_database")"
 restore_url="$(database_url "$restore_database")"
+busy_url="$(database_url "$busy_database")"
 nonempty_url="$(database_url "$nonempty_database")"
 missing_migration_url="$(database_url "$missing_migration_database")"
 dump="$work_dir/seed.dump"
 
 create_database "$source_database"
 create_database "$restore_database"
+create_database "$busy_database"
 create_database "$nonempty_database"
 create_database "$missing_migration_database"
 
@@ -207,6 +210,30 @@ restored_rows="$("$PSQL_BIN" -XAt --dbname="$restore_url" \
   -c 'select id || chr(124) || payload from public.db_tools_test_rows order by id')"
 [[ "$source_rows" == "$restored_rows" ]] || fail "restored rows do not match the seeded source rows"
 printf 'ok: restored rows match the source\n'
+
+# The app keeps writing during a backup: this row arrives just before the dump runs.
+cat > "$work_dir/pg_dump-busy" <<SH
+#!/usr/bin/env bash
+if [[ "\$1" != --version ]]; then
+  "$PSQL_BIN" -Xq --dbname="$source_url" \
+    -c "insert into public.db_tools_test_rows values ('late', 'written during the backup')"
+fi
+exec "$PG_DUMP_BIN" "\$@"
+SH
+chmod +x "$work_dir/pg_dump-busy"
+DATABASE_URL="$source_url" PG_DUMP_BIN="$work_dir/pg_dump-busy" \
+  "$BASH" "$SCRIPT_DIR/db-backup.sh" "$work_dir/busy.dump"
+DATABASE_URL="$busy_url" "$BASH" "$SCRIPT_DIR/db-restore.sh" "$work_dir/busy.dump" --yes
+DATABASE_URL="$busy_url" "$BASH" "$SCRIPT_DIR/db-verify.sh" "$work_dir/busy.dump"
+printf 'ok: a backup taken during writes matches its manifest\n'
+
+printf '#!/usr/bin/env bash\n[[ "$1" == --version ]] && exec "%s" --version\nexit 1\n' "$PG_DUMP_BIN" \
+  > "$work_dir/pg_dump-broken"
+chmod +x "$work_dir/pg_dump-broken"
+expect_failure_with "reporting a failed pg_dump" "pg_dump failed" \
+  env DATABASE_URL="$source_url" PG_DUMP_BIN="$work_dir/pg_dump-broken" \
+  "$BASH" "$SCRIPT_DIR/db-backup.sh" "$work_dir/broken.dump"
+[[ -z "$(find "$work_dir" -name 'broken.dump*')" ]] || fail "a failed backup left files behind"
 
 # Live mode checks the current database without a dump.
 live_check=(env DATABASE_URL="$source_url" "$BASH" "$SCRIPT_DIR/db-verify.sh" --live)

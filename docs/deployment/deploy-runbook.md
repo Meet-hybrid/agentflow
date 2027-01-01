@@ -53,9 +53,8 @@ bash ../scripts/verify-testnet.sh
    ```
 2. Start or restart `@agentflow/api` (API + background reconciliation worker) and wait for `/health` (`200 OK`).
 3. Start `@agentflow/web` and verify `/openapi.json` and web UI load.
-4. Start `@agentflow/reference-agent` with `SECRETS_PROVIDER=aws-secrets-manager`
-   and its AWS secret IDs. It loads the agent API key and payout signing key
-   from AWS at startup and fails if either is unavailable.
+4. Start `@agentflow/reference-agent` with `AGENTFLOW_AGENT_KEY` and `AGENT_PAYOUT_STELLAR_KEY`,
+   or with `SECRETS_PROVIDER=aws-secrets-manager` and its AWS secret IDs.
 
 ## 5. Post-Deploy Smoke Checks & Drill
 

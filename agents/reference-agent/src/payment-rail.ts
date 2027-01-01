@@ -86,12 +86,29 @@ export async function requireToolSpendingSecret(
   env: NodeJS.ProcessEnv = process.env,
   provider?: SecretProvider,
 ) {
-  const secret = provider
-    ? await provider.getSecret("AGENT_TOOL_SPENDING_SECRET")
-    : env.AGENT_TOOL_SPENDING_SECRET?.trim();
+  if (provider) return provider.getSecret("AGENT_TOOL_SPENDING_SECRET");
+  const path = env.AGENT_TOOL_SPENDING_SECRET_FILE;
+  const secret = path ? await readProtectedSecret(path) : env.AGENT_TOOL_SPENDING_SECRET?.trim();
   if (!secret) {
-    throw new Error("set AGENT_TOOL_SPENDING_SECRET for the separate tool spending key");
+    throw new Error(
+      "set AGENT_TOOL_SPENDING_SECRET_FILE or AGENT_TOOL_SPENDING_SECRET for the separate tool spending key",
+    );
   }
+  return secret;
+}
+
+async function readProtectedSecret(path: string) {
+  if (process.platform === "win32") {
+    throw new Error(
+      "Node cannot verify chmod-600 permissions on Windows; set AGENT_TOOL_SPENDING_SECRET instead",
+    );
+  }
+  const info = await stat(path);
+  if ((info.mode & 0o077) !== 0) {
+    throw new Error(`${path} must not be readable by group or others (chmod 600)`);
+  }
+  const secret = (await readFile(path, "utf8")).trim();
+  if (!secret) throw new Error(`${path} contains an empty tool spending key`);
   return secret;
 }
 

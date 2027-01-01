@@ -66,4 +66,35 @@ describe("bulk task transfer", () => {
     expect(csvImport.statusCode).toBe(200);
     expect(csvImport.json()).toMatchObject({ created: 1, failed: 0 });
   });
+
+  it.each(["json", "csv"])("keeps every exported field through a %s round trip", async (format) => {
+    const owner = await signIn(h);
+    const original = taskBody({
+      title: "Private totals",
+      description: "- one row per region\n- amounts to 2 decimals",
+      category: "data",
+      isPrivate: true,
+    });
+    await call(h, "POST", "/tasks/import", owner, [original]);
+    const authorization = `Bearer ${owner.token}`;
+    const url = `/tasks/export?format=${format}`;
+    const exported = await h.app.inject({ method: "GET", url, headers: { authorization } });
+    const imported = await h.app.inject({
+      method: "POST",
+      url: "/tasks/import",
+      headers: {
+        authorization,
+        "content-type": format === "csv" ? "text/csv" : "application/json",
+      },
+      payload: exported.body,
+    });
+    expect(imported.json()).toMatchObject({ created: 1, failed: 0 });
+    const copy = await call(h, "GET", `/tasks/${imported.json().results[0].taskId}`, owner);
+    expect(copy.body).toMatchObject({
+      title: original.title,
+      description: original.description,
+      category: "data",
+      isPrivate: true,
+    });
+  });
 });
