@@ -62,7 +62,8 @@ export function useChainOp(taskId: string, onDone: () => void) {
       const server = page.items.find((item) => item.id === (local?.id ?? ""));
       if (server) {
         setOp(server);
-        setStep(server.status === "submitted" ? "confirming" : "signing");
+        // A prepared operation waits for the user: "signing" would disable its own button.
+        setStep(server.status === "submitted" ? "confirming" : "idle");
       } else if (local) {
         const finalPage = await listChainOps(taskId);
         const final = finalPage.items.find((item) => item.id === local.id);
