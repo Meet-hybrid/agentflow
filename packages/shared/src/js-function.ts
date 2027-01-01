@@ -25,6 +25,7 @@
  */
 import { z } from "zod";
 import { canonicalJson } from "./digest.ts";
+import { defineTaskType } from "./task-type.ts";
 
 export const JS_FUNCTION = "js-function" as const;
 export const MAX_JS_SPEC_BYTES = 64 * 1024;
@@ -109,3 +110,16 @@ export interface JsTestReport {
   hiddenTestsPassed?: boolean;
   durationMs: number;
 }
+
+export const jsFunctionTaskType = defineTaskType({
+  name: JS_FUNCTION,
+  version: 1,
+  specSchema: jsFunctionSpecSchema,
+  outputSchema: jsFunctionOutputSchema,
+  capabilitySchema: z.object({ taskType: z.literal(JS_FUNCTION) }),
+  async verify(spec, output, host) {
+    if (!host?.runJsTests) throw new Error("js-function needs a host that runs tests in isolation");
+    return { ...(await host.runJsTests(spec, output.code)) };
+  },
+  executorKey: JS_FUNCTION,
+});

@@ -90,20 +90,18 @@ describe("pnpm new-task-type", () => {
     expect(shared).toContain("textStatsSpecSchema");
     expect(shared).toContain("runTextStats");
     expect(shared).toContain("TODO");
-    const executor = await readFile(
-      join(root, "agents/reference-agent/src/executors/text-stats.ts"),
-      "utf8",
-    );
-    expect(executor).toContain("textStatsExecutor");
-    expect(executor).toContain("TODO");
+    expect(shared).toContain("export const textStatsTaskType");
     const index = await readFile(join(root, "packages/shared/src/index.ts"), "utf8");
     expect(index).toContain('export * from "./text-stats.ts";');
 
-    // The generated files type-check in their packages (shared includes the
-    // generated test; the agent includes the generated executor).
+    // The generated files type-check, and so do the API and agent, unedited.
     const tsc = join(root, "node_modules/.bin/tsc");
     await exec(tsc, ["-p", "packages/shared/tsconfig.json"], { cwd: root });
-    await exec(tsc, ["-p", "agents/reference-agent/tsconfig.json"], { cwd: root });
+    await Promise.all(
+      ["agents/reference-agent", "apps/api"].map((pkg) =>
+        exec(tsc, ["-p", `${pkg}/tsconfig.json`], { cwd: root }),
+      ),
+    );
 
     // And the generated placeholder test passes.
     const vitest = join(root, "node_modules/.bin/vitest");
@@ -111,9 +109,37 @@ describe("pnpm new-task-type", () => {
       cwd: join(root, "packages/shared"),
     });
     expect(stdout).toContain("2 passed");
-  }, 120_000);
+  }, 180_000);
 
-  it("refuses a name that already exists", async () => {
+  it("registers the type for the shared schemas and the agent", async () => {
+    const check = `
+      import { capabilitySchema, taskSpecSchema, taskTypes } from "@agentflow/shared";
+      import { createExecutors } from "./src/executors/index.ts";
+      const spec = { type: "text-stats", version: 1, input: "x" };
+      console.log(JSON.stringify({
+        spec: taskSpecSchema.safeParse(spec).success,
+        unknownVersion: taskSpecSchema.safeParse({ ...spec, version: 2 }).success,
+        capability: capabilitySchema.safeParse({ taskType: "text-stats" }).success,
+        registered: taskTypes.names().filter((name) => name === "text-stats").length,
+        accepts: createExecutors()["text-stats"]?.evaluate(spec, {}).accept,
+      }));`;
+    const { stdout } = await exec(
+      process.execPath,
+      ["--disable-warning=ExperimentalWarning", "--input-type=module", "--eval", check],
+      { cwd: join(root, "agents/reference-agent") },
+    );
+    expect(JSON.parse(stdout)).toEqual({
+      spec: true,
+      unknownVersion: false,
+      capability: true,
+      registered: 1,
+      accepts: true,
+    });
+  }, 60_000);
+
+  it("refuses a name that already exists and changes nothing", async () => {
+    const registryPath = join(root, "packages/shared/src/registry.ts");
+    const before = await readFile(registryPath, "utf8");
     const existing = await runScaffold("csv-aggregate");
     expect(existing.code).not.toBe(0);
     expect(existing.stderr).toContain("already exists");
@@ -121,6 +147,7 @@ describe("pnpm new-task-type", () => {
     const again = await runScaffold("text-stats");
     expect(again.code).not.toBe(0);
     expect(again.stderr).toContain("already exists");
+    expect(await readFile(registryPath, "utf8")).toBe(before);
   }, 60_000);
 
   it("refuses an invalid name", async () => {

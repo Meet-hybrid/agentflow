@@ -1,6 +1,7 @@
 import { Ajv, type AnySchema } from "ajv";
 import { z } from "zod";
 import { TaskInputError } from "./csv-aggregate.ts";
+import { defineRecomputedTaskType } from "./task-type.ts";
 
 export const JSON_SCHEMA_VALIDATE = "json-schema-validate" as const;
 export const MAX_SCHEMA_BYTES = 32 * 1024;
@@ -48,7 +49,7 @@ export type JsonSchemaValidateOutput = z.infer<typeof jsonSchemaValidateOutputSc
  * Validate each document independently, preserving its original index.
  *
  * A client's `pattern` can run for a very long time, so services must use the
- * isolated, time-limited runner (see json-schema-validate-runner.ts).
+ * isolated, time-limited runner (see task-type-runner.ts).
  */
 export function runJsonSchemaValidate(spec: JsonSchemaValidateSpec): JsonSchemaValidateOutput {
   const parsed = jsonSchemaValidateSpecSchema.parse(spec);
@@ -71,3 +72,14 @@ export function runJsonSchemaValidate(spec: JsonSchemaValidateSpec): JsonSchemaV
     })),
   };
 }
+
+export const jsonSchemaValidateTaskType = defineRecomputedTaskType({
+  name: JSON_SCHEMA_VALIDATE,
+  version: 1,
+  specSchema: jsonSchemaValidateSpecSchema,
+  outputSchema: jsonSchemaValidateOutputSchema,
+  capabilitySchema: z.object({ taskType: z.literal(JSON_SCHEMA_VALIDATE) }),
+  compute: runJsonSchemaValidate,
+  isolated: true,
+  executorKey: JSON_SCHEMA_VALIDATE,
+});
