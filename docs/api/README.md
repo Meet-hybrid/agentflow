@@ -15,6 +15,14 @@ Base URL: `http://127.0.0.1:8787` in development. The machine-readable descripti
 
 All errors are `{"error": {"code", "message", "details?"}}`.
 
+## Tracing and structured logs
+
+Requests may send `X-Trace-ID`; valid identifiers are reused and returned in the response header, otherwise a new identifier is created. API request logs include the route pattern and duration without logging query strings. Worker and reconcile logs use a fixed list of fields and one summary line per job. See [following one request](../architecture/overview.md#following-one-request). Authorization, cookie, and API-key headers are redacted.
+
+## Fee-bump sponsorship
+
+When `SPONSOR_ENABLED=true`, the API requires `SPONSOR_SECRET` (prefer `SPONSOR_SECRET_FILE`) and refuses any fee bump above `SPONSOR_MAX_FEE` stroops (default 2,000,000, or 0.2 XLM). The limit covers the whole fee, including the Soroban resource fee. While sponsorship is on, preparing a chain operation returns `sponsorship: {"network", "maxFee"}`; otherwise `sponsorship` is `null`. `/chain-ops/:id/signed` accepts `{"sponsor": true}` and returns `sponsored` in the operation response. Sponsor credentials stay outside the repository and sponsorship fails closed when misconfigured.
+
 | Status | Codes |
 |---|---|
 | 400 | `BAD_REQUEST` (with per-field `details`), `HASH_MISMATCH` (artifact hash) |

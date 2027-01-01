@@ -31,8 +31,8 @@ scrape_configs:
 - `task.create`, `task.fund`, `task.assign`, `task.submit`, `task.confirm`, `task.reconcile`
 - `worker.poll_submitted_ops`, `worker.expire_prepared_ops`, `worker.reconcile_tasks`
 
-Task creation generates the UUID reused as traceId for preparation, broadcast, confirmation
-polls and periodic task reconciliation. A confirmation span includes pending polls.
+The request that prepares a chain operation sets its traceId, which broadcast and confirmation
+polls reuse. Periodic task reconciliation uses the task id. A confirmation span includes pending polls.
 Use the final outcome counter to check settlement. Manual reconciliation uses its own
 process-local registry and emits a summary in the CLI logs.
 

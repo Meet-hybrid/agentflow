@@ -2,6 +2,7 @@ import { hashJson, type RubricReviewSpec } from "@agentflow/shared";
 import { encodeArgs } from "@agentflow/stellar";
 import { Account, BASE_FEE, Contract, Keypair, TransactionBuilder } from "@stellar/stellar-sdk";
 import { afterAll, beforeAll, describe, expect, it } from "vitest";
+import { requestLogFields } from "../src/app.ts";
 import { refreshKeys } from "../src/services/secretsManager.ts";
 import { pollSubmittedOps, reconcileTasks, recordWorkerIteration } from "../src/worker.ts";
 import {
@@ -32,10 +33,74 @@ const RUBRIC_SPEC: RubricReviewSpec = {
 };
 
 beforeAll(async () => {
-  h = await setup();
+  h = await setup({ sponsorEnabled: true, sponsorSecret: Keypair.random().secret() });
 });
 afterAll(async () => {
   await h?.close();
+});
+
+describe("request tracing", () => {
+  it("reuses or creates x-trace-id and logs route patterns without URLs", async () => {
+    const reused = await h.app.inject({
+      method: "GET",
+      url: "/health?token=must-not-be-logged",
+      headers: { "x-trace-id": "trace-260-reused" },
+    });
+    expect(reused.headers["x-trace-id"]).toBe("trace-260-reused");
+
+    const generated = await h.app.inject({ method: "GET", url: "/health" });
+    expect(generated.headers["x-trace-id"]).toMatch(/^[0-9a-f-]{36}$/);
+
+    const fields = requestLogFields({
+      traceId: "trace-260-reused",
+      method: "GET",
+      route: "/health",
+      statusCode: 200,
+      durationMs: 3,
+    });
+    expect(fields).toMatchObject({
+      event: "request",
+      traceId: "trace-260-reused",
+      route: "/health",
+      durationMs: 3,
+    });
+    expect(fields).not.toHaveProperty("url");
+  });
+
+  it("propagates the operation trace ID into worker spans", async () => {
+    const client = await signIn(h);
+    const created = await call(h, "POST", "/tasks", client, taskBody());
+    const traceId = "trace-260-operation";
+    const prepared = await call(
+      h,
+      "POST",
+      `/tasks/${created.body.id}/chain-ops`,
+      client,
+      { action: "fund" },
+      { "x-trace-id": traceId },
+    );
+    expect(prepared.status).toBe(201);
+    const stored = await h.db.query("select trace_id from chain_ops where id = $1", [
+      prepared.body.id,
+    ]);
+    expect(stored.rows[0].trace_id).toBe(traceId);
+
+    const signed = await call(h, "POST", `/chain-ops/${prepared.body.id}/signed`, client, {
+      signedXdr: sign(prepared.body.xdr, client.kp),
+    });
+    expect(signed.status).toBe(200);
+    const entries: unknown[] = [];
+    await pollSubmittedOps({
+      db: h.db,
+      chain: h.chain,
+      log: {
+        info: (entry: unknown) => entries.push(entry),
+        warn() {},
+        error() {},
+      },
+    });
+    expect(entries).toContainEqual(expect.objectContaining({ span: "task.confirm", traceId }));
+  });
 });
 
 interface Agent {
@@ -597,6 +662,142 @@ describe("authorization", () => {
 });
 
 describe("transaction failures never become payments", () => {
+  async function prepareFund() {
+    const client = await signIn(h);
+    const created = await call(h, "POST", "/tasks", client, taskBody());
+    const prepared = await call(h, "POST", `/tasks/${created.body.id}/chain-ops`, client, {
+      action: "fund",
+    });
+    expect(prepared.status).toBe(201);
+    return { client, prepared };
+  }
+
+  it("rejects a sponsored transaction that does not match the prepared operation", async () => {
+    const first = await prepareFund();
+    const other = await prepareFund();
+    const result = await call(
+      h,
+      "POST",
+      `/chain-ops/${first.prepared.body.id}/signed`,
+      first.client,
+      { signedXdr: sign(other.prepared.body.xdr, first.client.kp), sponsor: true },
+    );
+    expect(result.status).toBe(400);
+    const row = await h.db.query("select status from chain_ops where id = $1", [
+      first.prepared.body.id,
+    ]);
+    expect(row.rows[0].status).toBe("prepared");
+  });
+
+  it("does not submit the original transaction when fee-bump creation fails", async () => {
+    const { client, prepared } = await prepareFund();
+    const sponsorSecret = h.config.SPONSOR_SECRET;
+    const sentCount = h.chain.sent.length;
+    h.config.SPONSOR_SECRET = `S${"A".repeat(55)}`;
+    try {
+      const result = await call(h, "POST", `/chain-ops/${prepared.body.id}/signed`, client, {
+        signedXdr: sign(prepared.body.xdr, client.kp),
+        sponsor: true,
+      });
+      expect(result.status).toBe(400);
+      const row = await h.db.query("select status from chain_ops where id = $1", [
+        prepared.body.id,
+      ]);
+      expect(row.rows[0].status).toBe("prepared");
+      expect(h.chain.sent).toHaveLength(sentCount);
+    } finally {
+      h.config.SPONSOR_SECRET = sponsorSecret;
+    }
+  });
+
+  it("sponsors a transaction with a realistic resource fee, up to the limit", async () => {
+    try {
+      h.chain.resourceFee = 950_000;
+      const ok = await prepareFund();
+      expect(ok.prepared.body.sponsorship).toEqual({
+        network: h.config.STELLAR_NETWORK_PASSPHRASE,
+        maxFee: h.config.SPONSOR_MAX_FEE,
+      });
+      const accepted = await call(
+        h,
+        "POST",
+        `/chain-ops/${ok.prepared.body.id}/signed`,
+        ok.client,
+        { signedXdr: sign(ok.prepared.body.xdr, ok.client.kp), sponsor: true },
+      );
+      expect(accepted.body).toMatchObject({ status: "submitted", sponsored: true });
+
+      h.chain.resourceFee = h.config.SPONSOR_MAX_FEE;
+      const tooHigh = await prepareFund();
+      const sentCount = h.chain.sent.length;
+      const refused = await call(
+        h,
+        "POST",
+        `/chain-ops/${tooHigh.prepared.body.id}/signed`,
+        tooHigh.client,
+        { signedXdr: sign(tooHigh.prepared.body.xdr, tooHigh.client.kp), sponsor: true },
+      );
+      expect(refused.status).toBe(400);
+      expect(refused.body.error.message).toContain("exceeds configured maximum");
+      expect(h.chain.sent).toHaveLength(sentCount);
+    } finally {
+      h.chain.resourceFee = 0;
+    }
+  });
+
+  it("refuses to sponsor when sponsorship is off", async () => {
+    h.config.SPONSOR_ENABLED = false;
+    try {
+      const { client, prepared } = await prepareFund();
+      expect(prepared.body.sponsorship).toBeNull();
+      const result = await call(h, "POST", `/chain-ops/${prepared.body.id}/signed`, client, {
+        signedXdr: sign(prepared.body.xdr, client.kp),
+        sponsor: true,
+      });
+      expect(result.status).toBe(400);
+      expect(result.body.error.message).toContain("not enabled");
+    } finally {
+      h.config.SPONSOR_ENABLED = true;
+    }
+  });
+
+  it("marks a rejected sponsored submission failed", async () => {
+    const { client, prepared } = await prepareFund();
+    h.chain.next = "send_error";
+    const result = await call(h, "POST", `/chain-ops/${prepared.body.id}/signed`, client, {
+      signedXdr: sign(prepared.body.xdr, client.kp),
+      sponsor: true,
+    });
+    expect(result.status).toBe(200);
+    expect(result.body).toMatchObject({ status: "failed", sponsored: true });
+  });
+
+  it("expires a sponsored transaction before sending it", async () => {
+    const { client, prepared } = await prepareFund();
+    await h.db.query("update chain_ops set max_time = now() - interval '1 second' where id = $1", [
+      prepared.body.id,
+    ]);
+    const result = await call(h, "POST", `/chain-ops/${prepared.body.id}/signed`, client, {
+      signedXdr: sign(prepared.body.xdr, client.kp),
+      sponsor: true,
+    });
+    expect(result.status).toBe(409);
+    expect(result.body.error.code).toBe("TX_EXPIRED");
+    const row = await h.db.query("select status from chain_ops where id = $1", [prepared.body.id]);
+    expect(row.rows[0].status).toBe("expired");
+  });
+
+  it("retries a sponsored submission idempotently without resending", async () => {
+    const { client, prepared } = await prepareFund();
+    const body = { signedXdr: sign(prepared.body.xdr, client.kp), sponsor: true };
+    const first = await call(h, "POST", `/chain-ops/${prepared.body.id}/signed`, client, body);
+    const sentCount = h.chain.sent.length;
+    const retry = await call(h, "POST", `/chain-ops/${prepared.body.id}/signed`, client, body);
+    expect(first.body).toMatchObject({ status: "submitted", sponsored: true });
+    expect(retry.body).toMatchObject({ status: "submitted", sponsored: true });
+    expect(h.chain.sent).toHaveLength(sentCount);
+  });
+
   it("reverts a failed release to under_review", async () => {
     const t = await submittedTask();
     h.chain.next = "fail";
