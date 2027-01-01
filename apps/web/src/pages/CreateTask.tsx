@@ -633,6 +633,10 @@ export function CreateTask() {
     if (!task.spec) throw new Error("The draft did not include its task specification.");
     if (task.spec.type === "regex-extract")
       throw new Error("regex-extract drafts can only be edited through the API.");
+    if (task.spec.type === "json-schema-validate")
+      throw new Error("json-schema-validate drafts can only be edited through the API.");
+    if (task.spec.type === "python" || task.spec.type === "rubric-review")
+      throw new Error(`${task.spec.type} drafts can only be edited through the API.`);
     setTitle(task.title);
     setDescription(task.description);
     setCriteria(task.acceptanceCriteria);
@@ -739,6 +743,14 @@ export function CreateTask() {
     if (!t) return;
     try {
       const f = templateToForm(t, Date.now(), templateValues);
+      if (
+        f.taskType === "json-schema-validate" ||
+        f.taskType === "python" ||
+        f.taskType === "rubric-review"
+      )
+        throw new Error(
+          `${f.taskType} templates cannot be edited in this form; instantiate them instead.`,
+        );
       setTaskType(f.taskType);
       setTitle(f.title);
       setDescription(f.description);

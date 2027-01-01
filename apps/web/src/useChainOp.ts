@@ -9,13 +9,7 @@ import { useSession } from "./session.tsx";
 import { signXdr } from "./wallet.ts";
 
 export type Step =
-  | "idle"
-  | "preparing"
-  | "signing"
-  | "submitting"
-  | "confirming"
-  | "confirmed"
-  | "failed";
+  "idle" | "preparing" | "signing" | "submitting" | "confirming" | "confirmed" | "failed";
 
 export interface PendingChainOpRecord {
   id: string;
@@ -68,7 +62,8 @@ export function useChainOp(taskId: string, onDone: () => void) {
       const server = page.items.find((item) => item.id === (local?.id ?? ""));
       if (server) {
         setOp(server);
-        setStep(server.status === "submitted" ? "confirming" : "signing");
+        // A prepared operation waits for the user: "signing" would disable its own button.
+        setStep(server.status === "submitted" ? "confirming" : "idle");
       } else if (local) {
         const finalPage = await listChainOps(taskId);
         const final = finalPage.items.find((item) => item.id === local.id);
@@ -100,7 +95,10 @@ export function useChainOp(taskId: string, onDone: () => void) {
       setStep("signing");
       const signed = await signXdr(op.xdr, config.network, me.user.address);
       setStep("submitting");
-      let current = await api<ChainOp>("POST", `/chain-ops/${op.id}/signed`, { signedXdr: signed });
+      let current = await api<ChainOp>("POST", `/chain-ops/${op.id}/signed`, {
+        signedXdr: signed,
+        sponsor: config.sponsorshipEnabled,
+      });
       setOp(current);
       setStep("confirming");
       const until = Date.now() + 180_000;
@@ -150,6 +148,7 @@ export function useChainOp(taskId: string, onDone: () => void) {
         setStep("submitting");
         let current = await api<ChainOp>("POST", `/chain-ops/${prepared.id}/signed`, {
           signedXdr: signed,
+          sponsor: config.sponsorshipEnabled,
         });
         setOp(current);
         setStep("confirming");

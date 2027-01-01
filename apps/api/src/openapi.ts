@@ -17,12 +17,15 @@ import {
   notificationEmailVerifyRequest,
   notificationPreferenceRequest,
   notificationTypes,
+  platformMetricsSchema,
   prepareChainOpRequest,
   registerAgentRequest,
+  rubricReviewRequest,
   runEventRequest,
   signedTxRequest,
   spendingCapRequest,
   submissionRequest,
+  TASK_TYPES,
   taskMessageRequest,
   taskTemplateRequest,
   tokenRequest,
@@ -110,6 +113,12 @@ const routes: [string, string, string, Auth, z.ZodType?, QueryParam[]?][] = [
   ["get", "/health", "Database and worker health metrics", "none"],
   ["get", "/config", "Network, escrow contract, arbiter and supported assets", "none"],
   [
+    "get",
+    "/admin/metrics",
+    "Platform health metrics: task, agent and worker counts and rates (admin key required)",
+    "none",
+  ],
+  [
     "post",
     "/auth/challenge",
     "Get a SEP-10 challenge transaction to sign",
@@ -194,8 +203,8 @@ const routes: [string, string, string, Auth, z.ZodType?, QueryParam[]?][] = [
       },
       {
         name: "taskType",
-        description: "csv-aggregate, js-function or regex-extract",
-        schema: { type: "string", enum: ["csv-aggregate", "js-function", "regex-extract"] },
+        description: "csv-aggregate, js-function, regex-extract or json-schema-validate",
+        schema: { type: "string", enum: [...TASK_TYPES] },
       },
       {
         name: "category",
@@ -242,8 +251,8 @@ const routes: [string, string, string, Auth, z.ZodType?, QueryParam[]?][] = [
       },
       {
         name: "taskType",
-        description: "csv-aggregate, js-function or regex-extract",
-        schema: { type: "string", enum: ["csv-aggregate", "js-function", "regex-extract"] },
+        description: "csv-aggregate, js-function, regex-extract or json-schema-validate",
+        schema: { type: "string", enum: [...TASK_TYPES] },
       },
       {
         name: "category",
@@ -263,7 +272,7 @@ const routes: [string, string, string, Auth, z.ZodType?, QueryParam[]?][] = [
   [
     "post",
     "/tasks",
-    "Create a draft task; js-function tasks may include client-only hiddenTests that agents never see",
+    "Create a draft task with a supported task specification; js-function tasks may include client-only hiddenTests",
     "user",
     createTaskRequest,
   ],
@@ -331,7 +340,7 @@ const routes: [string, string, string, Auth, z.ZodType?, QueryParam[]?][] = [
   [
     "get",
     "/tasks/{id}/history",
-    "Events, transactions, submissions, reviews, disputes and agent runs; hidden tests only for the client, and verification reports only pass/fail for the hidden set",
+    "Events, transactions, submissions, rubric scores, reviews, disputes and agent runs; authenticated non-client users can inspect rubric submissions while they are under review",
     "none",
     undefined,
     [
@@ -370,6 +379,13 @@ const routes: [string, string, string, Auth, z.ZodType?, QueryParam[]?][] = [
     "Submit a result; returns the digest to record on-chain and a verification report that reveals only pass/fail for any hidden tests",
     "agent",
     submissionRequest,
+  ],
+  [
+    "post",
+    "/tasks/{id}/rubric-reviews",
+    "Submit one rubric score per authenticated non-client reviewer; returns the aggregated final score",
+    "user",
+    rubricReviewRequest,
   ],
   [
     "get",
@@ -817,6 +833,22 @@ export function openApiDocument(
       },
     },
   };
+  const metricsPath = paths["/admin/metrics"] as Record<string, Record<string, unknown>>;
+  metricsPath.get = {
+    ...metricsPath.get,
+    responses: {
+      "200": {
+        description: "Platform task, agent and worker health metrics",
+        content: {
+          "application/json": { schema: { $ref: "#/components/schemas/PlatformMetrics" } },
+        },
+      },
+      default: {
+        description: "Error",
+        content: { "application/json": { schema: { $ref: "#/components/schemas/Error" } } },
+      },
+    },
+  };
   return {
     openapi: "3.1.0",
     info: { title: "AgentFlow API", version: "0.1.0" },
@@ -832,6 +864,7 @@ export function openApiDocument(
       },
       schemas: {
         Artifact: z.toJSONSchema(artifactSchema),
+        PlatformMetrics: z.toJSONSchema(platformMetricsSchema),
         Error: {
           type: "object",
           properties: {

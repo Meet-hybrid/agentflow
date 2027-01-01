@@ -15,6 +15,11 @@ import {
 import type { PaymentRail } from "../payment-rail.ts";
 import { type ContainerSandboxOptions, runSandboxed, type SandboxMode } from "../sandbox.ts";
 import { type CodeWriter, jsFunctionExecutor } from "./js-function.ts";
+import {
+  jsonSchemaValidateExecutor,
+  jsonSchemaValidateExecutorFor,
+} from "./json-schema-validate.ts";
+import { pythonExecutor } from "./python.ts";
 
 export interface Evaluation {
   accept: boolean;
@@ -181,12 +186,18 @@ export const regexExtractExecutor: TaskExecutor = {
  */
 export function createExecutors(opts: CreateExecutorsOptions = {}): Record<string, TaskExecutor> {
   const csvSandbox = normalizeSandbox(opts.sandbox?.["csv-aggregate"]);
+  const jsonSchemaSandbox = normalizeSandbox(opts.sandbox?.["json-schema-validate"]);
   const executors: Record<string, TaskExecutor> = {
     [regexExtractExecutor.taskType]: regexExtractExecutor,
     [csvAggregateExecutor.taskType]:
       Object.keys(csvSandbox).length > 0
         ? csvAggregateExecutorFor(csvSandbox)
         : csvAggregateExecutor,
+    [jsonSchemaValidateExecutor.taskType]:
+      Object.keys(jsonSchemaSandbox).length > 0
+        ? jsonSchemaValidateExecutorFor(jsonSchemaSandbox)
+        : jsonSchemaValidateExecutor,
+    [pythonExecutor.taskType]: pythonExecutor,
   };
   if (opts.writer) {
     const js = jsFunctionExecutor({

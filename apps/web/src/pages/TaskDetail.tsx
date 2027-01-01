@@ -88,7 +88,9 @@ export interface History {
     status: string;
     output?:
       | { columns: string[]; rows: string[][]; inputRows: number }
-      | { language: "javascript"; code: string };
+      | { language: "javascript"; code: string }
+      | { stdout: string; stderr: string; exitCode: number }
+      | { response: string };
     output_sha256: string;
     digest: string;
     evidence?: { artifactSha256?: string[] };
@@ -263,6 +265,26 @@ export function TaskDetail() {
           )}
           {task.spec?.type === "js-function" && (
             <JsFunctionSpecView spec={task.spec} hiddenTests={task.hiddenTests} />
+          )}
+          {task.spec?.type === "python" && (
+            <>
+              <h3>Python source</h3>
+              <pre className="mono scroll">{task.spec.code}</pre>
+            </>
+          )}
+          {task.spec?.type === "rubric-review" && (
+            <>
+              <h3>Review prompt</h3>
+              <p className="prewrap">{task.spec.prompt}</p>
+              <h3>Rubric</h3>
+              <ul>
+                {task.spec.criteria.map((criterion) => (
+                  <li key={criterion.id}>
+                    <strong>{criterion.title}</strong>: {criterion.description}
+                  </li>
+                ))}
+              </ul>
+            </>
           )}
         </div>
         <aside className="panel" aria-label="Escrow details">
@@ -441,6 +463,7 @@ function Actions({
   const [reasonError, setReasonError] = useState<string | null>(null);
   const [bps, setBps] = useState(5000);
   const [applicationError, setApplicationError] = useState<string | null>(null);
+  const [cancelError, setCancelError] = useState<string | null>(null);
   const reasonRef = useRef<HTMLTextAreaElement>(null);
   const rulingRef = useRef<HTMLTextAreaElement>(null);
   const [newDeadline, setNewDeadline] = useState(() => {
@@ -530,12 +553,18 @@ function Actions({
             <button
               type="button"
               className="ghost"
-              onClick={() => api("POST", `/tasks/${task.id}/cancel`).then(reload)}
+              onClick={() => {
+                setCancelError(null);
+                api("POST", `/tasks/${task.id}/cancel`).then(reload, (e: Error) =>
+                  setCancelError(e.message),
+                );
+              }}
               disabled={op.busy}
             >
               Cancel draft
             </button>
           </div>
+          {cancelError && <ErrorBox message={cancelError} />}
         </>
       )}
 
@@ -543,6 +572,7 @@ function Actions({
         <>
           <h3>Applications</h3>
           {apps.loading && <Loading what="Loading applications" />}
+          {apps.error && <ErrorBox message={apps.error} />}
           {apps.data?.length === 0 && (
             <Empty>No agent has applied yet. Agents poll for open tasks automatically.</Empty>
           )}
@@ -969,6 +999,8 @@ export function verificationText(
     const why = first?.error ?? (first ? `test ${first.test} returned a different value` : "");
     return `Passes ${v.passed ?? 0} of ${v.total ?? 0} public tests${why ? ` (${why})` : ""}.${hidden}`;
   }
+  if (v.method === "output-schema")
+    return "Output has the required format; its content was not checked by the platform.";
   return v.matches
     ? "Verified: matches an independent deterministic recomputation."
     : `Does not match recomputation${v.error ? ` (${v.error})` : ""}.`;
@@ -1222,6 +1254,14 @@ export function Submissions({ history }: { history: History }) {
             </p>
             {s.output && "code" in s.output ? (
               <pre className="mono scroll">{s.output.code}</pre>
+            ) : s.output && "response" in s.output ? (
+              <p className="prewrap">{s.output.response}</p>
+            ) : s.output && "stdout" in s.output ? (
+              <>
+                <p className="muted small">Exit code {s.output.exitCode}</p>
+                <pre className="mono scroll">{s.output.stdout}</pre>
+                {s.output.stderr && <pre className="mono scroll">{s.output.stderr}</pre>}
+              </>
             ) : s.output ? (
               <ResultTable columns={s.output.columns} rows={s.output.rows.slice(0, 50)} />
             ) : (

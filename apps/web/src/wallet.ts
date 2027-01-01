@@ -1,26 +1,5 @@
 /** Stellar Wallets Kit adapter. Private keys remain inside each wallet. */
 import { type ModuleInterface, Networks } from "@creit.tech/stellar-wallets-kit/types";
-
-export interface WalletAdapter {
-  isConnected(): Promise<{ isConnected?: boolean; error?: { message?: string } }>;
-  requestAccess(): Promise<{ address: string; error?: { message?: string } }>;
-  getNetwork(): Promise<{
-    network: string;
-    networkPassphrase: string;
-    error?: { message?: string };
-  }>;
-  signTransaction(
-    xdr: string,
-    options: { networkPassphrase: string; address: string },
-  ): Promise<{ signedTxXdr: string; signerAddress?: string; error?: { message?: string } }>;
-}
-
-let walletAdapter: WalletAdapter | null = null;
-
-export function setWalletAdapter(adapter: WalletAdapter | null): void {
-  walletAdapter = adapter;
-}
-
 export class WalletError extends Error {
   constructor(message: string) {
     super(message);
@@ -150,24 +129,6 @@ export async function assertWalletSignature(
 }
 
 export async function connectWallet(expectedNetwork: string): Promise<string> {
-  if (walletAdapter) {
-    const connected = await walletAdapter.isConnected();
-    if (connected.error || !connected.isConnected) {
-      throw new WalletError(
-        "Freighter is not installed. Install it from freighter.app and switch it to Testnet.",
-      );
-    }
-    const access = await walletAdapter.requestAccess();
-    if (access.error) throw new WalletError(access.error.message ?? "wallet access was denied");
-    const net = await walletAdapter.getNetwork();
-    if (net.error) throw new WalletError(net.error.message ?? "cannot read the wallet network");
-    if (net.networkPassphrase !== expectedNetwork) {
-      throw new WalletError(
-        `Your wallet is on ${net.network}. Switch it to the network this app uses (Testnet).`,
-      );
-    }
-    return access.address;
-  }
   if (testMode) {
     const testWallet = await import("./wallet.test-mode.ts");
     await assertNetwork(expectedNetwork);
@@ -194,16 +155,6 @@ export async function signXdr(
   networkPassphrase: string,
   address: string,
 ): Promise<string> {
-  if (walletAdapter) {
-    await assertNetwork(networkPassphrase);
-    const res = await walletAdapter.signTransaction(xdr, { networkPassphrase, address });
-    if (res.error)
-      throw new WalletError(res.error.message ?? "the wallet did not sign the transaction");
-    if (res.signerAddress && res.signerAddress !== address) {
-      throw new WalletError(`signed with ${res.signerAddress}, expected ${address}`);
-    }
-    return res.signedTxXdr;
-  }
   if (testMode) {
     const testWallet = await import("./wallet.test-mode.ts");
     await assertNetwork(networkPassphrase);

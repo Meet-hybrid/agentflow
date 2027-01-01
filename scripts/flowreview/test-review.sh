@@ -1,8 +1,7 @@
 #!/usr/bin/env bash
 # Regression tests for FlowReview. Builds a throwaway repository with one
-# branch per rule and asserts the analyzer's findings, then checks the AI
-# summary's sanitizing and failure handling against saved API responses (no
-# network, no API key).
+# branch per rule and asserts the analyzer's findings, then runs the Python
+# tests of the other checks (no network, no API key).
 # Usage: bash scripts/flowreview/test-review.sh
 set -euo pipefail
 
@@ -90,6 +89,10 @@ case_ "upgrade path is high risk" "$(has high 'upgrade path')" <<'EOF'
 printf 'pub fn up(env: Env, h: BytesN<32>) { env.deployer().update_current_contract_wasm(h); }\n' >>crates/vault/src/lib.rs
 EOF
 
+case_ "upgrade path through the newer call is high risk" "$(has high 'upgrade path')" <<'EOF'
+printf 'pub fn up(env: Env, h: BytesN<32>) { env.deployer().update_current_contract(ContractExecutable::Wasm(h)); }\n' >>crates/vault/src/lib.rs
+EOF
+
 case_ "crate-root build.rs is a build script" "$(has high 'Cargo build script')" <<'EOF'
 printf 'fn main() {}\n' >crates/tool/build.rs
 EOF
@@ -144,45 +147,12 @@ seq 1 900 | sed 's/^/line /' >notes.txt
 EOF
 
 # ---------------------------------------------------------------------------
-# AI summary: sanitizing and failure handling, from saved API responses.
+# Requirement check, rule warnings, comment and reminders.
 # ---------------------------------------------------------------------------
-printf '{"title":"t","body":"b","author":"a"}\n' >"$WORK/pr.json"
-printf '{"risk":"low","findings":[]}\n' >"$WORK/analysis.json"
-printf 'diff\n' >"$WORK/diff.patch"
-
-summary_case() {
-  local name=$1 response=$2 check=$3
-  printf '%s' "$response" >"$WORK/response.json"
-  if FLOWREVIEW_AI_RESPONSE="$WORK/response.json" \
-    bash "$ROOT/scripts/flowreview/ai-summary.sh" "$WORK/pr.json" "$WORK/analysis.json" "$WORK/diff.patch" \
-    >"$OUT" 2>/dev/null && bash -c "$check" _ "$OUT"; then
-    ok
-  else
-    bad "$name"
-  fi
-}
-
-summary_case "summary text is printed" \
-  '{"stop_reason":"end_turn","content":[{"type":"text","text":"**What it does** adds a fee."}]}' \
-  'grep -q "adds a fee" "$1"'
-
-summary_case "mentions, images, links and HTML are neutralized" \
-  '{"stop_reason":"end_turn","content":[{"type":"text","text":"ping @maintainer ![x](https://t.example/p.png) [click](https://evil.example) <!-- flowreview --> done"}]}' \
-  '! grep -q "@maintainer" "$1" && ! grep -q "p.png" "$1" && ! grep -q "evil.example" "$1" && ! grep -q "<!--" "$1" && grep -q "click" "$1" && grep -q done "$1"'
-
-summary_case "a refusal prints nothing" \
-  '{"stop_reason":"refusal","stop_details":{"category":"cyber"},"content":[]}' \
-  '! grep -q . "$1"'
-
-summary_case "an empty response prints nothing" \
-  '{"stop_reason":"end_turn","content":[]}' \
-  '! grep -q . "$1"'
-
-if ANTHROPIC_API_KEY="" bash "$ROOT/scripts/flowreview/ai-summary.sh" \
-  "$WORK/pr.json" "$WORK/analysis.json" "$WORK/diff.patch" >"$OUT" 2>&1 && ! grep -q . "$OUT"; then
+if python3 "$ROOT/scripts/flowreview/test_review.py"; then
   ok
 else
-  bad "no API key prints nothing"
+  bad "test_review.py"
 fi
 
 printf 'flowreview tests: %d passed, %d failed\n' "$pass" "$failures"
