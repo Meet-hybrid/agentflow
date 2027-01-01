@@ -2,7 +2,7 @@ import { DEFAULT_ARTIFACT_CONTENT_TYPES } from "@agentflow/shared";
 import { resolveSecret } from "@agentflow/stellar";
 import { StrKey } from "@stellar/stellar-sdk";
 import { z } from "zod";
-import { type RuntimeKeys, vaultReader } from "./services/secretsManager.ts";
+import { type RuntimeKeys, secretsReader } from "./services/secretsManager.ts";
 
 const requiredString = (invalid: string) =>
   z.string({
@@ -307,10 +307,10 @@ export function loadConfig(env: NodeJS.ProcessEnv = process.env): Config {
 
 export async function loadConfigWithSecrets(
   env: NodeJS.ProcessEnv = process.env,
-  vault = vaultReader(env),
+  secrets = secretsReader(env),
 ): Promise<Config> {
-  if (!vault) return loadConfig(env);
-  const [DATABASE_URL, keys] = await Promise.all([vault.database(), vault.auth()]);
+  if (!secrets) return loadConfig(env);
+  const [DATABASE_URL, keys] = await Promise.all([secrets.database(), secrets.auth()]);
   return loadConfig({
     ...env,
     DATABASE_URL,
@@ -320,7 +320,7 @@ export async function loadConfigWithSecrets(
 }
 
 export async function loadWorkerConfig(env: NodeJS.ProcessEnv = process.env) {
-  const vault = vaultReader(env);
+  const secrets = secretsReader(env);
   const schema = envSchema.pick({
     HOST: true,
     DATABASE_URL: true,
@@ -336,7 +336,7 @@ export async function loadWorkerConfig(env: NodeJS.ProcessEnv = process.env) {
   });
   const parsed = schema.safeParse({
     ...env,
-    DATABASE_URL: vault ? await vault.database() : env.DATABASE_URL,
+    DATABASE_URL: secrets ? await secrets.database() : env.DATABASE_URL,
   });
   if (!parsed.success) throw new Error("Invalid worker database or network configuration");
   return parsed.data;

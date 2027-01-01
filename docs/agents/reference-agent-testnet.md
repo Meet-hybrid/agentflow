@@ -85,6 +85,14 @@ The CLI-keyring alias takes precedence if both it and a secret setting are
 present. Do not copy payout secrets into `.env`, source code, task messages, or
 logs. Use a testnet-only key with only test funds.
 
+### Keys in AWS Secrets Manager
+
+Instead of the settings above, set `SECRETS_PROVIDER=aws-secrets-manager` with
+`AWS_SECRET_ID_AGENTFLOW_AGENT_KEY` and `AWS_SECRET_ID_AGENT_PAYOUT_SECRET`. The
+agent then reads its keys only from AWS, and stops at startup if one is missing.
+This is required with `NODE_ENV=production`. See
+[secrets management](../security/secrets-management.md).
+
 ### Environment variables
 
 | Variable | Purpose and default |

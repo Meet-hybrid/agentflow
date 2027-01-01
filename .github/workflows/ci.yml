@@ -128,6 +128,17 @@ jobs:
       - run: pnpm test
       - name: Migration up/down tests
         run: pnpm test:migrations
+      - name: Database backup tool tests
+        env:
+          AGENTFLOW_DB_TOOLS_TEST_ADMIN_URL: postgres://agentflow:agentflow-dev@127.0.0.1:55432/agentflow_test
+        run: |
+          # The runner's Postgres tools are newer than the server, so use the server's own.
+          for tool in pg_dump pg_restore; do
+            printf '#!/usr/bin/env bash\nexec docker run --rm --network host --user "$(id -u)" -v "$PWD:$PWD" -w "$PWD" postgres:16-alpine %s "$@"\n' "$tool" > "$RUNNER_TEMP/$tool"
+            chmod +x "$RUNNER_TEMP/$tool"
+          done
+          PG_DUMP_BIN="$RUNNER_TEMP/pg_dump" PG_RESTORE_BIN="$RUNNER_TEMP/pg_restore" \
+            bash scripts/test-db-tools.sh
       - run: pnpm --filter @agentflow/web build
 
   executor:

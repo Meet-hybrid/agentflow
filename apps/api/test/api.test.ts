@@ -4,11 +4,18 @@ import { Account, BASE_FEE, Contract, Keypair, TransactionBuilder } from "@stell
 import { afterAll, beforeAll, describe, expect, it } from "vitest";
 import { requestLogFields } from "../src/app.ts";
 import { refreshKeys } from "../src/services/secretsManager.ts";
-import { pollSubmittedOps, reconcileTasks, recordWorkerIteration } from "../src/worker.ts";
+import {
+  expirePreparedOps,
+  indexEvents,
+  pollSubmittedOps,
+  reconcileTasks,
+  recordWorkerIteration,
+} from "../src/worker.ts";
 import {
   buildSubmission,
   call,
   chainOp,
+  concurrently,
   type Harness,
   PASS,
   SPEC,
@@ -126,6 +133,17 @@ async function registerAgent(
 }
 
 const agentWho = (a: Agent): Who => ({ token: a.key, kp: a.payout });
+
+/** Timing gaps do not show up every time, so each race runs five times. */
+const race = (name: string, fn: () => Promise<void>) => it(name, { repeats: 4 }, fn);
+
+async function releaseTogether<T>(requests: Array<() => Promise<T>>): Promise<T[]> {
+  const results = await concurrently(requests);
+  return results.map((result) => {
+    if (result.status === "rejected") throw result.reason;
+    return result.value;
+  });
+}
 
 async function fundedTask(client?: Who) {
   const c = client ?? (await signIn(h));
@@ -958,28 +976,526 @@ describe("idempotency and races", () => {
     await worker();
   });
 
-  it("concurrent accepts assign exactly one agent", async () => {
+  race("records both agents applying to the same task when released together", async () => {
+    const { client, id } = await fundedTask();
+    const agents = [await registerAgent(), await registerAgent()];
+    const applications = await releaseTogether(
+      agents.map((agent) => () => call(h, "POST", `/tasks/${id}/applications`, agent.key, {})),
+    );
+
+    expect(applications.map((application) => application.status)).toEqual([201, 201]);
+    expect(new Set(applications.map((application) => application.body.id)).size).toBe(2);
+    const saved = await call(h, "GET", `/tasks/${id}/applications`, client);
+    expect(saved.body).toHaveLength(2);
+    expect(saved.body.map((application: { status: string }) => application.status)).toEqual([
+      "pending",
+      "pending",
+    ]);
+    const events = await h.db.query<{ n: number }>(
+      "select count(*)::int as n from task_events where task_id=$1 and action='apply'",
+      [id],
+    );
+    expect(events.rows[0]?.n).toBe(2);
+  });
+
+  race("turns simultaneous accepts of one application into one chain operation", async () => {
+    const { client, id } = await fundedTask();
+    const applicant = await registerAgent();
+    const application = await call(h, "POST", `/tasks/${id}/applications`, applicant.key, {});
+    const accepts = await releaseTogether([
+      () =>
+        call(h, "POST", `/tasks/${id}/chain-ops`, client, {
+          action: "accept_application",
+          applicationId: application.body.id,
+        }),
+      () =>
+        call(h, "POST", `/tasks/${id}/chain-ops`, client, {
+          action: "accept_application",
+          applicationId: application.body.id,
+        }),
+    ]);
+
+    expect(accepts.map((result) => result.status)).toEqual([201, 201]);
+    expect(accepts[0]?.body.id).toBe(accepts[1]?.body.id);
+    expect(accepts[0]?.body.txHash).toBe(accepts[1]?.body.txHash);
+    const savedOps = await h.db.query<{ n: number }>(
+      "select count(*)::int as n from chain_ops where task_id=$1 and action='accept_application'",
+      [id],
+    );
+    expect(savedOps.rows[0]?.n).toBe(1);
+    const preparedEvents = await h.db.query<{ n: number }>(
+      "select count(*)::int as n from task_events where task_id=$1 and action='prepare_accept_application'",
+      [id],
+    );
+    expect(preparedEvents.rows[0]?.n).toBe(1);
+
+    const preparedAccept = accepts[0];
+    if (!preparedAccept) throw new Error("missing prepared accept operation");
+    const accepted = await call(h, "POST", `/chain-ops/${preparedAccept.body.id}/signed`, client, {
+      signedXdr: sign(preparedAccept.body.xdr, client.kp),
+    });
+    expect(accepted.status).toBe(200);
+    await worker();
+    const savedApps = await call(h, "GET", `/tasks/${id}/applications`, client);
+    expect(
+      savedApps.body.filter((app: { status: string }) => app.status === "accepted"),
+    ).toHaveLength(1);
+    expect(
+      savedApps.body.find((app: { status: string }) => app.status === "accepted")?.agent_id,
+    ).toBe(applicant.id);
+    const funded = (await call(h, "GET", `/tasks/${id}`, client)).body;
+    expect((await h.chain.readTask(funded.onchainId))?.payee).toBe(applicant.payout.publicKey());
+  });
+
+  race("lets only one of simultaneous approve and reject operations take effect", async () => {
+    const t = await submittedTask();
+    const sentBefore = h.chain.sent.length;
+    const prepared = await releaseTogether([
+      () =>
+        call(h, "POST", `/tasks/${t.id}/chain-ops`, t.client, {
+          action: "approve",
+        }),
+      () =>
+        call(h, "POST", `/tasks/${t.id}/chain-ops`, t.client, {
+          action: "reject",
+          reason: "Please revise the work",
+        }),
+    ]);
+    expect(prepared.map((result) => result.status)).toEqual([201, 201]);
+    expect(prepared[0]?.body.id).not.toBe(prepared[1]?.body.id);
+
+    const submitted = await releaseTogether(
+      prepared.map(
+        (op) => () =>
+          call(h, "POST", `/chain-ops/${op.body.id}/signed`, t.client, {
+            signedXdr: sign(op.body.xdr, t.client.kp),
+          }),
+      ),
+    );
+    expect(submitted.map((result) => result.status).sort()).toEqual([200, 409]);
+    await worker();
+
+    const winnerIndex = submitted.findIndex((result) => result.status === 200);
+    const winner = prepared[winnerIndex]?.body.action as "approve" | "reject";
+    const savedOps = await h.db.query<{ action: string; status: string }>(
+      "select action,status from chain_ops where id=any($1::uuid[])",
+      [prepared.map((op) => op.body.id)],
+    );
+    expect(savedOps.rows.filter((op) => op.status === "confirmed")).toHaveLength(1);
+    expect(savedOps.rows.find((op) => op.status === "confirmed")?.action).toBe(winner);
+    expect(savedOps.rows.filter((op) => op.status === "superseded")).toHaveLength(1);
+    expect(h.chain.sent.slice(sentBefore)).toHaveLength(1);
+    expect((await call(h, "GET", `/tasks/${t.id}`, t.client)).body.status).toBe(
+      winner === "approve" ? "paid" : "rejected",
+    );
+    const reviews = await h.db.query<{ decision: string }>(
+      "select decision from reviews where task_id=$1",
+      [t.id],
+    );
+    expect(reviews.rows).toEqual([{ decision: winner === "approve" ? "approved" : "rejected" }]);
+    const history = await h.db.query<{ n: number }>(
+      "select count(*)::int as n from task_events where task_id=$1 and action in ('approve_confirmed','reject_confirmed')",
+      [t.id],
+    );
+    expect(history.rows[0]?.n).toBe(1);
+  });
+
+  race("lets only one of simultaneous approve and dispute operations take effect", async () => {
+    const t = await submittedTask();
+    const sentBefore = h.chain.sent.length;
+    const prepared = await releaseTogether([
+      () => call(h, "POST", `/tasks/${t.id}/chain-ops`, t.client, { action: "approve" }),
+      () =>
+        call(h, "POST", `/tasks/${t.id}/chain-ops`, t.agent.key, {
+          action: "dispute",
+          reason: "The submission needs review",
+        }),
+    ]);
+    expect(prepared.map((result) => result.status)).toEqual([201, 201]);
+
+    const signers: Who[] = [t.client, agentWho(t.agent)];
+    const submitted = await releaseTogether(
+      prepared.map((op, index) => {
+        const signer = signers[index];
+        if (!signer) throw new Error("missing operation signer");
+        return () =>
+          call(h, "POST", `/chain-ops/${op.body.id}/signed`, signer, {
+            signedXdr: sign(op.body.xdr, signer.kp),
+          });
+      }),
+    );
+    expect(submitted.map((result) => result.status).sort()).toEqual([200, 409]);
+    await worker();
+
+    const winnerIndex = submitted.findIndex((result) => result.status === 200);
+    const winner = prepared[winnerIndex]?.body.action as "approve" | "dispute";
+    const savedOps = await h.db.query<{ action: string; status: string }>(
+      "select action,status from chain_ops where id=any($1::uuid[])",
+      [prepared.map((op) => op.body.id)],
+    );
+    expect(savedOps.rows.filter((op) => op.status === "confirmed")).toHaveLength(1);
+    expect(savedOps.rows.find((op) => op.status === "confirmed")?.action).toBe(winner);
+    expect(savedOps.rows.filter((op) => op.status === "superseded")).toHaveLength(1);
+    expect(h.chain.sent.slice(sentBefore)).toHaveLength(1);
+    expect((await call(h, "GET", `/tasks/${t.id}`, t.client)).body.status).toBe(
+      winner === "approve" ? "paid" : "disputed",
+    );
+    const disputes = await h.db.query<{ n: number; status: string | null }>(
+      "select count(*)::int as n, min(status) as status from disputes where task_id=$1",
+      [t.id],
+    );
+    expect(disputes.rows[0]).toEqual(
+      winner === "dispute" ? { n: 1, status: "open" } : { n: 0, status: null },
+    );
+  });
+
+  race("deduplicates simultaneous disputes initiated by both task parties", async () => {
+    const t = await submittedTask();
+    const sentBefore = h.chain.sent.length;
+    const prepared = await releaseTogether([
+      () =>
+        call(h, "POST", `/tasks/${t.id}/chain-ops`, t.client, {
+          action: "dispute",
+          reason: "Client dispute",
+        }),
+      () =>
+        call(h, "POST", `/tasks/${t.id}/chain-ops`, t.agent.key, {
+          action: "dispute",
+          reason: "Payee dispute",
+        }),
+    ]);
+    expect(prepared.map((result) => result.status)).toEqual([201, 201]);
+    expect(prepared[0]?.body.id).not.toBe(prepared[1]?.body.id);
+
+    const signers: Who[] = [t.client, agentWho(t.agent)];
+    const submitted = await releaseTogether(
+      prepared.map((op, index) => {
+        const signer = signers[index];
+        if (!signer) throw new Error("missing operation signer");
+        return () =>
+          call(h, "POST", `/chain-ops/${op.body.id}/signed`, signer, {
+            signedXdr: sign(op.body.xdr, signer.kp),
+          });
+      }),
+    );
+    expect(submitted.map((result) => result.status).sort()).toEqual([200, 409]);
+    await worker();
+
+    const savedOps = await h.db.query<{ status: string }>(
+      "select status from chain_ops where id=any($1::uuid[])",
+      [prepared.map((op) => op.body.id)],
+    );
+    expect(savedOps.rows.map((op) => op.status).sort()).toEqual(["confirmed", "superseded"]);
+    expect(h.chain.sent.slice(sentBefore)).toHaveLength(1);
+    expect((await call(h, "GET", `/tasks/${t.id}`, t.client)).body.status).toBe("disputed");
+    const disputes = await h.db.query<{ status: string; reason: string }>(
+      "select status,reason from disputes where task_id=$1",
+      [t.id],
+    );
+    expect(disputes.rows).toHaveLength(1);
+    expect(disputes.rows[0]?.status).toBe("open");
+    expect(["Client dispute", "Payee dispute"]).toContain(disputes.rows[0]?.reason);
+    const history = await h.db.query<{ n: number }>(
+      "select count(*)::int as n from task_events where task_id=$1 and action='dispute_confirmed'",
+      [t.id],
+    );
+    expect(history.rows[0]?.n).toBe(1);
+  });
+
+  race("deduplicates simultaneous resolutions with one chain winner", async () => {
+    const t = await submittedTask();
+    const dispute = await chainOp(h, t.id, t.client, {
+      action: "dispute",
+      reason: "Needs arbitration",
+    });
+    expect(dispute.status).toBe(200);
+    await worker();
+    const arbiter = await signIn(h, h.arbiter);
+    const sentBefore = h.chain.sent.length;
+    const onchainId = (await call(h, "GET", `/tasks/${t.id}`, t.client)).body.onchainId;
+    const resolvedEventsBefore = h.chain.emitted.filter(
+      (event) => event.taskId === onchainId,
+    ).length;
+    const decisions = [
+      { payeeBps: 4000, reason: "Decision A" },
+      { payeeBps: 6500, reason: "Decision B" },
+    ];
+    const prepared = await releaseTogether(
+      decisions.map(
+        (decision) => () =>
+          call(h, "POST", `/tasks/${t.id}/chain-ops`, arbiter, { action: "resolve", ...decision }),
+      ),
+    );
+    expect(prepared.map((result) => result.status)).toEqual([201, 201]);
+    expect(prepared[0]?.body.id).not.toBe(prepared[1]?.body.id);
+
+    const submitted = await releaseTogether(
+      prepared.map(
+        (op) => () =>
+          call(h, "POST", `/chain-ops/${op.body.id}/signed`, arbiter, {
+            signedXdr: sign(op.body.xdr, arbiter.kp),
+          }),
+      ),
+    );
+    expect(submitted.map((result) => result.status).sort()).toEqual([200, 409]);
+    await worker();
+
+    const winnerIndex = submitted.findIndex((result) => result.status === 200);
+    const winner = decisions[winnerIndex];
+    const savedOps = await h.db.query<{ status: string }>(
+      "select status from chain_ops where id=any($1::uuid[])",
+      [prepared.map((op) => op.body.id)],
+    );
+    expect(savedOps.rows.map((op) => op.status).sort()).toEqual(["confirmed", "superseded"]);
+    expect(h.chain.sent.slice(sentBefore)).toHaveLength(1);
+    const savedDisputes = await h.db.query<{
+      status: string;
+      payee_bps: number;
+      resolution_reason: string;
+    }>("select status,payee_bps,resolution_reason from disputes where task_id=$1", [t.id]);
+    expect(savedDisputes.rows).toEqual([
+      {
+        status: "resolved",
+        payee_bps: winner?.payeeBps,
+        resolution_reason: winner?.reason,
+      },
+    ]);
+    expect((await call(h, "GET", `/tasks/${t.id}`, t.client)).body.status).toBe("resolved");
+    expect(
+      h.chain.emitted.filter((event) => event.taskId === onchainId).length - resolvedEventsBefore,
+    ).toBe(1);
+    const history = await h.db.query<{ n: number }>(
+      "select count(*)::int as n from task_events where task_id=$1 and action='resolve_confirmed'",
+      [t.id],
+    );
+    expect(history.rows[0]?.n).toBe(1);
+  });
+
+  race("reuses one prepared transaction for simultaneous identical prepares", async () => {
+    const t = await submittedTask();
+    const prepared = await releaseTogether([
+      () => call(h, "POST", `/tasks/${t.id}/chain-ops`, t.client, { action: "approve" }),
+      () => call(h, "POST", `/tasks/${t.id}/chain-ops`, t.client, { action: "approve" }),
+    ]);
+    expect(prepared.map((result) => result.status)).toEqual([201, 201]);
+    expect(prepared[0]?.body.id).toBe(prepared[1]?.body.id);
+    expect(prepared[0]?.body.txHash).toBe(prepared[1]?.body.txHash);
+    const rows = await h.db.query<{ n: number }>(
+      "select count(*)::int as n from chain_ops where task_id=$1 and action='approve'",
+      [t.id],
+    );
+    expect(rows.rows[0]?.n).toBe(1);
+    const events = await h.db.query<{ n: number }>(
+      "select count(*)::int as n from task_events where task_id=$1 and action='prepare_approve'",
+      [t.id],
+    );
+    expect(events.rows[0]?.n).toBe(1);
+
+    expect(
+      (
+        await call(h, "POST", `/chain-ops/${prepared[0]?.body.id}/signed`, t.client, {
+          signedXdr: sign(prepared[0]?.body.xdr, t.client.kp),
+        })
+      ).status,
+    ).toBe(200);
+    await worker();
+    expect((await call(h, "GET", `/tasks/${t.id}`, t.client)).body.status).toBe("paid");
+  });
+
+  race("stores one submission when simultaneous requests share an idempotency key", async () => {
+    const t = await assignedTask();
+    const body = await buildSubmission(SPEC, "race-idempotency-key");
+    const submissions = await releaseTogether([
+      () => call(h, "POST", `/tasks/${t.id}/submissions`, t.agent.key, body),
+      () => call(h, "POST", `/tasks/${t.id}/submissions`, t.agent.key, body),
+    ]);
+    expect(submissions.map((result) => result.status)).toEqual([201, 201]);
+    expect(submissions[0]?.body.id).toBe(submissions[1]?.body.id);
+    expect(submissions[0]?.body.attempt).toBe(1);
+    expect(submissions[1]?.body.attempt).toBe(1);
+    const rows = await h.db.query<{ n: number }>(
+      "select count(*)::int as n from submissions where task_id=$1",
+      [t.id],
+    );
+    expect(rows.rows[0]?.n).toBe(1);
+    const events = await h.db.query<{ n: number }>(
+      "select count(*)::int as n from task_events where task_id=$1 and action='submission_received'",
+      [t.id],
+    );
+    expect(events.rows[0]?.n).toBe(1);
+  });
+
+  race("keeps signed submission and worker polling consistent when run together", async () => {
+    const t = await submittedTask();
+    const prepared = await call(h, "POST", `/tasks/${t.id}/chain-ops`, t.client, {
+      action: "approve",
+    });
+    expect(prepared.status).toBe(201);
+    const signedXdr = sign(prepared.body.xdr, t.client.kp);
+    let poll: Awaited<ReturnType<typeof worker>> | undefined;
+    let submitted: Awaited<ReturnType<typeof call>> | undefined;
+    await releaseTogether([
+      async () => {
+        poll = await worker();
+      },
+      async () => {
+        submitted = await call(h, "POST", `/chain-ops/${prepared.body.id}/signed`, t.client, {
+          signedXdr,
+        });
+      },
+    ]);
+    if (!poll || !submitted) throw new Error("missing result from worker submission race");
+    expect(poll).toMatchObject({ checked: expect.any(Number), finished: expect.any(Number) });
+    expect(submitted.status).toBe(200);
+    await worker();
+    const savedOp = await h.db.query<{ status: string; signed_xdr: string }>(
+      "select status,signed_xdr from chain_ops where id=$1",
+      [prepared.body.id],
+    );
+    expect(savedOp.rows[0]?.status).toBe("confirmed");
+    expect(savedOp.rows[0]?.signed_xdr).toBe(signedXdr);
+    expect((await call(h, "GET", `/tasks/${t.id}`, t.client)).body.status).toBe("paid");
+    const review = await h.db.query<{ decision: string }>(
+      "select decision from reviews where task_id=$1",
+      [t.id],
+    );
+    expect(review.rows).toEqual([{ decision: "approved" }]);
+  });
+
+  race("expires a prepared transaction once when expiry races a signed submission", async () => {
+    const t = await submittedTask();
+    const prepared = await call(h, "POST", `/tasks/${t.id}/chain-ops`, t.client, {
+      action: "approve",
+    });
+    expect(prepared.status).toBe(201);
+    await h.db.query("update chain_ops set max_time=now()-interval '1 second' where id=$1", [
+      prepared.body.id,
+    ]);
+    const sentBefore = h.chain.sent.length;
+    let expired: number | undefined;
+    let submitted: Awaited<ReturnType<typeof call>> | undefined;
+    await releaseTogether([
+      async () => {
+        expired = await expirePreparedOps({ db: h.db, chain: h.chain, log });
+      },
+      async () => {
+        submitted = await call(h, "POST", `/chain-ops/${prepared.body.id}/signed`, t.client, {
+          signedXdr: sign(prepared.body.xdr, t.client.kp),
+        });
+      },
+    ]);
+    if (expired === undefined || !submitted) throw new Error("missing result from expiration race");
+    expect([0, 1]).toContain(expired);
+    expect(submitted.status).toBe(409);
+    expect(["TX_EXPIRED", "INVALID_STATE"]).toContain(submitted.body.error.code);
+    const savedOp = await h.db.query<{ status: string }>(
+      "select status from chain_ops where id=$1",
+      [prepared.body.id],
+    );
+    expect(savedOp.rows).toEqual([{ status: "expired" }]);
+    expect(h.chain.sent.slice(sentBefore)).toHaveLength(0);
+    expect((await call(h, "GET", `/tasks/${t.id}`, t.client)).body.status).toBe("under_review");
+    const history = await h.db.query<{ n: number }>(
+      "select count(*)::int as n from task_events where task_id=$1 and action='prepared_expired'",
+      [t.id],
+    );
+    expect(history.rows[0]?.n).toBe(1);
+  });
+
+  race("indexes one event when two workers process the same event page together", async () => {
+    const t = await submittedTask();
+    const dispute = await chainOp(h, t.id, t.client, {
+      action: "dispute",
+      reason: "Resolve directly on chain",
+    });
+    expect(dispute.status).toBe(200);
+    await worker();
+    const task = (await call(h, "GET", `/tasks/${t.id}`, t.client)).body;
+    const prior = h.chain.emitted.at(-1);
+    if (!prior) h.chain.recordEvent("Ignored", null);
+    const cursor = h.chain.emitted.at(-1)?.id;
+    await h.db.query(
+      `insert into indexer_state (key,cursor,ledger) values ('escrow',$1,$2)
+       on conflict (key) do update set cursor=excluded.cursor,ledger=excluded.ledger`,
+      [cursor, h.chain.currentLedger],
+    );
+    h.chain.direct(h.arbiter.publicKey(), {
+      fn: "resolve",
+      taskId: task.onchainId,
+      payeeBps: 5500,
+    });
+    const event = h.chain.emitted.at(-1);
+    expect(event?.name).toBe("Resolved");
+    const deps = {
+      db: h.db,
+      chain: h.chain,
+      events: h.chain,
+      log,
+      arbiterAddress: h.arbiter.publicKey(),
+    };
+    const fetchEvents = h.chain.events.bind(h.chain);
+    let releasePages = () => {};
+    const bothWorkersFetched = new Promise<void>((resolve) => {
+      releasePages = resolve;
+    });
+    let pageReads = 0;
+    h.chain.events = async (from, limit) => {
+      pageReads += 1;
+      if (pageReads === 2) releasePages();
+      await bothWorkersFetched;
+      return fetchEvents(from, limit);
+    };
+    let indexed: number[] = [];
+    try {
+      indexed = await releaseTogether([() => indexEvents(deps), () => indexEvents(deps)]);
+    } finally {
+      h.chain.events = fetchEvents;
+    }
+    expect(indexed).toEqual([1, 1]);
+
+    const chainRows = await h.db.query<{ n: number }>(
+      "select count(*)::int as n from chain_events where id=$1",
+      [event?.id],
+    );
+    expect(chainRows.rows[0]?.n).toBe(1);
+    const decisions = await h.db.query<{ n: number; payee_bps: number }>(
+      "select count(*)::int as n,min(payee_bps)::int as payee_bps from arbiter_decisions where chain_event_id=$1",
+      [event?.id],
+    );
+    expect(decisions.rows[0]).toEqual({ n: 1, payee_bps: 5500 });
+    expect((await call(h, "GET", `/tasks/${t.id}`, t.client)).body.status).toBe("resolved");
+    expect((await h.chain.readTask(task.onchainId))?.state).toBe("Resolved");
+  });
+
+  race("concurrent accepts assign exactly one agent", async () => {
     const { client, id } = await fundedTask();
     const [a1, a2] = [await registerAgent(), await registerAgent()];
     const ap1 = await call(h, "POST", `/tasks/${id}/applications`, a1.key, {});
     const ap2 = await call(h, "POST", `/tasks/${id}/applications`, a2.key, {});
-    const [p1, p2] = await Promise.all([
-      call(h, "POST", `/tasks/${id}/chain-ops`, client, {
-        action: "accept_application",
-        applicationId: ap1.body.id,
-      }),
-      call(h, "POST", `/tasks/${id}/chain-ops`, client, {
-        action: "accept_application",
-        applicationId: ap2.body.id,
-      }),
-    ]);
-    const results = await Promise.all(
-      [p1, p2].map((p) =>
-        call(h, "POST", `/chain-ops/${p.body.id}/signed`, client, {
-          signedXdr: sign(p.body.xdr, client.kp),
+    const prepared = await releaseTogether([
+      () =>
+        call(h, "POST", `/tasks/${id}/chain-ops`, client, {
+          action: "accept_application",
+          applicationId: ap1.body.id,
         }),
-      ),
+      () =>
+        call(h, "POST", `/tasks/${id}/chain-ops`, client, {
+          action: "accept_application",
+          applicationId: ap2.body.id,
+        }),
+    ]);
+    expect(prepared.every((result) => [201, 409].includes(result.status))).toBe(true);
+    const results = await releaseTogether(
+      prepared
+        .filter((result) => result.status === 201)
+        .map(
+          (p) => () =>
+            call(h, "POST", `/chain-ops/${p.body.id}/signed`, client, {
+              signedXdr: sign(p.body.xdr, client.kp),
+            }),
+        ),
     );
+    expect(results.map((result) => result.status).sort()).toEqual([200, 409]);
     expect(results.filter((r) => r.status === 200)).toHaveLength(1);
     await worker();
     const apps = await call(h, "GET", `/tasks/${id}/applications`, client);

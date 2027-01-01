@@ -149,6 +149,7 @@ import {
 import { metrics, withSpan } from "./services/metrics.ts";
 import { platformMetrics } from "./services/platformMetrics.ts";
 import { previousKeys } from "./services/secretsManager.ts";
+import { formatTaskCsv, parseTaskCsv, type TaskImportRow } from "./services/task-transfer.ts";
 import {
   agentReputation,
   apply,
@@ -158,6 +159,7 @@ import {
   createSubmission,
   createTask,
   getSubmissionRevision,
+  getTask,
   getTaskReview,
   listApplications,
   listSubmissionRevisions,
@@ -236,6 +238,10 @@ function parse<S extends z.ZodType>(schema: S, value: unknown): z.infer<S> {
 
 const idParams = z.object({ id: uuid });
 const applicationParams = z.object({ id: uuid, applicationId: uuid });
+const taskImportBatch = z.union([
+  z.array(z.unknown()).max(100),
+  z.object({ tasks: z.array(z.unknown()).max(100) }),
+]);
 
 /** Tells the client that the API will pay the network fee, and up to how much. */
 function sponsorshipOffer(config: Config) {
@@ -321,6 +327,7 @@ export function buildApp({ config, db, chain, sep10Accounts, logStream }: AppDep
     ...config.ARTIFACT_ALLOWED_CONTENT_TYPES,
     "application/json",
     "text/plain",
+    "text/csv",
   ])) {
     app.addContentTypeParser(
       contentType,
@@ -973,6 +980,105 @@ export function buildApp({ config, db, chain, sep10Accounts, logStream }: AppDep
     );
     reply.status(201);
     return taskView(config, task, { includeSpec: true, viewer: client });
+  });
+
+  app.post("/tasks/import", async (req) => {
+    const client = user(req);
+    let rows: TaskImportRow[];
+    if (typeof req.body === "string") {
+      try {
+        rows = parseTaskCsv(req.body);
+      } catch (error) {
+        throw badRequest((error as Error).message);
+      }
+    } else {
+      const batch = parse(taskImportBatch, req.body);
+      const values = Array.isArray(batch) ? batch : batch.tasks;
+      rows = values.map((value) => ({ value }));
+    }
+
+    const results = [];
+    for (const [index, row] of rows.entries()) {
+      if ("error" in row) {
+        results.push({
+          row: index + 1,
+          status: "failed",
+          error: { code: "BAD_REQUEST", message: row.error },
+        });
+        continue;
+      }
+      const parsed = createTaskRequest.safeParse(row.value);
+      if (!parsed.success) {
+        results.push({
+          row: index + 1,
+          status: "failed",
+          error: {
+            code: "BAD_REQUEST",
+            message: "invalid task",
+            details: parsed.error.issues.map((issue) => ({
+              path: issue.path.join("."),
+              message: issue.message,
+            })),
+          },
+        });
+        continue;
+      }
+      try {
+        const task = await createTask(db, config, client, parsed.data);
+        results.push({ row: index + 1, status: "created", taskId: task.id });
+      } catch (error) {
+        results.push({
+          row: index + 1,
+          status: "failed",
+          error:
+            error instanceof ApiError
+              ? { code: error.code, message: error.message, details: error.details }
+              : { code: "IMPORT_FAILED", message: "task could not be created" },
+        });
+      }
+    }
+    return {
+      created: results.filter((result) => result.status === "created").length,
+      failed: results.filter((result) => result.status === "failed").length,
+      results,
+    };
+  });
+
+  app.get("/tasks/export", async (req, reply) => {
+    const client = user(req);
+    const format = parse(
+      z.object({ format: z.enum(["json", "csv"]).default("json") }),
+      req.query,
+    ).format;
+    const filters = parse(taskListQuery, { ...(req.query as object), mine: "client" });
+    const listed = await listTasks(db, config, client, filters);
+    const matches = Array.isArray(listed) ? listed : listed.items;
+    const tasks = await Promise.all(
+      matches.map(async ({ id }) => {
+        const task = await getTask(db, id);
+        const view = taskView(config, task, { includeSpec: true, viewer: client });
+        return {
+          title: view.title,
+          description: view.description,
+          acceptanceCriteria: view.acceptanceCriteria,
+          spec: view.spec,
+          ...(view.hiddenTests ? { hiddenTests: view.hiddenTests } : {}),
+          reward: { asset: view.reward.asset, amount: view.reward.amount },
+          deadline: view.deadline,
+          constraints: view.constraints,
+          category: view.category,
+          isPrivate: view.isPrivate,
+        };
+      }),
+    );
+    reply.header("cache-control", "private, no-store");
+    if (format === "csv") {
+      reply
+        .header("content-type", "text/csv; charset=utf-8")
+        .header("content-disposition", 'attachment; filename="agentflow-tasks.csv"');
+      return formatTaskCsv(tasks);
+    }
+    return { tasks };
   });
 
   app.get("/tasks/:id", async (req) => {
