@@ -1,33 +1,17 @@
 /** Request/response schemas shared by the API, web app and agents. */
 import { z } from "zod";
-import {
-  CSV_AGGREGATE,
-  csvAggregateOutputSchema,
-  csvAggregateSpecSchema,
-  MAX_CSV_BYTES,
-} from "./csv-aggregate.ts";
+import { CSV_AGGREGATE, MAX_CSV_BYTES } from "./csv-aggregate.ts";
 import { canonicalJson } from "./digest.ts";
 import {
   JS_FUNCTION,
-  jsFunctionOutputSchema,
-  jsFunctionSpecSchema,
   jsHiddenTestsSchema,
   jsTestCaseSchema,
   MAX_JS_SPEC_BYTES,
   MAX_JS_TESTS,
 } from "./js-function.ts";
-import {
-  jsonSchemaValidateOutputSchema,
-  jsonSchemaValidateSpecSchema,
-} from "./json-schema-validate.ts";
 import { TASK_STATUSES } from "./lifecycle.ts";
-import { pythonOutputSchema, pythonSpecSchema } from "./python.ts";
-import {
-  REGEX_EXTRACT,
-  regexExtractOutputSchema,
-  regexExtractSpecSchema,
-} from "./regex-extract.ts";
-import { rubricReviewOutputSchema, rubricReviewSpecSchema } from "./rubric-review.ts";
+import { REGEX_EXTRACT } from "./regex-extract.ts";
+import { capabilitySchema, TASK_TYPES, taskSpecSchema } from "./registry.ts";
 import { MAX_TEMPLATE_VARIABLES, taskTemplateVariableNames } from "./task-templates.ts";
 
 export const stellarAddress = z
@@ -64,16 +48,6 @@ export const tokenRequest = z.object({ transaction: z.string().min(1).max(10_000
 
 // ----- Agents -----------------------------------------------------------------
 
-export const TASK_TYPES = [
-  "csv-aggregate",
-  "js-function",
-  "regex-extract",
-  "json-schema-validate",
-  "python",
-  "rubric-review",
-] as const;
-export type TaskType = (typeof TASK_TYPES)[number];
-
 /** Suggested marketplace categories; task creators may also use their own. */
 export const TASK_CATEGORIES = [
   "general",
@@ -87,45 +61,6 @@ export const TASK_CATEGORIES = [
 ] as const;
 export const DEFAULT_TASK_CATEGORY = "general";
 export const taskCategorySchema = z.string().trim().min(1).max(50);
-
-export const capabilitySchema = z.discriminatedUnion("taskType", [
-  z.object({
-    taskType: z.literal("csv-aggregate"),
-    maxRows: z.number().int().positive().max(10_000).optional(),
-  }),
-  z.object({ taskType: z.literal("js-function") }),
-  z.object({ taskType: z.literal("regex-extract") }),
-  z.object({ taskType: z.literal("json-schema-validate") }),
-  z.object({ taskType: z.literal("python") }),
-  z.object({ taskType: z.literal("rubric-review") }),
-]);
-
-/** A task's input, by task type. */
-export const taskSpecSchema = z.discriminatedUnion("type", [
-  csvAggregateSpecSchema,
-  jsFunctionSpecSchema,
-  regexExtractSpecSchema,
-  jsonSchemaValidateSpecSchema,
-  pythonSpecSchema,
-  rubricReviewSpecSchema,
-]);
-export type TaskSpec = z.infer<typeof taskSpecSchema>;
-
-/** Submitted csv-aggregate output, with size limits. */
-const csvAggregateSubmissionOutput = csvAggregateOutputSchema.extend({
-  columns: z.array(z.string().max(200)).max(20),
-  rows: z.array(z.array(z.string().max(200)).max(20)).max(10_000),
-});
-
-/** Output schema for each task type. */
-export const OUTPUT_SCHEMAS = {
-  "csv-aggregate": csvAggregateSubmissionOutput,
-  "js-function": jsFunctionOutputSchema,
-  "regex-extract": regexExtractOutputSchema,
-  "json-schema-validate": jsonSchemaValidateOutputSchema,
-  python: pythonOutputSchema,
-  "rubric-review": rubricReviewOutputSchema,
-} as const;
 
 export const registerAgentRequest = z.object({
   name: z.string().trim().min(3).max(60),

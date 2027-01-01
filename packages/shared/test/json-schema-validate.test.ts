@@ -1,6 +1,7 @@
 import { describe, expect, it } from "vitest";
 import {
   jsonSchemaValidateSpecSchema,
+  jsonSchemaValidateTaskType,
   MAX_DOCUMENT_BYTES,
   MAX_DOCUMENTS,
   MAX_SCHEMA_BYTES,
@@ -8,7 +9,7 @@ import {
   TaskInputError,
   taskSpecSchema,
 } from "../src/index.ts";
-import { runJsonSchemaValidateIsolated } from "../src/json-schema-validate-runner.ts";
+import { computeTaskOutput } from "../src/task-type-runner.ts";
 
 const spec = {
   type: "json-schema-validate" as const,
@@ -66,15 +67,16 @@ describe("json-schema-validate", () => {
   });
 
   it("gives the same result, and the same schema errors, in the isolated runner", async () => {
-    expect(await runJsonSchemaValidateIsolated(spec, { timeoutMs: 20_000 })).toEqual(
-      runJsonSchemaValidate(spec),
-    );
     expect(
-      await runJsonSchemaValidateIsolated(
+      await computeTaskOutput(jsonSchemaValidateTaskType, spec, { timeoutMs: 20_000 }),
+    ).toEqual({ ok: true, output: runJsonSchemaValidate(spec) });
+    expect(
+      await computeTaskOutput(
+        jsonSchemaValidateTaskType,
         { ...spec, schema: { type: "nonsense" } },
         { timeoutMs: 20_000 },
       ),
-    ).toEqual({ error: expect.stringContaining("invalid JSON Schema") });
+    ).toEqual({ ok: false, error: expect.stringContaining("invalid JSON Schema") });
   }, 45_000);
 
   it("stops a slow pattern at the time limit", async () => {
@@ -84,7 +86,8 @@ describe("json-schema-validate", () => {
       documents: ["a".repeat(60)],
     };
     expect(jsonSchemaValidateSpecSchema.safeParse(slow).success).toBe(true);
-    expect(await runJsonSchemaValidateIsolated(slow, { timeoutMs: 1500 })).toEqual({
+    expect(await computeTaskOutput(jsonSchemaValidateTaskType, slow, { timeoutMs: 1500 })).toEqual({
+      ok: false,
       error: expect.stringContaining("time limit exceeded"),
     });
   }, 30_000);

@@ -1,15 +1,14 @@
 #!/usr/bin/env node
 /**
- * Scaffolds a new task type:
+ * Scaffolds a new task type and registers it:
  *
  *   pnpm new-task-type <name>          # e.g. pnpm new-task-type text-stats
  *
- * Generates the shared spec/output schemas and checker stub, its test, and
- * the reference-agent executor stub, each with TODOs where the real logic
- * goes, and exports the new module from @agentflow/shared. It deliberately
- * does not wire the type into the API or the agent: follow
- * docs/development/adding-a-task-type.md for the registration steps (the
- * command prints them too). Refuses a name that already exists.
+ * Generates the shared module (spec/output schemas, a checker stub and the
+ * task type definition), its test and its conformance cases, then adds the
+ * definition to packages/shared/src/registry.ts. The shared schemas, the API
+ * and the reference agent read the registry, so there is nothing else to wire
+ * up. Refuses a name that already exists, so running it twice is safe.
  */
 import { access, mkdir, readFile, writeFile } from "node:fs/promises";
 import { dirname, join, resolve } from "node:path";
@@ -20,7 +19,7 @@ const NAME_PATTERN = /^[a-z][a-z0-9]*(?:-[a-z0-9]+)*$/;
 export interface ScaffoldResult {
   /** Repository-relative paths created or updated. */
   files: string[];
-  /** Registration steps still to do by hand. */
+  /** What is left to do by hand. */
   nextSteps: string[];
 }
 
@@ -59,6 +58,7 @@ function sharedModule(name: string): string {
  */
 import { z } from "zod";
 import { TaskInputError } from "./csv-aggregate.ts";
+import { defineRecomputedTaskType, RECOMPUTE_EXECUTOR } from "./task-type.ts";
 
 export const ${NAME} = "${name}" as const;
 // TODO set a spec size cap that keeps checking fast and memory small.
@@ -95,6 +95,21 @@ export function run${Name}(spec: ${Name}Spec): ${Name}Output {
   void spec;
   throw new TaskInputError("TODO: implement the ${name} checker");
 }
+
+export const ${nameCamel}TaskType = defineRecomputedTaskType({
+  name: ${NAME},
+  version: 1,
+  specSchema: ${nameCamel}SpecSchema,
+  outputSchema: ${nameCamel}OutputSchema,
+  // TODO add per-agent limits here if the type has a natural one.
+  capabilitySchema: z.object({ taskType: z.literal(${NAME}) }),
+  compute: run${Name},
+  // TODO set to false only if no input can make the checker slow.
+  isolated: true,
+  // Runs \`compute\` in the agent's sandbox. Name another executor from
+  // agents/reference-agent/src/executors/index.ts if the work needs one.
+  executorKey: RECOMPUTE_EXECUTOR,
+});
 `;
 }
 
@@ -124,65 +139,44 @@ describe("${name}", () => {
 `;
 }
 
-function executorModule(name: string): string {
-  const Name = pascal(name);
+function conformanceCases(name: string): string {
   const nameCamel = camel(name);
-  return `/**
- * Reference-agent executor for \`${name}\`.
- *
- * TODO register it in createExecutors (./index.ts) once the capability
- * schema knows the type, and add the capability to the agent's
- * registration so discovery picks the tasks up.
- */
-import { hashJson, run${Name}, ${nameCamel}SpecSchema } from "@agentflow/shared";
-import type { TaskExecutor } from "./index.ts";
+  return `import type { ConformanceCases } from "./cases.ts";
 
-export const ${nameCamel}Executor: TaskExecutor = {
-  taskType: "${name}",
-  id: "agentflow-reference/${name}@1",
-  // TODO say how the executor works; this goes in the application message.
-  description: "TODO describe the ${name} executor",
-  verifiedClaim: "matches the platform's deterministic recomputation",
+// TODO replace these with real cases once the checker works: typical and
+// boundary inputs with their exact output, a wrong output, and hostile input.
+// The conformance test fails until they pass.
+const spec = { type: "${name}", version: 1, input: "x" };
 
-  evaluate(spec) {
-    const parsed = ${nameCamel}SpecSchema.safeParse(spec);
-    if (!parsed.success) {
-      return {
-        accept: false,
-        reasons: parsed.error.issues.map((i) => \`\${i.path.join(".")}: \${i.message}\`),
-      };
-    }
-    // TODO add operator limits (input size, duration) as reasons here.
-    return { accept: true, reasons: [] };
-  },
-
-  async execute(spec) {
-    const parsed = ${nameCamel}SpecSchema.parse(spec);
-    const started = new Date();
-    // TODO if the work is heavy or runs untrusted input, run it in the
-    // sandbox (see csv-aggregate-entry.ts) instead of in-process.
-    const output = run${Name}(parsed);
-    const finished = new Date();
-    return {
-      output,
-      evidence: {
-        executor: this.id,
-        specSha256: await hashJson(parsed),
-        outputSha256: await hashJson(output),
-        startedAt: started.toISOString(),
-        finishedAt: finished.toISOString(),
-        durationMs: finished.getTime() - started.getTime(),
-      },
-    };
-  },
-
-  summarize(output) {
-    void output;
-    // TODO one line about the result, for the task's run log.
-    return "TODO summarise the ${name} result";
-  },
+export const ${nameCamel}Cases: ConformanceCases = {
+  accepted: [{ name: "TODO a worked example", spec, output: { result: "TODO" } }],
+  mismatched: [{ name: "TODO a wrong output", spec, output: { result: "wrong" } }],
+  rejectedSpecs: [{ name: "empty input", value: { ...spec, input: "" } }],
+  rejectedOutputs: [{ name: "missing result", value: {} }],
 };
 `;
+}
+
+/** Inserts `line` in order among the lines of `lines` that match `pattern`. */
+function insertSorted(lines: string[], line: string, pattern: RegExp): void {
+  const matches = lines.flatMap((text, i) => (pattern.test(text) ? [i] : []));
+  const last = matches.at(-1);
+  if (last === undefined) throw new Error(`no line matches ${pattern}`);
+  // Compare by module path, which is how the imports are sorted.
+  const path = (text: string) => /"([^"]+)"/.exec(text)?.[1] ?? "";
+  const before = matches.find((i) => path(lines[i] as string) > path(line));
+  lines.splice(before ?? last + 1, 0, line);
+}
+
+/** Adds an import and an entry before the list's closing bracket. */
+function register(source: string, importLine: string, entry: string, listStart: RegExp): string {
+  const lines = source.trimEnd().split("\n");
+  insertSorted(lines, importLine, /^import (type )?\{.*\} from "\.\//);
+  const start = lines.findIndex((line) => listStart.test(line));
+  const end = lines.findIndex((line, i) => i > start && /^[\]}]/.test(line));
+  if (start === -1 || end === -1) throw new Error(`no list matches ${listStart}`);
+  lines.splice(end, 0, entry);
+  return `${lines.join("\n")}\n`;
 }
 
 /**
@@ -200,20 +194,18 @@ export async function scaffoldTaskType(name: string, root: string): Promise<Scaf
   const targets: { path: string; content: string }[] = [
     { path: `packages/shared/src/${name}.ts`, content: sharedModule(name) },
     { path: `packages/shared/test/${name}.test.ts`, content: sharedTest(name) },
-    {
-      path: `agents/reference-agent/src/executors/${name}.ts`,
-      content: executorModule(name),
-    },
+    { path: `packages/shared/test/conformance/${name}.ts`, content: conformanceCases(name) },
   ];
   const indexPath = "packages/shared/src/index.ts";
-  const schemasPath = "packages/shared/src/schemas.ts";
+  const registryPath = "packages/shared/src/registry.ts";
+  const casesPath = "packages/shared/test/conformance/index.ts";
 
   // Refuse a name that already exists, before writing anything: a
   // registered type, a module/test/executor file, or an export.
-  const schemas = await readFile(join(root, schemasPath), "utf8").catch(() => "");
-  const taskTypes = /TASK_TYPES = \[([^\]]*)\]/.exec(schemas)?.[1] ?? "";
-  if (taskTypes.includes(`"${name}"`)) {
-    throw new Error(`task type ${name} already exists in TASK_TYPES (${schemasPath})`);
+  const registry = await readFile(join(root, registryPath), "utf8");
+  const cases = await readFile(join(root, casesPath), "utf8");
+  if (registry.includes(`"./${name}.ts"`)) {
+    throw new Error(`task type ${name} already exists in ${registryPath}`);
   }
   for (const target of targets) {
     if (await exists(join(root, target.path))) {
@@ -226,10 +218,27 @@ export async function scaffoldTaskType(name: string, root: string): Promise<Scaf
     throw new Error(`task type ${name} already exists: ${indexPath} already exports it`);
   }
 
+  // Work out every edit before writing, so an unexpected file leaves no half scaffold.
+  const definition = `${camel(name)}TaskType`;
+  const registered = register(
+    registry,
+    `import { ${definition} } from "./${name}.ts";`,
+    `  ${definition},`,
+    /^const DEFINITIONS = \[/,
+  );
+  const withCases = register(
+    cases,
+    `import { ${camel(name)}Cases } from "./${name}.ts";`,
+    `  "${name}@1": ${camel(name)}Cases,`,
+    /^export const CASES/,
+  );
+
   for (const target of targets) {
     await mkdir(dirname(join(root, target.path)), { recursive: true });
     await writeFile(join(root, target.path), target.content, { flag: "wx" });
   }
+  await writeFile(join(root, registryPath), registered);
+  await writeFile(join(root, casesPath), withCases);
   // Export the new module from @agentflow/shared, keeping the list sorted.
   const lines = index.trimEnd().split("\n");
   const at = lines.findIndex((line) => line > exportLine);
@@ -237,12 +246,10 @@ export async function scaffoldTaskType(name: string, root: string): Promise<Scaf
   await writeFile(join(root, indexPath), `${lines.join("\n")}\n`);
 
   return {
-    files: [...targets.map((t) => t.path), indexPath],
+    files: [...targets.map((t) => t.path), registryPath, casesPath, indexPath],
     nextSteps: [
-      `Implement the spec/output schemas and run${pascal(name)} in packages/shared/src/${name}.ts, with real tests in packages/shared/test/${name}.test.ts.`,
-      `Register the type in packages/shared/src/schemas.ts: TASK_TYPES, capabilitySchema, taskSpecSchema and OUTPUT_SCHEMAS.`,
-      "Teach the API in apps/api/src/services/tasks.ts: validate the spec is executable in createTask, and add a verify() branch for the type.",
-      `Register ${camel(name)}Executor in createExecutors (agents/reference-agent/src/executors/index.ts) and add the capability to the agent's registration.`,
+      `Implement the schemas and run${pascal(name)} in packages/shared/src/${name}.ts, with real tests in packages/shared/test/${name}.test.ts.`,
+      `Fill in packages/shared/test/conformance/${name}.ts. The conformance test fails until the checker passes it.`,
       "Follow docs/development/adding-a-task-type.md for the full checklist, including what makes a checker safe.",
     ],
   };

@@ -6,6 +6,8 @@ export * from "./lifecycle.ts";
 export * from "./logging.ts";
 export * from "./python.ts";
 export * from "./regex-extract.ts";
+export * from "./registry.ts";
 export * from "./rubric-review.ts";
 export * from "./schemas.ts";
 export * from "./task-templates.ts";
+export * from "./task-type.ts";

@@ -7,11 +7,12 @@
  * Two protections against catastrophic backtracking: `safe-regex2` refuses
  * nested quantifiers up front, and because it misses other slow patterns (such
  * as overlapping alternation), the platform runs every pattern in a separate
- * process with a time limit (see regex-extract-runner.ts).
+ * process with a time limit (see task-type-runner.ts).
  */
 import safeRegex from "safe-regex2";
 import { z } from "zod";
 import { TaskInputError } from "./csv-aggregate.ts";
+import { defineRecomputedTaskType } from "./task-type.ts";
 
 export const REGEX_EXTRACT = "regex-extract" as const;
 export const MAX_REGEX_TEXT_BYTES = 256 * 1024;
@@ -106,3 +107,14 @@ export function runRegexExtract(spec: RegexExtractSpec): { matches: string[] } {
   }
   return { matches };
 }
+
+export const regexExtractTaskType = defineRecomputedTaskType({
+  name: REGEX_EXTRACT,
+  version: 1,
+  specSchema: regexExtractSpecSchema,
+  outputSchema: regexExtractOutputSchema,
+  capabilitySchema: z.object({ taskType: z.literal(REGEX_EXTRACT) }),
+  compute: runRegexExtract,
+  isolated: true,
+  executorKey: REGEX_EXTRACT,
+});
