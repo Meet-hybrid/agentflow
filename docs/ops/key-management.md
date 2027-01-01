@@ -80,6 +80,8 @@ retain records under the organization's incident-retention policy.
    Rotate the SEP-10 secret through the protected configuration and revoke suspect sessions.
    The deployer key cannot be rotated on an existing contract; do not make further admin
    changes until the owner approves a recovery plan.
+   For a deployer-key leak, first read `pending_upgrade()`, and sign `cancel_upgrade()` if it holds
+   an upgrade you did not propose: once its 24 hours pass, that upgrade can take escrowed funds.
 5. Inspect key metadata, authentication and API logs, and relevant contract transactions for
    use outside the expected time, operator, task, or environment. Record findings without
    including credentials.

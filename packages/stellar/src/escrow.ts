@@ -60,6 +60,8 @@ export const ESCROW_ERRORS: Record<number, string> = {
   22: "InvalidMilestoneState",
   23: "InvalidMilestoneIndex",
   24: "Paused",
+  25: "UpgradeNotProposed",
+  26: "UpgradeTooEarly",
 };
 
 export class EscrowError extends Error {

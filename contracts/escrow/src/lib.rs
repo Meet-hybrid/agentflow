@@ -37,7 +37,11 @@
 //! dispute timeout, protocol fee and treasury are copied into each task when
 //! it is funded, so the admin cannot change the rules for money already in
 //! escrow. The admin can only change those settings and the token allowlist
-//! for future tasks; it can never move escrowed funds directly.
+//! for future tasks; it has no function that moves escrowed funds.
+//!
+//! Upgrades: the admin can replace this code, but only 24 hours after
+//! proposing the new WASM on-chain. New code can change any rule here,
+//! including for money already in escrow, so users trust the admin with it.
 //!
 //! Pause: the admin can pause the contract during an incident. While
 //! paused, `fund`, `top_up`, `assign` and `submit` (and their batch and
@@ -263,9 +267,10 @@ enum DataKey {
 
 #[contracttype]
 #[derive(Clone, Debug, Eq, PartialEq)]
-struct UpgradeProposal {
-    wasm_hash: BytesN<32>,
-    proposed_at: u64,
+pub struct UpgradeProposal {
+    pub wasm_hash: BytesN<32>,
+    /// Earliest ledger time the upgrade can be executed.
+    pub executable_at: u64,
 }
 
 #[contractevent]
@@ -690,20 +695,25 @@ impl TaskEscrow {
         }
     }
 
+    /// The upgrade waiting to be executed, if any.
+    pub fn pending_upgrade(env: Env) -> Option<UpgradeProposal> {
+        env.storage().instance().get(&DataKey::UpgradeProposal)
+    }
+
     /// Proposes a contract WASM update. A new proposal restarts the timelock.
     pub fn propose_upgrade(env: Env, wasm_hash: BytesN<32>) {
         config(&env).admin.require_auth();
-        let proposed_at = env.ledger().timestamp();
+        let executable_at = env.ledger().timestamp() + UPGRADE_TIMELOCK_SECS;
         env.storage().instance().set(
             &DataKey::UpgradeProposal,
             &UpgradeProposal {
                 wasm_hash: wasm_hash.clone(),
-                proposed_at,
+                executable_at,
             },
         );
         UpgradeProposed {
             wasm_hash,
-            executable_at: proposed_at + UPGRADE_TIMELOCK_SECS,
+            executable_at,
         }
         .publish(&env);
     }
@@ -711,12 +721,8 @@ impl TaskEscrow {
     /// Applies the pending WASM update after the timelock.
     pub fn execute_upgrade(env: Env) -> Result<(), Error> {
         config(&env).admin.require_auth();
-        let proposal: UpgradeProposal = env
-            .storage()
-            .instance()
-            .get(&DataKey::UpgradeProposal)
-            .ok_or(Error::UpgradeNotProposed)?;
-        if env.ledger().timestamp() < proposal.proposed_at + UPGRADE_TIMELOCK_SECS {
+        let proposal = Self::pending_upgrade(env.clone()).ok_or(Error::UpgradeNotProposed)?;
+        if env.ledger().timestamp() < proposal.executable_at {
             return Err(Error::UpgradeTooEarly);
         }
         env.storage().instance().remove(&DataKey::UpgradeProposal);
@@ -732,11 +738,7 @@ impl TaskEscrow {
     /// Cancels a pending contract upgrade.
     pub fn cancel_upgrade(env: Env) -> Result<(), Error> {
         config(&env).admin.require_auth();
-        let proposal: UpgradeProposal = env
-            .storage()
-            .instance()
-            .get(&DataKey::UpgradeProposal)
-            .ok_or(Error::UpgradeNotProposed)?;
+        let proposal = Self::pending_upgrade(env.clone()).ok_or(Error::UpgradeNotProposed)?;
         env.storage().instance().remove(&DataKey::UpgradeProposal);
         UpgradeCancelled {
             wasm_hash: proposal.wasm_hash,
