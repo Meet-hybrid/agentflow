@@ -56,6 +56,7 @@ export async function api<T = unknown>(method: string, path: string, body?: unkn
     res = await fetch(BASE + path, {
       method,
       headers: {
+        "x-trace-id": crypto.randomUUID(),
         ...(token ? { authorization: `Bearer ${token}` } : {}),
         ...(body !== undefined ? { "content-type": "application/json" } : {}),
       },
@@ -120,6 +121,7 @@ export interface ChainOp {
   xdr?: string;
   expiresAt: string;
   error: string | null;
+  sponsored?: boolean;
 }
 
 export interface ArtifactLimits {
@@ -135,6 +137,7 @@ export interface AppConfig {
   arbiter: string;
   assets: { code: string; contractId: string; decimals: number }[];
   artifacts: ArtifactLimits;
+  sponsorshipEnabled: boolean;
 }
 
 export interface SpendingCapEntry {

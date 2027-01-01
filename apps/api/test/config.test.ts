@@ -191,6 +191,23 @@ describe("startup configuration validation", () => {
     expect(configError(missingEnv)).toContain("SEP10_SERVER_SECRET_FILE:");
   });
 
+  it("requires a valid sponsor key only when sponsorship is enabled", () => {
+    expect(loadConfig(baseEnv())).toMatchObject({
+      SPONSOR_ENABLED: false,
+      SPONSOR_MAX_FEE: 2_000_000,
+    });
+    const enabled = { ...baseEnv(), SPONSOR_ENABLED: "true" };
+    expect(configError(enabled)).toContain("SPONSOR_SECRET: required when SPONSOR_ENABLED=true");
+
+    const badKey = `S${"A".repeat(55)}`;
+    const invalid = configError({ ...enabled, SPONSOR_SECRET: badKey });
+    expect(invalid).toContain("SPONSOR_SECRET: must be a valid Stellar secret key");
+    expect(invalid).not.toContain(badKey);
+    expect(loadConfig({ ...enabled, SPONSOR_SECRET: Keypair.random().secret() })).toMatchObject({
+      SPONSOR_ENABLED: true,
+    });
+  });
+
   it("stops API startup before touching the database when config is invalid", () => {
     const result = spawnSync(process.execPath, ["src/main.ts"], {
       cwd: API_DIR,

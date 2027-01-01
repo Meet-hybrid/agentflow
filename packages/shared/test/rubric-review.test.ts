@@ -1,5 +1,5 @@
 import { describe, expect, it } from "vitest";
-import { capabilitySchema, OUTPUT_SCHEMAS, TASK_TYPES, taskSpecSchema } from "../src/index.ts";
+import { capabilitySchema, pythonOutputSchema, TASK_TYPES, taskSpecSchema } from "../src/index.ts";
 import {
   rubricReviewOutputSchema,
   rubricReviewSpecSchema,
@@ -56,7 +56,7 @@ describe("rubric review schemas", () => {
     expect(TASK_TYPES).toContain("python");
     expect(capabilitySchema.safeParse({ taskType: "python" }).success).toBe(true);
     expect(taskSpecSchema.parse(pythonSpec)).toEqual(pythonSpec);
-    expect(OUTPUT_SCHEMAS.python.parse({ stdout: "safe\n", stderr: "", exitCode: 0 })).toEqual({
+    expect(pythonOutputSchema.parse({ stdout: "safe\n", stderr: "", exitCode: 0 })).toEqual({
       stdout: "safe\n",
       stderr: "",
       exitCode: 0,
@@ -65,7 +65,7 @@ describe("rubric review schemas", () => {
     expect(TASK_TYPES).toContain("rubric-review");
     expect(capabilitySchema.safeParse({ taskType: "rubric-review" }).success).toBe(true);
     expect(taskSpecSchema.parse(validRubric)).toEqual(validRubric);
-    expect(OUTPUT_SCHEMAS["rubric-review"].parse({ response: "Reviewed." })).toEqual({
+    expect(rubricReviewOutputSchema.parse({ response: "Reviewed." })).toEqual({
       response: "Reviewed.",
     });
   });
