@@ -4,7 +4,7 @@ use super::*;
 use soroban_sdk::{
     testutils::{Address as _, AuthorizedFunction, Events, Ledger, MockAuth, MockAuthInvoke},
     token::{StellarAssetClient, TokenClient},
-    vec, Event, IntoVal, Map, Symbol, Val, Vec,
+    vec, Bytes, Event, Executable, IntoVal, Map, Symbol, Val, Vec,
 };
 
 const START: u64 = 1_000_000;
@@ -470,6 +470,9 @@ fn escrow_events_match_topics_and_payload_schema() {
         "milestone_changed",
         "batch_funded",
         "mutually_cancelled",
+        "upgrade_proposed",
+        "upgrade_executed",
+        "upgrade_cancelled",
     ] {
         assert!(snapshot.contains(&std::format!("\"name\": \"{event}\"")));
     }
@@ -1476,6 +1479,102 @@ fn admin_functions_require_admin() {
     s.env.mock_all_auths();
     assert_eq!(s.escrow.get_config().arbiter, s.arbiter);
     assert!(!s.escrow.is_token_allowed(&s.other_token));
+}
+
+#[test]
+fn upgrades_require_admin_timelock_and_can_be_cancelled() {
+    let s = setup();
+    let wasm_hash = BytesN::from_array(&s.env, &[0x42; 32]);
+
+    s.only_signer(
+        &s.stranger,
+        "propose_upgrade",
+        (wasm_hash.clone(),).into_val(&s.env),
+    );
+    assert!(s.escrow.try_propose_upgrade(&wasm_hash).is_err());
+    s.env.mock_all_auths();
+
+    s.escrow.propose_upgrade(&wasm_hash);
+    s.assert_signed_by(&s.admin, "propose_upgrade");
+    s.only_signer(&s.stranger, "execute_upgrade", ().into_val(&s.env));
+    assert!(s.escrow.try_execute_upgrade().is_err());
+    s.env.mock_all_auths();
+    assert_eq!(
+        s.escrow.try_execute_upgrade(),
+        Err(Ok(Error::UpgradeTooEarly))
+    );
+
+    s.escrow.cancel_upgrade();
+    s.assert_signed_by(&s.admin, "cancel_upgrade");
+    assert_eq!(
+        s.escrow.try_execute_upgrade(),
+        Err(Ok(Error::UpgradeNotProposed))
+    );
+}
+
+/// The smallest WASM the network accepts: a module header and the section that
+/// names the protocol version it was built for.
+fn minimal_wasm(env: &Env) -> Bytes {
+    let mut wasm = std::vec![0, b'a', b's', b'm', 1, 0, 0, 0];
+    let name = b"contractenvmetav0";
+    wasm.extend([0, 1 + name.len() as u8 + 12, name.len() as u8]);
+    wasm.extend(name);
+    wasm.extend([0; 4]);
+    wasm.extend(env.ledger().get().protocol_version.to_be_bytes());
+    wasm.extend([0; 4]);
+    Bytes::from_slice(env, &wasm)
+}
+
+#[test]
+fn upgrade_replaces_the_code_once_the_timelock_ends() {
+    let s = setup();
+    let contract = s.escrow.address.clone();
+    let wasm_hash = s.env.deployer().upload_contract_wasm(minimal_wasm(&s.env));
+    let other_hash = BytesN::from_array(&s.env, &[0x42; 32]);
+    let upgraded = Some(Executable::Wasm(wasm_hash.clone()));
+    assert_eq!(s.escrow.pending_upgrade(), None);
+    assert_eq!(
+        s.escrow.try_cancel_upgrade(),
+        Err(Ok(Error::UpgradeNotProposed))
+    );
+
+    // A second proposal replaces the first and starts the wait again.
+    s.escrow.propose_upgrade(&other_hash);
+    s.set_time(START + 100);
+    s.escrow.propose_upgrade(&wasm_hash);
+    let executable_at = START + 100 + UPGRADE_TIMELOCK_SECS;
+    assert_eq!(
+        s.escrow.pending_upgrade(),
+        Some(UpgradeProposal {
+            wasm_hash: wasm_hash.clone(),
+            executable_at,
+        })
+    );
+
+    s.set_time(executable_at - 1);
+    assert_eq!(
+        s.escrow.try_execute_upgrade(),
+        Err(Ok(Error::UpgradeTooEarly))
+    );
+    assert_ne!(contract.executable(), upgraded);
+
+    s.set_time(executable_at);
+    s.only_signer(&s.stranger, "execute_upgrade", ().into_val(&s.env));
+    assert!(s.escrow.try_execute_upgrade().is_err());
+    s.only_signer(&s.stranger, "cancel_upgrade", ().into_val(&s.env));
+    assert!(s.escrow.try_cancel_upgrade().is_err());
+    s.env.mock_all_auths();
+
+    s.escrow.execute_upgrade();
+    s.assert_signed_by(&s.admin, "execute_upgrade");
+    assert_eq!(contract.executable(), upgraded);
+    // The old functions are gone now, so read the storage directly.
+    assert!(s.escrow.try_pending_upgrade().is_err());
+    s.env.as_contract(&contract, || {
+        let storage = s.env.storage().instance();
+        assert!(!storage.has(&DataKey::UpgradeProposal));
+        assert!(storage.has(&DataKey::Config));
+    });
 }
 
 #[test]

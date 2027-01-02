@@ -37,7 +37,11 @@
 //! dispute timeout, protocol fee and treasury are copied into each task when
 //! it is funded, so the admin cannot change the rules for money already in
 //! escrow. The admin can only change those settings and the token allowlist
-//! for future tasks; it can never move escrowed funds directly.
+//! for future tasks; it has no function that moves escrowed funds.
+//!
+//! Upgrades: the admin can replace this code, but only 24 hours after
+//! proposing the new WASM on-chain. New code can change any rule here,
+//! including for money already in escrow, so users trust the admin with it.
 //!
 //! Pause: the admin can pause the contract during an incident. While
 //! paused, `fund`, `top_up`, `assign` and `submit` (and their batch and
@@ -54,7 +58,7 @@
 
 use soroban_sdk::{
     contract, contracterror, contractevent, contractimpl, contracttype, token, Address, BytesN,
-    Env, Vec,
+    ContractExecutable, Env, Vec,
 };
 
 /// Basis points in 100%.
@@ -85,6 +89,8 @@ pub const DEFAULT_DISPUTE_TIMEOUT_SECS: u64 = 30 * 24 * 60 * 60;
 pub const TIMEOUT_PAYEE_BPS: u32 = 5_000;
 /// Maximum number of task IDs accepted by a single batch view.
 pub const MAX_TASKS_PER_LOOKUP: u32 = 25;
+/// Minimum delay between an admin proposal and a contract upgrade.
+pub const UPGRADE_TIMELOCK_SECS: u64 = 24 * 60 * 60;
 
 // Ledgers close roughly every 5 seconds.
 const DAY_IN_LEDGERS: u32 = 17_280;
@@ -119,7 +125,9 @@ pub enum Error {
     InvalidMilestoneState = 22,
     InvalidMilestoneIndex = 23,
     Paused = 24,
-    BatchTooLarge = 25,
+    UpgradeNotProposed = 25,
+    UpgradeTooEarly = 26,
+    BatchTooLarge = 27,
 }
 
 #[contracttype]
@@ -257,6 +265,34 @@ enum DataKey {
     /// means not paused, which is also how configuration stored before the
     /// pause existed loads.
     Paused,
+    UpgradeProposal,
+}
+
+#[contracttype]
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct UpgradeProposal {
+    pub wasm_hash: BytesN<32>,
+    /// Earliest ledger time the upgrade can be executed.
+    pub executable_at: u64,
+}
+
+#[contractevent]
+pub struct UpgradeProposed {
+    #[topic]
+    pub wasm_hash: BytesN<32>,
+    pub executable_at: u64,
+}
+
+#[contractevent]
+pub struct UpgradeExecuted {
+    #[topic]
+    pub wasm_hash: BytesN<32>,
+}
+
+#[contractevent]
+pub struct UpgradeCancelled {
+    #[topic]
+    pub wasm_hash: BytesN<32>,
 }
 
 // ---------------------------------------------------------------------------
@@ -660,6 +696,58 @@ impl TaskEscrow {
         } else {
             env.storage().instance().remove(&DataKey::Token(token));
         }
+    }
+
+    /// The upgrade waiting to be executed, if any.
+    pub fn pending_upgrade(env: Env) -> Option<UpgradeProposal> {
+        env.storage().instance().get(&DataKey::UpgradeProposal)
+    }
+
+    /// Proposes a contract WASM update. A new proposal restarts the timelock.
+    pub fn propose_upgrade(env: Env, wasm_hash: BytesN<32>) {
+        config(&env).admin.require_auth();
+        let executable_at = env.ledger().timestamp() + UPGRADE_TIMELOCK_SECS;
+        env.storage().instance().set(
+            &DataKey::UpgradeProposal,
+            &UpgradeProposal {
+                wasm_hash: wasm_hash.clone(),
+                executable_at,
+            },
+        );
+        UpgradeProposed {
+            wasm_hash,
+            executable_at,
+        }
+        .publish(&env);
+    }
+
+    /// Applies the pending WASM update after the timelock.
+    pub fn execute_upgrade(env: Env) -> Result<(), Error> {
+        config(&env).admin.require_auth();
+        let proposal = Self::pending_upgrade(env.clone()).ok_or(Error::UpgradeNotProposed)?;
+        if env.ledger().timestamp() < proposal.executable_at {
+            return Err(Error::UpgradeTooEarly);
+        }
+        env.storage().instance().remove(&DataKey::UpgradeProposal);
+        env.deployer()
+            .update_current_contract(ContractExecutable::Wasm(proposal.wasm_hash.clone()));
+        UpgradeExecuted {
+            wasm_hash: proposal.wasm_hash,
+        }
+        .publish(&env);
+        Ok(())
+    }
+
+    /// Cancels a pending contract upgrade.
+    pub fn cancel_upgrade(env: Env) -> Result<(), Error> {
+        config(&env).admin.require_auth();
+        let proposal = Self::pending_upgrade(env.clone()).ok_or(Error::UpgradeNotProposed)?;
+        env.storage().instance().remove(&DataKey::UpgradeProposal);
+        UpgradeCancelled {
+            wasm_hash: proposal.wasm_hash,
+        }
+        .publish(&env);
+        Ok(())
     }
 
     /// Admin-only batch migration of task records to `CURRENT_SCHEMA_VERSION`.

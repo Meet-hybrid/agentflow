@@ -1,22 +1,22 @@
 import { spawn } from "node:child_process";
 import { fileURLToPath } from "node:url";
-import type { RegexExtractSpec } from "./regex-extract.ts";
 
-const WORKER = fileURLToPath(new URL("./regex-extract-worker.ts", import.meta.url));
 const CODE_ROOT = fileURLToPath(new URL("../../../", import.meta.url));
 
-export interface RegexExtractIsolatedOptions {
+export interface IsolatedOptions {
   timeoutMs: number;
 }
 
 /**
- * Runs `runRegexExtract` in a separate Node process with an empty environment
- * and read-only access to the code, killed after `timeoutMs`.
+ * Runs a worker script in a separate Node process with an empty environment
+ * and read-only access to the code, killed after `timeoutMs`. The worker reads
+ * {spec} on stdin and writes {ok, result} or {ok: false, error} on stdout.
  */
-export function runRegexExtractIsolated(
-  spec: RegexExtractSpec,
-  opts: RegexExtractIsolatedOptions,
-): Promise<{ matches: string[] } | { error: string }> {
+export function runIsolated<Result extends object>(
+  worker: string,
+  spec: unknown,
+  opts: IsolatedOptions,
+): Promise<Result | { error: string }> {
   return new Promise((resolve) => {
     const child = spawn(
       process.execPath,
@@ -25,14 +25,14 @@ export function runRegexExtractIsolated(
         `--allow-fs-read=${CODE_ROOT}`,
         "--max-old-space-size=64",
         "--disable-warning=ExperimentalWarning",
-        WORKER,
+        worker,
       ],
       { env: {}, stdio: ["pipe", "pipe", "pipe"] },
     );
     let stdout = "";
     let stderr = "";
     let settled = false;
-    const finish = (value: { matches: string[] } | { error: string }) => {
+    const finish = (value: Result | { error: string }) => {
       if (settled) return;
       settled = true;
       clearTimeout(timer);
@@ -52,7 +52,7 @@ export function runRegexExtractIsolated(
     child.on("close", () => {
       try {
         const parsed = JSON.parse(stdout) as
-          | { ok: true; result: { matches: string[] } }
+          | { ok: true; result: Result }
           | { ok: false; error: string };
         if (parsed.ok) finish(parsed.result);
         else finish({ error: parsed.error });

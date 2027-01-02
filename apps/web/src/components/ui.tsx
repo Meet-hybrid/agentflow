@@ -8,16 +8,29 @@ export function useAsync<T>(load: () => Promise<T>, deps: unknown[]) {
   // Always call the latest loader; reload when the caller's deps change.
   const loadRef = useRef(load);
   loadRef.current = load;
+  // Only the newest request may update the page; an older one can answer last.
+  const latest = useRef(0);
   const key = JSON.stringify(deps);
+  const keyRef = useRef(key);
+  keyRef.current = key;
+  const loadedKey = useRef<string | null>(null);
   const reload = useCallback(async () => {
+    const request = ++latest.current;
+    const requestKey = keyRef.current;
     setLoading(true);
     try {
-      setData(await loadRef.current());
+      const next = await loadRef.current();
+      if (request !== latest.current) return;
+      loadedKey.current = requestKey;
+      setData(next);
       setError(null);
     } catch (e) {
+      if (request !== latest.current) return;
       setError((e as Error).message);
+      // Keep data through a failed refresh, but never show it for other deps.
+      if (loadedKey.current !== requestKey) setData(null);
     } finally {
-      setLoading(false);
+      if (request === latest.current) setLoading(false);
     }
   }, []);
   useEffect(() => {

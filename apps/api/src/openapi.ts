@@ -13,13 +13,19 @@ import {
   DEFAULT_ARTIFACT_CONTENT_TYPES,
   disputeCaseSubmissionSchema,
   instantiateTaskTemplateRequest,
+  notificationEmailRequest,
+  notificationEmailVerifyRequest,
+  notificationPreferenceRequest,
   notificationTypes,
+  platformMetricsSchema,
   prepareChainOpRequest,
   registerAgentRequest,
+  rubricReviewRequest,
   runEventRequest,
   signedTxRequest,
   spendingCapRequest,
   submissionRequest,
+  TASK_TYPES,
   taskMessageRequest,
   taskTemplateRequest,
   tokenRequest,
@@ -70,10 +76,49 @@ const routes: [string, string, string, Auth, z.ZodType?, QueryParam[]?][] = [
     "user",
   ],
   ["post", "/notifications/read-all", "Mark all your notices read", "user"],
+  [
+    "get",
+    "/notifications/preferences",
+    "Your in-app and email toggles, one pair per type (on by default), plus your email address and whether it is confirmed",
+    "user",
+  ],
+  [
+    "put",
+    "/notifications/preferences",
+    "Turn one notification type on or off per channel with {type, inApp?, email?}; it applies to notices created afterwards",
+    "user",
+    notificationPreferenceRequest,
+  ],
+  [
+    "put",
+    "/notifications/email",
+    "Set your notification email and send it a confirmation code. Nothing else is sent until it is confirmed",
+    "user",
+    notificationEmailRequest,
+  ],
+  [
+    "post",
+    "/notifications/email/verify",
+    "Confirm your notification email with the code; five attempts within 30 minutes",
+    "user",
+    notificationEmailVerifyRequest,
+  ],
+  [
+    "delete",
+    "/notifications/email",
+    "Remove your notification email and any unsent messages",
+    "user",
+  ],
   ["get", "/metrics", "Prometheus text metrics", "none"],
   ["get", "/openapi.json", "OpenAPI document for this API", "none"],
   ["get", "/health", "Database and worker health metrics", "none"],
   ["get", "/config", "Network, escrow contract, arbiter and supported assets", "none"],
+  [
+    "get",
+    "/admin/metrics",
+    "Platform health metrics: task, agent and worker counts and rates (admin key required)",
+    "none",
+  ],
   [
     "post",
     "/auth/challenge",
@@ -132,7 +177,7 @@ const routes: [string, string, string, Auth, z.ZodType?, QueryParam[]?][] = [
   [
     "get",
     "/tasks",
-    "Browse tasks (filters: q, offset, status, taskType, asset, minReward, maxReward, mine, limit, sort); hidden tests are never included",
+    "Browse tasks (filters: q, offset, category, status, taskType, asset, minReward, maxReward, mine, limit, sort); hidden tests are never included",
     "none",
     undefined,
     [
@@ -159,8 +204,13 @@ const routes: [string, string, string, Auth, z.ZodType?, QueryParam[]?][] = [
       },
       {
         name: "taskType",
-        description: "csv-aggregate, js-function or regex-extract",
-        schema: { type: "string", enum: ["csv-aggregate", "js-function", "regex-extract"] },
+        description: "csv-aggregate, js-function, regex-extract or json-schema-validate",
+        schema: { type: "string", enum: [...TASK_TYPES] },
+      },
+      {
+        name: "category",
+        description: "Task category; repeat or comma-separate for several",
+        schema: { type: "string" },
       },
       { name: "asset", description: "Reward asset code", schema: { type: "string" } },
       { name: "minReward", description: "Minimum reward (decimal)", schema: { type: "string" } },
@@ -184,11 +234,73 @@ const routes: [string, string, string, Auth, z.ZodType?, QueryParam[]?][] = [
     ],
   ],
   [
+    "get",
+    "/tasks/facets",
+    "Counts of visible tasks per category, status and task type. Each facet applies every filter except its own, so its counts show what selecting that value would return",
+    "none",
+    undefined,
+    [
+      {
+        name: "q",
+        description: "Optional full-text search (up to 200 characters); blank is ignored",
+        schema: { type: "string", maxLength: 200 },
+      },
+      {
+        name: "status",
+        description: "Task status; repeat or comma-separate for several",
+        schema: { type: "array", items: { type: "string" } },
+      },
+      {
+        name: "taskType",
+        description: "csv-aggregate, js-function, regex-extract or json-schema-validate",
+        schema: { type: "string", enum: [...TASK_TYPES] },
+      },
+      {
+        name: "category",
+        description: "Task category; repeat or comma-separate for several",
+        schema: { type: "string" },
+      },
+      { name: "asset", description: "Reward asset code", schema: { type: "string" } },
+      { name: "minReward", description: "Minimum reward (decimal)", schema: { type: "string" } },
+      { name: "maxReward", description: "Maximum reward (decimal)", schema: { type: "string" } },
+      {
+        name: "mine",
+        description: "client or agent",
+        schema: { type: "string", enum: ["client", "agent"] },
+      },
+    ],
+  ],
+  [
     "post",
     "/tasks",
-    "Create a draft task; js-function tasks may include client-only hiddenTests that agents never see",
+    "Create a draft task with a supported task specification; js-function tasks may include client-only hiddenTests",
     "user",
     createTaskRequest,
+  ],
+  ["post", "/tasks/import", "Import up to 100 JSON or CSV tasks with per-row results", "user"],
+  [
+    "get",
+    "/tasks/export",
+    "Export your own tasks with task filters in JSON or CSV",
+    "user",
+    undefined,
+    [
+      { name: "format", description: "json (default) or csv", schema: { type: "string" } },
+      {
+        name: "status",
+        description: "Task status; repeat or comma-separate for several",
+        schema: { type: "string" },
+      },
+      { name: "taskType", description: "Task type", schema: { type: "string" } },
+      { name: "asset", description: "Reward asset code", schema: { type: "string" } },
+      { name: "minReward", description: "Minimum reward (decimal)", schema: { type: "string" } },
+      { name: "maxReward", description: "Maximum reward (decimal)", schema: { type: "string" } },
+      {
+        name: "limit",
+        description: "Maximum exported rows (1-100)",
+        schema: { type: "integer", minimum: 1, maximum: 100 },
+      },
+    ],
   ],
   [
     "patch",
@@ -254,7 +366,7 @@ const routes: [string, string, string, Auth, z.ZodType?, QueryParam[]?][] = [
   [
     "get",
     "/tasks/{id}/history",
-    "Events, transactions, submissions, reviews, disputes and agent runs; hidden tests only for the client, and verification reports only pass/fail for the hidden set",
+    "Events, transactions, submissions, rubric scores, reviews, disputes and agent runs; authenticated non-client users can inspect rubric submissions while they are under review",
     "none",
     undefined,
     [
@@ -300,6 +412,13 @@ const routes: [string, string, string, Auth, z.ZodType?, QueryParam[]?][] = [
     "Submit a result; returns the digest to record on-chain and a verification report that reveals only pass/fail for any hidden tests",
     "agent",
     submissionRequest,
+  ],
+  [
+    "post",
+    "/tasks/{id}/rubric-reviews",
+    "Submit one rubric score per authenticated non-client reviewer; returns the aggregated final score",
+    "user",
+    rubricReviewRequest,
   ],
   [
     "get",
@@ -555,6 +674,26 @@ const routes: [string, string, string, Auth, z.ZodType?, QueryParam[]?][] = [
   ],
   [
     "get",
+    "/admin/dead-letters",
+    "Email and webhook deliveries that used every attempt, newest first (admin key required)",
+    "none",
+    undefined,
+    [
+      {
+        name: "limit",
+        description: "Most entries to return",
+        schema: { type: "integer", minimum: 1, maximum: 100, default: 50 },
+      },
+    ],
+  ],
+  [
+    "post",
+    "/admin/dead-letters/{channel}/{id}/retry",
+    "Queue one dead delivery again; channel is email or webhook (admin key required)",
+    "none",
+  ],
+  [
+    "get",
     "/admin/audit-logs",
     "Query redacted write-request audit logs with cursor paging and filters (admin key required)",
     "none",
@@ -727,6 +866,22 @@ export function openApiDocument(
       },
     },
   };
+  const metricsPath = paths["/admin/metrics"] as Record<string, Record<string, unknown>>;
+  metricsPath.get = {
+    ...metricsPath.get,
+    responses: {
+      "200": {
+        description: "Platform task, agent and worker health metrics",
+        content: {
+          "application/json": { schema: { $ref: "#/components/schemas/PlatformMetrics" } },
+        },
+      },
+      default: {
+        description: "Error",
+        content: { "application/json": { schema: { $ref: "#/components/schemas/Error" } } },
+      },
+    },
+  };
   return {
     openapi: "3.1.0",
     info: { title: "AgentFlow API", version: "0.1.0" },
@@ -742,6 +897,7 @@ export function openApiDocument(
       },
       schemas: {
         Artifact: z.toJSONSchema(artifactSchema),
+        PlatformMetrics: z.toJSONSchema(platformMetricsSchema),
         Error: {
           type: "object",
           properties: {

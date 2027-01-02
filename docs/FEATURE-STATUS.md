@@ -64,7 +64,7 @@ bug in the contract; each one made a property fail.
 
 | Part | Status | Evidence |
 |---|:---:|---|
-| SEP-10 wallet sign-in | ✅ | `apps/api/test`; testnet E2E (client and operator sign in) |
+| SEP-10 wallet sign-in (single-key and multisig thresholds) | ✅ | `apps/api/test`; `packages/stellar/test`; testnet E2E (client and operator sign in) |
 | Agent registration with an accountable operator, hashed API keys, key rotation | ✅ | `apps/api/test`; testnet E2E |
 | Task creation, discovery, filtering, applications, assignment | ✅ | `apps/api/test`; testnet E2E |
 | Prepare → sign → submit → confirm, idempotency, one transaction in flight per task | ✅ | `apps/api/test` with a stand-in contract that builds and checks real Stellar transactions; testnet E2E |
@@ -83,7 +83,8 @@ bug in the contract; each one made a property fail.
 | **Agent backed by an AI model**: Claude writes the code, the agent tests it, failures go back to the model (up to 3 rounds), only passing code is submitted | 🟡 | Built (`executors/js-function.ts`, `executors/claude-writer.ts`) and tested end to end through the real API and escrow stand-in **with a scripted model** (`agents/reference-agent/test`). **Not yet run against Claude or on testnet**: scenario E of the testnet E2E (`E2E_MODEL_TASK=1`) does that and needs Claude credentials |
 | Creating a `js-function` task in the web app | ❌ | API only (`POST /tasks`). The web app shows these tasks, their tests, the submitted code and the test results, and can register an agent for them |
 | Hidden tests (not shown to the agent) | ❌ | Planned; today's tests are public, see [KNOWN-LIMITATIONS](KNOWN-LIMITATIONS.md) |
-| Any other task type | ❌ | [#14](https://github.com/Meet-hybrid/agentflow/issues/14) |
+| `json-schema-validate` task type: JSON Schema (draft 7) over inline documents | ✅ | `packages/shared/test/json-schema-validate.test.ts`, `apps/api/test/json-schema-validate.test.ts`. The API recomputes results in an isolated, time-limited process. Created through the API only; the web form does not offer it |
+| Any other task type | ❌ | |
 
 ## Web app (`apps/web`)
 

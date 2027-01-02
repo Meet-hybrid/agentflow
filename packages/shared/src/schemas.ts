@@ -1,27 +1,17 @@
 /** Request/response schemas shared by the API, web app and agents. */
 import { z } from "zod";
-import {
-  CSV_AGGREGATE,
-  csvAggregateOutputSchema,
-  csvAggregateSpecSchema,
-  MAX_CSV_BYTES,
-} from "./csv-aggregate.ts";
+import { CSV_AGGREGATE, MAX_CSV_BYTES } from "./csv-aggregate.ts";
 import { canonicalJson } from "./digest.ts";
 import {
   JS_FUNCTION,
-  jsFunctionOutputSchema,
-  jsFunctionSpecSchema,
   jsHiddenTestsSchema,
   jsTestCaseSchema,
   MAX_JS_SPEC_BYTES,
   MAX_JS_TESTS,
 } from "./js-function.ts";
 import { TASK_STATUSES } from "./lifecycle.ts";
-import {
-  REGEX_EXTRACT,
-  regexExtractOutputSchema,
-  regexExtractSpecSchema,
-} from "./regex-extract.ts";
+import { REGEX_EXTRACT } from "./regex-extract.ts";
+import { capabilitySchema, TASK_TYPES, taskSpecSchema } from "./registry.ts";
 import { MAX_TEMPLATE_VARIABLES, taskTemplateVariableNames } from "./task-templates.ts";
 
 export const stellarAddress = z
@@ -58,38 +48,19 @@ export const tokenRequest = z.object({ transaction: z.string().min(1).max(10_000
 
 // ----- Agents -----------------------------------------------------------------
 
-export const TASK_TYPES = ["csv-aggregate", "js-function", "regex-extract"] as const;
-export type TaskType = (typeof TASK_TYPES)[number];
-
-export const capabilitySchema = z.discriminatedUnion("taskType", [
-  z.object({
-    taskType: z.literal("csv-aggregate"),
-    maxRows: z.number().int().positive().max(10_000).optional(),
-  }),
-  z.object({ taskType: z.literal("js-function") }),
-  z.object({ taskType: z.literal("regex-extract") }),
-]);
-
-/** A task's input, by task type. */
-export const taskSpecSchema = z.discriminatedUnion("type", [
-  csvAggregateSpecSchema,
-  jsFunctionSpecSchema,
-  regexExtractSpecSchema,
-]);
-export type TaskSpec = z.infer<typeof taskSpecSchema>;
-
-/** Submitted csv-aggregate output, with size limits. */
-const csvAggregateSubmissionOutput = csvAggregateOutputSchema.extend({
-  columns: z.array(z.string().max(200)).max(20),
-  rows: z.array(z.array(z.string().max(200)).max(20)).max(10_000),
-});
-
-/** Output schema for each task type. */
-export const OUTPUT_SCHEMAS = {
-  "csv-aggregate": csvAggregateSubmissionOutput,
-  "js-function": jsFunctionOutputSchema,
-  "regex-extract": regexExtractOutputSchema,
-} as const;
+/** Suggested marketplace categories; task creators may also use their own. */
+export const TASK_CATEGORIES = [
+  "general",
+  "data",
+  "coding",
+  "research",
+  "writing",
+  "design",
+  "automation",
+  "other",
+] as const;
+export const DEFAULT_TASK_CATEGORY = "general";
+export const taskCategorySchema = z.string().trim().min(1).max(50);
 
 export const registerAgentRequest = z.object({
   name: z.string().trim().min(3).max(60),
@@ -109,6 +80,7 @@ const createTaskFields = z.object({
   title: z.string().trim().min(3).max(120),
   description: z.string().trim().min(1).max(4000),
   acceptanceCriteria: z.string().trim().min(1).max(4000),
+  category: taskCategorySchema.optional(),
   spec: taskSpecSchema,
   /**
    * js-function only: extra tests the platform runs at verification time
@@ -152,19 +124,19 @@ export const createTaskInvitesRequest = z.object({
     .refine((addrs) => new Set(addrs).size === addrs.length, "addresses must not repeat"),
 });
 
-export const createTaskRequest = createTaskFields.refine(
-  (req) => !req.hiddenTests?.length || req.spec.type === "js-function",
-  {
+export const createTaskRequest = createTaskFields
+  .extend({ category: taskCategorySchema.default(DEFAULT_TASK_CATEGORY) })
+  .refine((req) => !req.hiddenTests?.length || req.spec.type === "js-function", {
     message: "hiddenTests are only supported for js-function tasks",
     path: ["hiddenTests"],
-  },
-);
+  });
 export type CreateTaskRequest = z.infer<typeof createTaskRequest>;
 
 export const taskBasicsSchema = createTaskFields.pick({
   title: true,
   description: true,
   acceptanceCriteria: true,
+  category: true,
 });
 export const taskRewardDeadlineSchema = createTaskFields.pick({ reward: true, deadline: true });
 /** Visibility, invitations and team have their own routes. */
@@ -249,6 +221,7 @@ const taskTemplateFields = z.object({
   title: z.string().trim().min(3).max(120),
   description: z.string().trim().min(1).max(4000),
   acceptanceCriteria: z.string().trim().min(1).max(4000),
+  category: taskCategorySchema.optional(),
   spec: templateSpecSchema,
   reward: z.object({ asset: z.string().min(1).max(12), amount: templateRewardAmount }),
   deadlineLengthSeconds: z
@@ -270,7 +243,9 @@ function validateTemplateVariables(value: unknown, ctx: z.RefinementCtx) {
  * A reusable task template. Placeholders are stored in string fields and
  * resolved before the result is validated as a task-creation request.
  */
-export const taskTemplateRequest = taskTemplateFields.superRefine(validateTemplateVariables);
+export const taskTemplateRequest = taskTemplateFields
+  .extend({ category: taskCategorySchema.default(DEFAULT_TASK_CATEGORY) })
+  .superRefine(validateTemplateVariables);
 export type TaskTemplateRequest = z.infer<typeof taskTemplateRequest>;
 
 export const updateTaskTemplateRequest = taskTemplateFields
@@ -331,6 +306,20 @@ const sortFilter = z
   .transform((v) => (Array.isArray(v) ? v : v.split(",")).map((x) => x.trim()).filter(Boolean))
   .pipe(z.array(z.enum(TASK_SORTS)).min(1).max(TASK_SORTS.length));
 
+/** One category, a comma-separated list, or repeated `category` parameters. */
+const categoryFilter = z
+  .union([z.string(), z.array(z.string())])
+  .optional()
+  .transform((v) => {
+    const raw = v === undefined ? [] : Array.isArray(v) ? v : [v];
+    return raw
+      .flatMap((s) => s.split(","))
+      .map((s) => s.trim())
+      .filter(Boolean);
+  })
+  .pipe(z.array(taskCategorySchema).max(20))
+  .transform((v) => (v.length ? v : undefined));
+
 export const taskListQuery = z
   .object({
     q: z
@@ -342,6 +331,7 @@ export const taskListQuery = z
     sort: sortFilter.optional(),
     status: statusFilter.optional(),
     taskType: z.enum(TASK_TYPES).optional(),
+    category: categoryFilter,
     asset: z.string().max(12).optional(),
     minReward: decimalAmount.optional(),
     maxReward: decimalAmount.optional(),
@@ -372,6 +362,7 @@ export const historyQuery = z.object({
   chainOpsCursor: historyCursor,
   submissionsCursor: historyCursor,
   reviewsCursor: historyCursor,
+  rubricReviewsCursor: historyCursor,
   disputesCursor: historyCursor,
   agentRunsCursor: historyCursor,
 });
@@ -495,7 +486,10 @@ export const prepareChainOpRequest = z.discriminatedUnion("action", [
 ]);
 export type PrepareChainOpRequest = z.infer<typeof prepareChainOpRequest>;
 
-export const signedTxRequest = z.object({ signedXdr: z.string().min(1).max(20_000) });
+export const signedTxRequest = z.object({
+  signedXdr: z.string().min(1).max(20_000),
+  sponsor: z.boolean().optional(),
+});
 
 export const CHAIN_OP_STATUSES = [
   "prepared",
@@ -505,6 +499,50 @@ export const CHAIN_OP_STATUSES = [
   "expired",
 ] as const;
 export type ChainOpStatus = (typeof CHAIN_OP_STATUSES)[number];
+
+// ----- Admin metrics ----------------------------------------------------------
+
+/** Platform health metrics returned by GET /admin/metrics (#169). */
+export const platformMetricsSchema = z.object({
+  generatedAt: z.iso.datetime(),
+  tasks: z.object({
+    total: z.number().int().nonnegative(),
+    byStatus: z.record(z.enum(TASK_STATUSES), z.number().int().nonnegative()),
+    byType: z.record(z.enum(TASK_TYPES), z.number().int().nonnegative()),
+    active: z.number().int().nonnegative(),
+    completionRate: z.number().min(0).max(1),
+    disputeRate: z.number().min(0).max(1),
+  }),
+  agents: z.object({
+    total: z.number().int().nonnegative(),
+    active: z.number().int().nonnegative(),
+    suspended: z.number().int().nonnegative(),
+    assignedTasks: z.number().int().nonnegative(),
+    completedTasks: z.number().int().nonnegative(),
+    completionRate: z.number().min(0).max(1),
+  }),
+  worker: z.object({
+    chainOps: z.object({
+      total: z.number().int().nonnegative(),
+      prepared: z.number().int().nonnegative(),
+      submitted: z.number().int().nonnegative(),
+      confirmed: z.number().int().nonnegative(),
+      failed: z.number().int().nonnegative(),
+      expired: z.number().int().nonnegative(),
+      superseded: z.number().int().nonnegative(),
+    }),
+    staleSubmittedOps: z.number().int().nonnegative(),
+    confirmationRate: z.number().min(0).max(1),
+    lastIterationAt: z.iso.datetime().nullable(),
+    indexer: z.object({
+      cursor: z.string().nullable(),
+      ledger: z.number().int().nullable(),
+      updatedAt: z.iso.datetime().nullable(),
+    }),
+    healthy: z.boolean(),
+  }),
+});
+export type PlatformMetrics = z.infer<typeof platformMetricsSchema>;
 
 // ----- Errors -----------------------------------------------------------------
 
@@ -572,6 +610,9 @@ export const createAgentKeyRequest = z
   })
   .strict();
 export const notificationTypes = [
+  "created",
+  "funded",
+  "deadline_extended",
   "application",
   "assignment",
   "submission",
@@ -592,6 +633,34 @@ export const notificationQuery = z.object({
   cursor: notificationId.optional(),
   limit: z.coerce.number().int().min(1).max(100).default(20),
 });
+export const notificationPreferenceRequest = z
+  .object({
+    type: z.enum(notificationTypes),
+    inApp: z.boolean().optional(),
+    email: z.boolean().optional(),
+  })
+  .strict()
+  .refine((p) => p.inApp !== undefined || p.email !== undefined, "set inApp, email or both");
+export const notificationEmailRequest = z
+  .object({ address: z.string().trim().max(254).pipe(z.email()) })
+  .strict();
+export const notificationEmailVerifyRequest = z
+  .object({ code: z.string().trim().min(1).max(32) })
+  .strict();
+export const deadLetterQuery = z.object({
+  limit: z.coerce.number().int().min(1).max(100).default(50),
+});
+export interface NotificationPreference {
+  type: NotificationType;
+  inApp: boolean;
+  email: boolean;
+}
+export interface NotificationPreferences {
+  preferences: NotificationPreference[];
+  /** False when this deployment has no email provider configured. */
+  emailAvailable: boolean;
+  email: { address: string; verified: boolean } | null;
+}
 export interface TaskNotification {
   id: string;
   taskId: string;
@@ -834,11 +903,7 @@ export const accountDeletionConfirmRequest = z.object({
 export type AccountDeletionConfirmRequest = z.infer<typeof accountDeletionConfirmRequest>;
 
 export type AccountDeletionBlockerType =
-  | "active_agent"
-  | "open_task"
-  | "pending_chain_op"
-  | "open_dispute"
-  | "unpaid_reward";
+  "active_agent" | "open_task" | "pending_chain_op" | "open_dispute" | "unpaid_reward";
 
 export interface AccountDeletionBlocker {
   type: AccountDeletionBlockerType;

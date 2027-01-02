@@ -60,7 +60,9 @@ export const ESCROW_ERRORS: Record<number, string> = {
   22: "InvalidMilestoneState",
   23: "InvalidMilestoneIndex",
   24: "Paused",
-  25: "BatchTooLarge",
+  25: "UpgradeNotProposed",
+  26: "UpgradeTooEarly",
+  27: "BatchTooLarge",
 };
 
 /** Maximum number of IDs accepted by the contract's get_tasks view. */

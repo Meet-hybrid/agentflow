@@ -1,4 +1,5 @@
 import { createReadStream } from "node:fs";
+import type { Server } from "node:http";
 import {
   accountDeletionConfirmRequest,
   addTeamMemberRequest,
@@ -13,14 +14,19 @@ import {
   createTaskInvitesRequest,
   createTaskRequest,
   createTeamRequest,
+  deadLetterQuery,
   disputeCaseSubmissionSchema,
   historyQuery,
   instantiateTaskTemplateRequest,
+  notificationEmailRequest,
+  notificationEmailVerifyRequest,
   notificationId,
+  notificationPreferenceRequest,
   notificationQuery,
   prepareChainOpRequest,
   registerAgentRequest,
   reputationReviewsQuery,
+  rubricReviewRequest,
   runEventRequest,
   signedTxRequest,
   spendingCapPeriod,
@@ -40,7 +46,12 @@ import {
   updateTeamRequest,
   uuid,
 } from "@agentflow/shared";
-import { createChallenge, type Sep10Config, verifyChallenge } from "@agentflow/stellar";
+import {
+  createChallenge,
+  type Sep10AccountLoader,
+  type Sep10Config,
+  verifyChallengeWithAccountLookup,
+} from "@agentflow/stellar";
 import cors from "@fastify/cors";
 import helmet from "@fastify/helmet";
 import rateLimit from "@fastify/rate-limit";
@@ -75,6 +86,7 @@ import {
   unauthorized,
   unsupportedMediaType,
 } from "./errors.ts";
+import { traceIdFrom } from "./observability.ts";
 import { openApiDocument } from "./openapi.ts";
 import {
   confirmAccountDeletion,
@@ -120,6 +132,15 @@ import {
   syncTasksRequest,
 } from "./services/chain.ts";
 import {
+  getPreferences,
+  listDeadLetters,
+  removeEmailAddress,
+  retryDeadLetter,
+  setEmailAddress,
+  setPreference,
+  verifyEmailAddress,
+} from "./services/email.ts";
+import {
   canViewTask,
   createInvites,
   listInvites,
@@ -129,15 +150,19 @@ import {
   updateTaskPrivacy,
 } from "./services/invites.ts";
 import { metrics, withSpan } from "./services/metrics.ts";
+import { platformMetrics } from "./services/platformMetrics.ts";
 import { previousKeys } from "./services/secretsManager.ts";
+import { formatTaskCsv, parseTaskCsv, type TaskImportRow } from "./services/task-transfer.ts";
 import {
   agentReputation,
   apply,
   cancelDraft,
   createOrEditAgentReview,
+  createRubricReview,
   createSubmission,
   createTask,
   getSubmissionRevision,
+  getTask,
   getTaskReview,
   listApplications,
   listSubmissionRevisions,
@@ -147,6 +172,7 @@ import {
   recordRun,
   replyToAgentReview,
   startTask,
+  taskFacets,
   taskHistory,
   taskView,
   updateDraft,
@@ -181,6 +207,7 @@ import { createWebhook, deleteWebhook, listWebhooks } from "./services/webhooks.
 declare module "fastify" {
   interface FastifyRequest {
     principal: Principal | null;
+    traceId: string;
     auditWritten: boolean;
     auditErrorCode: string | null;
   }
@@ -190,6 +217,10 @@ export interface AppDeps {
   config: Config;
   db: Db;
   chain: ChainGateway;
+  /** Optional SEP-10 signer lookup; defaults to Horizon. */
+  sep10Accounts?: Sep10AccountLoader;
+  /** Where request logs are written; defaults to stdout. */
+  logStream?: { write(line: string): void };
 }
 
 interface UserRateLimitBucket {
@@ -210,8 +241,28 @@ function parse<S extends z.ZodType>(schema: S, value: unknown): z.infer<S> {
 
 const idParams = z.object({ id: uuid });
 const applicationParams = z.object({ id: uuid, applicationId: uuid });
+const taskImportBatch = z.union([
+  z.array(z.unknown()).max(100),
+  z.object({ tasks: z.array(z.unknown()).max(100) }),
+]);
 
-export function buildApp({ config, db, chain }: AppDeps) {
+/** Tells the client that the API will pay the network fee, and up to how much. */
+function sponsorshipOffer(config: Config) {
+  if (!config.SPONSOR_ENABLED) return null;
+  return { network: config.STELLAR_NETWORK_PASSPHRASE, maxFee: config.SPONSOR_MAX_FEE };
+}
+
+export function requestLogFields(input: {
+  traceId: string;
+  method: string;
+  route: string;
+  statusCode: number;
+  durationMs: number;
+}) {
+  return { event: "request", ...input };
+}
+
+export function buildApp({ config, db, chain, sep10Accounts, logStream }: AppDeps) {
   const rateLimitsFor = (method: string, route: string) => {
     const endpoint = config.API_RATE_LIMITS.routes[`${method} ${route}`];
     return {
@@ -221,11 +272,18 @@ export function buildApp({ config, db, chain }: AppDeps) {
   };
   const userRateLimitBuckets = new Map<string, UserRateLimitBucket>();
   const registeredRateLimitRoutes = new Set<string>();
-  const app = Fastify({
+  const app = Fastify<Server>({
+    requestIdLogLabel: "trace_id",
+    genReqId: (req) => traceIdFrom(req.headers["x-trace-id"]),
+    disableRequestLogging: true,
     logger:
       config.LOG_LEVEL === "silent"
         ? false
-        : { level: config.LOG_LEVEL, redact: ["req.headers.authorization", "req.headers.cookie"] },
+        : {
+            level: config.LOG_LEVEL,
+            redact: ["req.headers.authorization", "req.headers.cookie", "req.headers.x-api-key"],
+            ...(logStream ? { stream: logStream } : {}),
+          },
     bodyLimit: 1024 * 1024,
     trustProxy: false,
   });
@@ -237,6 +295,8 @@ export function buildApp({ config, db, chain }: AppDeps) {
     homeDomain: config.SEP10_HOME_DOMAIN,
     webAuthDomain: config.SEP10_HOME_DOMAIN,
     networkPassphrase: config.STELLAR_NETWORK_PASSPHRASE,
+    horizonUrl: config.STELLAR_HORIZON_URL,
+    ...(sep10Accounts ? { loadAccount: sep10Accounts } : {}),
   };
 
   // Artifact uploads are raw bytes in the file's own content type, which can
@@ -270,6 +330,7 @@ export function buildApp({ config, db, chain }: AppDeps) {
     ...config.ARTIFACT_ALLOWED_CONTENT_TYPES,
     "application/json",
     "text/plain",
+    "text/csv",
   ])) {
     app.addContentTypeParser(
       contentType,
@@ -291,8 +352,14 @@ export function buildApp({ config, db, chain }: AppDeps) {
   app.register(cors, {
     origin: [config.WEB_ORIGIN],
     methods: ["GET", "POST", "PUT", "PATCH", "DELETE"],
-    allowedHeaders: ["authorization", "content-type", "x-artifact-filename", "x-artifact-sha256"],
-    exposedHeaders: ["content-disposition", "content-length", "retry-after"],
+    allowedHeaders: [
+      "authorization",
+      "content-type",
+      "x-artifact-filename",
+      "x-artifact-sha256",
+      "x-trace-id",
+    ],
+    exposedHeaders: ["content-disposition", "content-length", "retry-after", "x-trace-id"],
   });
   app.register(rateLimit, {
     // Routes are added before this plugin loads, so its own route hook never
@@ -305,6 +372,10 @@ export function buildApp({ config, db, chain }: AppDeps) {
   });
 
   app.decorateRequest("principal", null);
+  app.decorateRequest("traceId", "");
+  app.addHook("onRequest", async (req) => {
+    req.traceId = req.id;
+  });
   app.decorateRequest("auditWritten", false);
   app.decorateRequest("auditErrorCode", null);
 
@@ -345,7 +416,7 @@ export function buildApp({ config, db, chain }: AppDeps) {
   app.addHook("onRequest", async (req) => {
     const url = req.routeOptions.url ?? "";
     const authHeader = req.headers.authorization;
-    const isAdminRoute = url === "/admin/audit-logs";
+    const isAdminRoute = url.startsWith("/admin/");
     if (
       !isAdminRoute ||
       authHeader?.startsWith("Bearer afs_") ||
@@ -357,6 +428,21 @@ export function buildApp({ config, db, chain }: AppDeps) {
       const scope = requiredScope(req.method, url);
       if (scope && !req.principal.scopes.includes(scope)) throw forbidden(`missing scope ${scope}`);
     }
+  });
+  app.addHook("onSend", async (req, reply) => {
+    reply.header("x-trace-id", req.traceId);
+  });
+  app.addHook("onResponse", async (req, reply) => {
+    req.log.info(
+      requestLogFields({
+        traceId: req.traceId,
+        method: req.method,
+        route: req.routeOptions.url ?? "unmatched",
+        statusCode: reply.statusCode,
+        durationMs: reply.elapsedTime,
+      }),
+      "request completed",
+    );
   });
 
   app.addHook("preHandler", async (req, reply) => {
@@ -546,6 +632,7 @@ export function buildApp({ config, db, chain }: AppDeps) {
     escrowContractId: config.ESCROW_CONTRACT_ID,
     arbiter: config.ARBITER_ADDRESS,
     assets: config.ASSETS,
+    sponsorshipEnabled: config.SPONSOR_ENABLED,
     artifacts: {
       maxBytes: config.ARTIFACT_MAX_BYTES,
       maxPerTask: config.ARTIFACT_MAX_PER_TASK,
@@ -560,9 +647,25 @@ export function buildApp({ config, db, chain }: AppDeps) {
     return metrics.renderPrometheus();
   });
 
+  app.get("/admin/metrics", async (req) => {
+    requireAdmin(config, req);
+    return platformMetrics(db);
+  });
   app.get("/admin/audit-logs", async (req) => {
     requireAdmin(config, req);
     return listAuditLogs(db, parse(auditLogQuery, req.query));
+  });
+  app.get("/admin/dead-letters", async (req) => {
+    requireAdmin(config, req);
+    return listDeadLetters(db, parse(deadLetterQuery, req.query).limit);
+  });
+  app.post("/admin/dead-letters/:channel/:id/retry", async (req) => {
+    requireAdmin(config, req);
+    const { channel, id } = parse(
+      z.object({ channel: z.enum(["email", "webhook"]), id: notificationId }),
+      req.params,
+    );
+    return retryDeadLetter(db, channel, id);
   });
 
   // ----- Auth -----------------------------------------------------------------
@@ -579,12 +682,12 @@ export function buildApp({ config, db, chain }: AppDeps) {
     const { transaction } = parse(tokenRequest, req.body);
     let address: string;
     try {
-      address = verifyChallenge(sep10, transaction);
+      address = await verifyChallengeWithAccountLookup(sep10, transaction);
     } catch (e) {
       const previous = previousKeys(config);
       if (!previous) throw unauthorized(`challenge rejected: ${(e as Error).message}`);
       try {
-        address = verifyChallenge(
+        address = await verifyChallengeWithAccountLookup(
           { ...sep10, serverSecret: previous.SEP10_SERVER_SECRET },
           transaction,
         );
@@ -657,6 +760,19 @@ export function buildApp({ config, db, chain }: AppDeps) {
     return confirmAccountDeletion(db, config, who, code);
   });
 
+  app.get("/notifications/preferences", async (req) => getPreferences(db, config, user(req).id));
+  app.put("/notifications/preferences", async (req) =>
+    setPreference(db, user(req).id, parse(notificationPreferenceRequest, req.body)),
+  );
+  // Sends mail to an address nobody has confirmed yet, so keep it scarce.
+  const emailLimit = { config: { rateLimit: { max: 5, timeWindow: "1 hour" } } };
+  app.put("/notifications/email", emailLimit, async (req) =>
+    setEmailAddress(db, config, user(req).id, parse(notificationEmailRequest, req.body).address),
+  );
+  app.post("/notifications/email/verify", async (req) =>
+    verifyEmailAddress(db, user(req).id, parse(notificationEmailVerifyRequest, req.body).code),
+  );
+  app.delete("/notifications/email", async (req) => removeEmailAddress(db, user(req).id));
   app.get("/notifications", async (req) => {
     const who = user(req);
     const { cursor, limit } = parse(notificationQuery, req.query);
@@ -834,6 +950,10 @@ export function buildApp({ config, db, chain }: AppDeps) {
     listTasks(db, config, req.principal, parse(taskListQuery, req.query)),
   );
 
+  app.get("/tasks/facets", async (req) =>
+    taskFacets(db, config, req.principal, parse(taskListQuery, req.query)),
+  );
+
   app.get("/spending-caps", async (req) => listSpendingCaps(db, config, user(req)));
   app.get("/spending-caps/projection", async (req) => {
     const query = parse(
@@ -855,8 +975,11 @@ export function buildApp({ config, db, chain }: AppDeps) {
 
   app.post("/tasks", async (req, reply) => {
     const client = user(req);
-    const task = await withSpan(req.log, "task.create", async (ctx) =>
-      createTask(db, config, client, parse(createTaskRequest, req.body), ctx.traceId),
+    const task = await withSpan(
+      req.log,
+      "task.create",
+      () => createTask(db, config, client, parse(createTaskRequest, req.body)),
+      req.traceId,
     );
     reply.status(201);
     return taskView(config, task, { includeSpec: true, viewer: client });
@@ -888,6 +1011,105 @@ export function buildApp({ config, db, chain }: AppDeps) {
         }),
       ),
     };
+  });
+
+  app.post("/tasks/import", async (req) => {
+    const client = user(req);
+    let rows: TaskImportRow[];
+    if (typeof req.body === "string") {
+      try {
+        rows = parseTaskCsv(req.body);
+      } catch (error) {
+        throw badRequest((error as Error).message);
+      }
+    } else {
+      const batch = parse(taskImportBatch, req.body);
+      const values = Array.isArray(batch) ? batch : batch.tasks;
+      rows = values.map((value) => ({ value }));
+    }
+
+    const results = [];
+    for (const [index, row] of rows.entries()) {
+      if ("error" in row) {
+        results.push({
+          row: index + 1,
+          status: "failed",
+          error: { code: "BAD_REQUEST", message: row.error },
+        });
+        continue;
+      }
+      const parsed = createTaskRequest.safeParse(row.value);
+      if (!parsed.success) {
+        results.push({
+          row: index + 1,
+          status: "failed",
+          error: {
+            code: "BAD_REQUEST",
+            message: "invalid task",
+            details: parsed.error.issues.map((issue) => ({
+              path: issue.path.join("."),
+              message: issue.message,
+            })),
+          },
+        });
+        continue;
+      }
+      try {
+        const task = await createTask(db, config, client, parsed.data);
+        results.push({ row: index + 1, status: "created", taskId: task.id });
+      } catch (error) {
+        results.push({
+          row: index + 1,
+          status: "failed",
+          error:
+            error instanceof ApiError
+              ? { code: error.code, message: error.message, details: error.details }
+              : { code: "IMPORT_FAILED", message: "task could not be created" },
+        });
+      }
+    }
+    return {
+      created: results.filter((result) => result.status === "created").length,
+      failed: results.filter((result) => result.status === "failed").length,
+      results,
+    };
+  });
+
+  app.get("/tasks/export", async (req, reply) => {
+    const client = user(req);
+    const format = parse(
+      z.object({ format: z.enum(["json", "csv"]).default("json") }),
+      req.query,
+    ).format;
+    const filters = parse(taskListQuery, { ...(req.query as object), mine: "client" });
+    const listed = await listTasks(db, config, client, filters);
+    const matches = Array.isArray(listed) ? listed : listed.items;
+    const tasks = await Promise.all(
+      matches.map(async ({ id }) => {
+        const task = await getTask(db, id);
+        const view = taskView(config, task, { includeSpec: true, viewer: client });
+        return {
+          title: view.title,
+          description: view.description,
+          acceptanceCriteria: view.acceptanceCriteria,
+          spec: view.spec,
+          ...(view.hiddenTests ? { hiddenTests: view.hiddenTests } : {}),
+          reward: { asset: view.reward.asset, amount: view.reward.amount },
+          deadline: view.deadline,
+          constraints: view.constraints,
+          category: view.category,
+          isPrivate: view.isPrivate,
+        };
+      }),
+    );
+    reply.header("cache-control", "private, no-store");
+    if (format === "csv") {
+      reply
+        .header("content-type", "text/csv; charset=utf-8")
+        .header("content-disposition", 'attachment; filename="agentflow-tasks.csv"');
+      return formatTaskCsv(tasks);
+    }
+    return { tasks };
   });
 
   app.get("/tasks/:id", async (req) => {
@@ -1021,6 +1243,7 @@ export function buildApp({ config, db, chain }: AppDeps) {
       agent(req),
       parse(idParams, req.params).id,
       parse(submissionRequest, req.body),
+      config,
     );
     reply.status(201);
     return submission;
@@ -1125,11 +1348,11 @@ export function buildApp({ config, db, chain }: AppDeps) {
     const op = await withSpan(
       req.log,
       `task.${input.action}`,
-      () => prepareOp(db, config, chain, anyone(req), taskId, input),
-      taskId,
+      (ctx) => prepareOp(db, config, chain, anyone(req), taskId, input, ctx.traceId),
+      req.traceId,
     );
     reply.status(201);
-    return op;
+    return { ...op, sponsorship: sponsorshipOffer(config) };
   });
 
   app.get("/chain-ops/:id", async (req) =>
@@ -1137,7 +1360,7 @@ export function buildApp({ config, db, chain }: AppDeps) {
   );
 
   app.post("/chain-ops/:id/signed", async (req) => {
-    const { signedXdr } = parse(signedTxRequest, req.body);
+    const { signedXdr, sponsor = false } = parse(signedTxRequest, req.body);
     return submitSigned(
       db,
       config,
@@ -1145,6 +1368,8 @@ export function buildApp({ config, db, chain }: AppDeps) {
       anyone(req),
       parse(idParams, req.params).id,
       signedXdr,
+      sponsor,
+      req.traceId,
       req.log,
     );
   });
@@ -1291,6 +1516,18 @@ export function buildApp({ config, db, chain }: AppDeps) {
   });
 
   app.get("/tasks/:id/review", async (req) => getTaskReview(db, parse(idParams, req.params).id));
+
+  app.post("/tasks/:id/rubric-reviews", async (req, reply) => {
+    const review = await createRubricReview(
+      db,
+      config,
+      user(req),
+      parse(idParams, req.params).id,
+      parse(rubricReviewRequest, req.body),
+    );
+    reply.status(201);
+    return review;
+  });
 
   app.post("/tasks/:id/review", async (req, reply) => {
     const body = parse(agentReviewRequest, req.body);

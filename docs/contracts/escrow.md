@@ -56,20 +56,21 @@ stateDiagram-v2
 | `mutual_cancel(task_id, payee_bps)` | client **and** payee | Closes an `Assigned` or `Submitted` task by agreement, moving to `Cancelled` and splitting funds with `resolve` rounding and fee rules |
 | `set_arbiter`, `set_review_window`, `set_dispute_timeout`, `set_treasury`, `set_fee_bps`, `set_token_allowed`, `migrate_tasks` | admin | Settings affect **future** tasks only; `migrate_tasks` upgrades a bounded batch (≤ 50) of legacy task records to the current schema version |
 | `pause()`, `unpause()` | admin | Stop or resume new work: while paused, `fund`, `top_up`, `assign` and `submit` fail with `Paused`; every other call keeps working (see below) |
-| `get_task`, `get_config` (includes `paused`), `is_token_allowed`, `get_dispute_timeout`, `get_task_dispute_timeout`, `get_disputed_at`, `get_fee_bps`, `get_treasury`, `get_task_fee`, `get_task_payout`, `get_schema_version`, `get_task_version`, `bump` | anyone | Views; `bump` extends a task's storage TTL (including version, fee snapshot, and payout record) |
+| `propose_upgrade(wasm_hash)`, `execute_upgrade()`, `cancel_upgrade()` | admin | Replace the contract code, at least 24 hours after proposing it ([upgrades](#upgrading-the-contract)) |
+| `get_task`, `pending_upgrade`, `get_config` (includes `paused`), `is_token_allowed`, `get_dispute_timeout`, `get_task_dispute_timeout`, `get_disputed_at`, `get_fee_bps`, `get_treasury`, `get_task_fee`, `get_task_payout`, `get_schema_version`, `get_task_version`, `bump` | anyone | Views; `bump` extends a task's storage TTL (including version, fee snapshot, and payout record) |
 | `get_tasks(task_ids)` | anyone | Returns one optional task per ID in input order, without extending TTL |
 
 Limits: deadline within 90 days of funding; extensions must stay within 90 days of now; review window between 60 seconds and 30 days; dispute timeout between 1 and 90 days (in seconds), defaulting to 30 days when the admin has never set it; protocol fee between 0 and 500 basis points (0% to 5%), defaulting to 0 (disabled). A treasury address must be set before enabling a non-zero fee, and the escrow contract's own address cannot be set as the treasury.
 
 `get_tasks` accepts at most `MAX_TASKS_PER_LOOKUP` (25) IDs. Larger batches return
-`BatchTooLarge` (25). Missing IDs return `None` in their corresponding positions.
+`BatchTooLarge` (27). Missing IDs return `None` in their corresponding positions.
 The API also supports `POST /tasks/sync` with an `{"ids": [...]}` body containing
 up to 25 task UUIDs. Results preserve input order and report individual failures.
 
 ## Authorization model
 
 - Every state change calls `require_auth()` on exactly one address: the party named in the table. The one exception is `settle_dispute_after_timeout`, which needs no signature: after the timeout the 50/50 split is fixed by the contract, so the caller cannot gain or redirect funds, only pay the transaction fee.
-- The arbiter, review window, dispute timeout, protocol fee and treasury are **copied into the task at funding time**. The admin can change them for future tasks but cannot change the rules for money already in escrow, and has no function that moves escrowed funds. The dispute timeout setting, each task's snapshot of it, the time a task entered `Disputed`, the treasury address, the protocol fee bps, each task's fee snapshot, and each task's final payout record live under their own storage keys rather than as `Config`/`Task` fields, so configuration and tasks stored before those settings existed keep loading; a task with no dispute-timeout snapshot uses the 30-day default, a task with no fee snapshot uses 0 bps and no treasury, and a task already disputed before dispute times were recorded has no start time, so it cannot use the timeout path and stays with the arbiter.
+- The arbiter, review window, dispute timeout, protocol fee and treasury are **copied into the task at funding time**. The admin can change them for future tasks but not for money already in escrow, and has no function that moves escrowed funds. The exception is a [contract upgrade](#upgrading-the-contract), which can change any rule after 24 hours. The dispute timeout setting, each task's snapshot of it, the time a task entered `Disputed`, the treasury address, the protocol fee bps, each task's fee snapshot, and each task's final payout record live under their own storage keys rather than as `Config`/`Task` fields, so configuration and tasks stored before those settings existed keep loading; a task with no dispute-timeout snapshot uses the 30-day default, a task with no fee snapshot uses 0 bps and no treasury, and a task already disputed before dispute times were recorded has no start time, so it cannot use the timeout path and stays with the arbiter.
 - Tokens must be on the allowlist (testnet deployment: native XLM's Stellar Asset Contract). This avoids arbitrary token contracts with surprising transfer behaviour.
 
 ## Safety properties (each covered by tests)
@@ -90,7 +91,7 @@ up to 25 task UUIDs. Results preserve input order and report individual failures
 
 ## Errors
 
-`1 TaskExists · 2 TaskNotFound · 3 InvalidAmount · 4 TokenNotAllowed · 5 InvalidDeadline · 6 InvalidState · 7 DeadlinePassed · 8 DeadlineNotPassed · 9 ReviewWindowOpen · 10 InvalidBps · 11 NotParty · 12 InvalidPayee · 13 InvalidConfig · 14 ReviewWindowClosed · 15 DisputeTimeoutNotPassed · 16 TreasuryNotSet · 17 UnsupportedSchemaVersion · 18 InvalidTaskRecord · 19 NoPendingAdmin · 20 InvalidAdmin · 21 InvalidSchedule · 22 InvalidMilestoneState · 23 InvalidMilestoneIndex · 24 Paused · 25 BatchTooLarge`
+`1 TaskExists · 2 TaskNotFound · 3 InvalidAmount · 4 TokenNotAllowed · 5 InvalidDeadline · 6 InvalidState · 7 DeadlinePassed · 8 DeadlineNotPassed · 9 ReviewWindowOpen · 10 InvalidBps · 11 NotParty · 12 InvalidPayee · 13 InvalidConfig · 14 ReviewWindowClosed · 15 DisputeTimeoutNotPassed · 16 TreasuryNotSet · 17 UnsupportedSchemaVersion · 18 InvalidTaskRecord · 19 NoPendingAdmin · 20 InvalidAdmin · 21 InvalidSchedule · 22 InvalidMilestoneState · 23 InvalidMilestoneIndex · 24 Paused · 25 UpgradeNotProposed · 26 UpgradeTooEarly · 27 BatchTooLarge`
 
 ## Ledger lifetime and restoration
 
@@ -111,6 +112,7 @@ topics and payload maps.
 ## Trust assumptions and known limitations
 
 - **Arbiter:** a single address chosen by the deployment. It can split disputed funds arbitrarily within a dispute; it cannot touch undisputed tasks. If it never rules, anyone can settle the dispute 50/50 once the task's dispute timeout (default 30 days from the dispute) has passed, so funds no longer stay locked forever. The fallback is deliberately blunt: it ignores who was right, so a party who expects to lose arbitration gains by disputing and stalling until the timeout, and a short configured timeout may not give the arbiter time to rule. A multisig arbiter is on the roadmap.
+- **Upgrades:** the admin can replace the code 24 hours after proposing it. New code could move money already in escrow, and some tasks cannot be closed within 24 hours, so users trust the admin with every deposit.
 - **Protocol fee and treasury:** the admin controls the fee rate (hard-capped at 500 bps / 5%) and the treasury address for **future** tasks only. Because both are snapshotted at funding, the admin cannot retroactively increase the fee or redirect fees for tasks already in escrow. However, users still trust the admin not to set a 5% fee or change the treasury to an undesired address for new tasks (clients should inspect `get_fee_bps` and `get_treasury` before funding). The contract applies fees on every payout path, including refunds, so cancelling a funded task while fees are enabled still incurs the snapshotted fee.
 - **Client discretion:** a client can reject repeatedly within each review window until the deadline. The agent's remedy is a dispute; the reference agent disputes automatically when its output matches the platform's recomputation.
 - **Ledger time:** deadlines use ledger close time, which validators set within protocol bounds.
@@ -153,6 +155,14 @@ The constructor runs once during deployment. Views require no signature.
 The current admin signs `propose_admin(address)`. The address must differ from the admin and escrow contract. A new proposal replaces the sole candidate shown by `pending_admin()`. Only the current admin can change configuration, replace the proposal or call `cancel_admin_transfer()`. Only the candidate can sign `accept_admin()`. Acceptance immediately transfers all rights. Both acceptance and cancellation clear the proposal. Without a proposal either operation returns `NoPendingAdmin`. Invalid targets return `InvalidAdmin`.
 
 The events are `admin_proposed`, `admin_cancelled` and `admin_accepted`. Existing tasks keep all funding snapshots. Arrange a handoff while the current key is available. Losing it without a usable pending candidate locks administration.
+
+## Upgrading the contract
+
+1. Upload the new WASM to the network, then sign `propose_upgrade(wasm_hash)`. Proposing again replaces the hash and restarts the 24 hours.
+2. Anyone can read the waiting hash and its `executable_at` time with `pending_upgrade()`.
+3. Once that time has passed, sign `execute_upgrade()`. Before it, the call returns `UpgradeTooEarly`. The contract ID, balances and tasks stay the same.
+
+`cancel_upgrade()` drops the proposal. Without one, cancelling or executing returns `UpgradeNotProposed`. The events are `upgrade_proposed`, `upgrade_executed` and `upgrade_cancelled`. A waiting proposal survives an admin handoff, so the new admin should check `pending_upgrade()`.
 
 ## Staged payments
 

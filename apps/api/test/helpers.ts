@@ -2,6 +2,7 @@ import { mkdtemp, rm } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { type CsvAggregateSpec, hashJson, runCsvAggregate } from "@agentflow/shared";
+import type { Sep10Account } from "@agentflow/stellar";
 import { Keypair, Networks, StrKey, TransactionBuilder } from "@stellar/stellar-sdk";
 import type { FastifyInstance } from "fastify";
 import { buildApp } from "../src/app.ts";
@@ -23,6 +24,8 @@ export interface Harness {
   arbiter: Keypair;
   /** Temporary artifact store for this harness; removed by close(). */
   artifactDir: string;
+  /** Signer data used by SEP-10 verification instead of Horizon. */
+  sep10Accounts: Map<string, Sep10Account>;
   close(): Promise<void>;
 }
 
@@ -34,6 +37,11 @@ export interface SetupOptions {
   adminApiKey?: string;
   /** API_RATE_LIMITS value; null uses the production defaults (tests get high limits). */
   rateLimits?: string | null;
+  sponsorEnabled?: boolean;
+  sponsorSecret?: string;
+  logLevel?: string;
+  /** Receives every request log line; needs a logLevel other than silent. */
+  logStream?: { write(line: string): void };
 }
 
 const TEST_RATE_LIMITS = JSON.stringify({
@@ -61,9 +69,11 @@ export async function setup(options: SetupOptions = {}): Promise<Harness> {
       ],
     ),
     SEP10_SERVER_SECRET: Keypair.random().secret(),
-    LOG_LEVEL: "silent",
+    LOG_LEVEL: options.logLevel ?? "silent",
     ARTIFACT_DIR: artifactDir,
     ...(options.adminApiKey ? { ADMIN_API_KEY: options.adminApiKey } : {}),
+    ...(options.sponsorEnabled ? { SPONSOR_ENABLED: "true" } : {}),
+    ...(options.sponsorSecret ? { SPONSOR_SECRET: options.sponsorSecret } : {}),
     ...(options.artifactMaxBytes ? { ARTIFACT_MAX_BYTES: String(options.artifactMaxBytes) } : {}),
     ...(options.artifactMaxPerTask
       ? { ARTIFACT_MAX_PER_TASK: String(options.artifactMaxPerTask) }
@@ -76,7 +86,14 @@ export async function setup(options: SetupOptions = {}): Promise<Harness> {
       : { API_RATE_LIMITS: options.rateLimits ?? TEST_RATE_LIMITS }),
   });
   const chain = new FakeChain(contractId, PASS);
-  const app = buildApp({ config, db, chain });
+  const sep10Accounts = new Map<string, Sep10Account>();
+  const app = buildApp({
+    config,
+    db,
+    chain,
+    sep10Accounts: async (accountId) => sep10Accounts.get(accountId) ?? null,
+    ...(options.logStream ? { logStream: options.logStream } : {}),
+  });
   await app.ready();
   return {
     config,
@@ -85,6 +102,7 @@ export async function setup(options: SetupOptions = {}): Promise<Harness> {
     chain,
     arbiter,
     artifactDir,
+    sep10Accounts,
     async close() {
       await app.close();
       await db.end();
@@ -101,16 +119,38 @@ export async function call(
   url: string,
   who?: Who | string | null,
   body?: unknown,
+  headers: Record<string, string> = {},
 ) {
   const token = typeof who === "string" ? who : who?.token;
   const res = await h.app.inject({
     method: method as "GET",
     url,
-    headers: token ? { authorization: `Bearer ${token}` } : {},
+    headers: { ...(token ? { authorization: `Bearer ${token}` } : {}), ...headers },
     ...(body !== undefined ? { payload: body as object } : {}),
   });
-  // biome-ignore lint/suspicious/noExplicitAny: response bodies are asserted field by field
-  return { status: res.statusCode, body: res.json() as Record<string, any> };
+  return {
+    status: res.statusCode,
+    // biome-ignore lint/suspicious/noExplicitAny: response bodies are asserted field by field
+    body: res.json() as Record<string, any>,
+    headers: res.headers,
+  };
+}
+
+export async function concurrently<T>(
+  requests: Array<() => Promise<T>>,
+): Promise<PromiseSettledResult<T>[]> {
+  let release!: () => void;
+  const barrier = new Promise<void>((resolve) => {
+    release = resolve;
+  });
+  let waiting = 0;
+  const calls = requests.map(async (request) => {
+    waiting += 1;
+    if (waiting === requests.length) release();
+    await barrier;
+    return request();
+  });
+  return Promise.allSettled(calls);
 }
 
 export async function signIn(h: Harness, kp = Keypair.random()): Promise<Who> {

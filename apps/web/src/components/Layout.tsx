@@ -213,6 +213,9 @@ export function NotificationPanel({
       <button type="button" onClick={() => mark()}>
         Mark all read
       </button>
+      <NavLink to="/settings/notifications" onClick={close}>
+        Settings
+      </NavLink>
       {error ? (
         <p role="alert">
           Could not update notifications.{" "}

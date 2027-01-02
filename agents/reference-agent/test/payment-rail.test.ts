@@ -324,6 +324,15 @@ describe("Stellar x402 payment rail", () => {
     await expect(requireToolSpendingSecret({})).rejects.toThrow(/separate tool spending key/);
   });
 
+  it("loads a spending secret only from the secrets provider when there is one", async () => {
+    const getSecret = vi.fn(async () => "provider-secret");
+    const provider = { getSecret, getOptionalSecret: getSecret };
+    expect(
+      await requireToolSpendingSecret({ AGENT_TOOL_SPENDING_SECRET: "local-secret" }, provider),
+    ).toBe("provider-secret");
+    expect(getSecret).toHaveBeenCalledWith("AGENT_TOOL_SPENDING_SECRET");
+  });
+
   it("loads a spending secret from a protected file", async () => {
     directory ||= await mkdtemp(join(tmpdir(), "agentflow-x402-secret-"));
     const path = join(directory, "spending-key");

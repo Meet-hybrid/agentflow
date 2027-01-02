@@ -164,6 +164,7 @@ const baseConfig: AppConfig = {
     maxPerTask: 20,
     contentTypes: ["application/pdf", "image/png", "text/plain"],
   },
+  sponsorshipEnabled: false,
 };
 
 const baseSession = {
@@ -196,6 +197,7 @@ const sampleTask: Task = {
   title: "Aggregate sales",
   description: "Group by region",
   acceptanceCriteria: "Must match recomputation",
+  category: "general",
   taskType: "csv-aggregate",
   spec: undefined,
   specSha256: "a".repeat(64),

@@ -16,6 +16,7 @@ import {
   pollOp,
   syncTasks,
 } from "./services/chain.ts";
+import { deliverEmails, type EmailConfig } from "./services/email.ts";
 import { metrics, withSpan } from "./services/metrics.ts";
 import { recordEvent } from "./services/tasks.ts";
 import {
@@ -54,6 +55,8 @@ export interface WorkerDeps {
   events?: Pick<EscrowClient, "events" | "latestLedger">;
   /** Configured arbiter; Resolved events are recorded against this address. */
   arbiterAddress?: string;
+  /** Email provider settings; without them the email channel is off. */
+  email?: EmailConfig;
   log: Pick<FastifyBaseLogger, "info" | "warn" | "error">;
 }
 
@@ -77,11 +80,21 @@ export async function pollSubmittedOps({ db, chain, log }: WorkerDeps) {
       // One op's failure (e.g. a DB error finalising it) must not starve the
       // rest of the batch; it stays submitted and is retried next pass.
       try {
-        if (await withSpan(log, "task.confirm", () => pollOp(db, chain, op, log), op.task_id)) {
+        if (
+          await withSpan(
+            log,
+            "task.confirm",
+            () => pollOp(db, chain, op, log),
+            op.trace_id ?? ctx.traceId,
+          )
+        ) {
           finished++;
         }
       } catch (e) {
-        log.warn({ traceId: ctx.traceId, opId: op.id, err: String(e) }, "poll failed");
+        log.warn(
+          { traceId: op.trace_id ?? ctx.traceId, opId: op.id, err: String(e) },
+          "poll failed",
+        );
       }
     }
     return { checked: rows.length, finished };
@@ -129,11 +142,8 @@ export async function reconcileTasks({ db, chain, log }: WorkerDeps, staleSecond
       [staleSeconds],
     );
     metrics.workerQueueDepth.set(Number(rows[0]?.depth ?? 0), { queue: "stale_tasks" });
-    const results = await syncTasks(
-      db,
-      chain,
-      rows.map((row) => row.id),
-    );
+    const ids = rows.map((row) => row.id);
+    const results = await withSpan(log, "task.reconcile", () => syncTasks(db, chain, ids));
     results.forEach((result, index) => {
       if (result.status === "rejected")
         log.warn(
@@ -201,6 +211,67 @@ export async function indexEvents({ db, chain, events, log, arbiterAddress }: Wo
   return page.events.length;
 }
 
+/** Runs one worker job and logs one summary line with its counts and duration. */
+async function runJob<T>(
+  log: WorkerDeps["log"],
+  job: string,
+  fn: () => Promise<T>,
+  counts: (result: T) => Record<string, number>,
+): Promise<void> {
+  const startedAt = Date.now();
+  const result = await fn();
+  log.info(
+    { event: "job", job, ...counts(result), durationMs: Date.now() - startedAt },
+    "job finished",
+  );
+}
+
+/** One pass over every worker job; `tick` spaces out the slower ones. */
+export async function runWorkerIteration(deps: WorkerDeps, tick: number) {
+  const { log } = deps;
+  await runJob(
+    log,
+    "poll_submitted_ops",
+    () => pollSubmittedOps(deps),
+    (result) => ({ ...result }),
+  );
+  await runJob(
+    log,
+    "expire_prepared_ops",
+    () => withSpan(log, "worker.expire_prepared_ops", () => expirePreparedOps(deps)),
+    (count) => ({ count }),
+  );
+  await runJob(
+    log,
+    "deliver_webhooks",
+    () => withSpan(log, "worker.deliver_webhooks", () => deliverWebhooks(deps)),
+    (result) => ({ ...result }),
+  );
+  await runJob(
+    log,
+    "deliver_emails",
+    () => withSpan(log, "worker.deliver_emails", () => deliverEmails(deps)),
+    (result) => ({ ...result }),
+  );
+  if (tick % 3 === 0) {
+    await runJob(
+      log,
+      "index_events",
+      () => indexEvents(deps),
+      (count) => ({ count }),
+    );
+  }
+  if (tick % 5 === 0) {
+    await runJob(
+      log,
+      "reconcile_tasks",
+      () => reconcileTasks(deps),
+      (count) => ({ count }),
+    );
+  }
+  await recordWorkerIteration(deps.db);
+}
+
 export function startWorker(deps: WorkerDeps, intervalMs = 4000) {
   metrics.workerRestarts.inc();
   let stopped = false;
@@ -208,12 +279,7 @@ export function startWorker(deps: WorkerDeps, intervalMs = 4000) {
   const loop = async () => {
     while (!stopped) {
       try {
-        await pollSubmittedOps(deps);
-        await withSpan(deps.log, "worker.expire_prepared_ops", () => expirePreparedOps(deps));
-        await withSpan(deps.log, "worker.deliver_webhooks", () => deliverWebhooks(deps));
-        if (tick % 3 === 0) await indexEvents(deps);
-        if (tick % 5 === 0) await reconcileTasks(deps);
-        await recordWorkerIteration(deps.db);
+        await runWorkerIteration(deps, tick);
       } catch (e) {
         deps.log.error({ err: String(e) }, "worker iteration failed");
       }

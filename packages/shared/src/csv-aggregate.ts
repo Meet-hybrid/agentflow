@@ -13,6 +13,7 @@
  * UTF-16 code unit).
  */
 import { z } from "zod";
+import { defineRecomputedTaskType } from "./task-type.ts";
 
 export const CSV_AGGREGATE = "csv-aggregate" as const;
 export const MAX_CSV_BYTES = 256 * 1024;
@@ -244,3 +245,22 @@ export function runCsvAggregate(spec: CsvAggregateSpec): CsvAggregateOutput {
     inputRows: rows.length - 1,
   };
 }
+
+/** Submitted output, with size limits. */
+export const csvAggregateSubmissionSchema = csvAggregateOutputSchema.extend({
+  columns: z.array(z.string().max(200)).max(20),
+  rows: z.array(z.array(z.string().max(200)).max(20)).max(MAX_ROWS),
+});
+
+export const csvAggregateTaskType = defineRecomputedTaskType({
+  name: CSV_AGGREGATE,
+  version: 1,
+  specSchema: csvAggregateSpecSchema,
+  outputSchema: csvAggregateSubmissionSchema,
+  capabilitySchema: z.object({
+    taskType: z.literal(CSV_AGGREGATE),
+    maxRows: z.number().int().positive().max(MAX_ROWS).optional(),
+  }),
+  compute: runCsvAggregate,
+  executorKey: CSV_AGGREGATE,
+});

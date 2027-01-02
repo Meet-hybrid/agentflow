@@ -124,4 +124,20 @@ describe("task page", () => {
       }),
     ).toContain("Hidden tests: passed.");
   });
+
+  it("shows hidden pass counts only when the client's counts are present", () => {
+    const report = {
+      method: "test-suite",
+      matches: false,
+      passed: 2,
+      total: 2,
+      failures: [],
+      hiddenTestsPassed: false,
+    };
+    expect(verificationText(report, { passed: 1, total: 3 })).toContain(
+      "Hidden tests: failed (1 of 3).",
+    );
+    expect(verificationText(report)).toContain("Hidden tests: failed.");
+    expect(verificationText(report)).not.toContain("of 3");
+  });
 });

@@ -9,12 +9,21 @@ import {
   type CsvAggregateSpec,
   csvAggregateSpecSchema,
   hashJson,
+  RECOMPUTE_EXECUTOR,
   type RegexExtractSpec,
   regexExtractSpecSchema,
+  type TaskTypeDefinition,
+  taskTypes,
 } from "@agentflow/shared";
 import type { PaymentRail } from "../payment-rail.ts";
 import { type ContainerSandboxOptions, runSandboxed, type SandboxMode } from "../sandbox.ts";
 import { type CodeWriter, jsFunctionExecutor } from "./js-function.ts";
+import {
+  jsonSchemaValidateExecutor,
+  jsonSchemaValidateExecutorFor,
+} from "./json-schema-validate.ts";
+import { pythonExecutor } from "./python.ts";
+import { recomputeExecutor } from "./recompute.ts";
 
 export interface Evaluation {
   accept: boolean;
@@ -173,27 +182,55 @@ export const regexExtractExecutor: TaskExecutor = {
   },
 };
 
+/** Builds the executor a task type names in the registry; null when it is switched off. */
+const EXECUTORS: Record<
+  string,
+  (opts: CreateExecutorsOptions, definition: TaskTypeDefinition) => TaskExecutor | null
+> = {
+  "csv-aggregate": (opts) => {
+    const sandbox = opts.sandbox?.["csv-aggregate"];
+    return sandbox ? csvAggregateExecutorFor(normalizeSandbox(sandbox)) : csvAggregateExecutor;
+  },
+  "js-function": (opts) =>
+    opts.writer
+      ? jsFunctionExecutor({
+          writer: opts.writer,
+          sandbox: normalizeSandbox(opts.sandbox?.["js-function"]),
+        })
+      : null,
+  "regex-extract": () => regexExtractExecutor,
+  "json-schema-validate": (opts) => {
+    const sandbox = opts.sandbox?.["json-schema-validate"];
+    return sandbox
+      ? jsonSchemaValidateExecutorFor(normalizeSandbox(sandbox))
+      : jsonSchemaValidateExecutor;
+  },
+  python: () => pythonExecutor,
+  [RECOMPUTE_EXECUTOR]: (opts, definition) =>
+    recomputeExecutor(definition.name, normalizeSandbox(opts.sandbox?.[definition.name])),
+};
+
 /**
- * The executors an agent runs. With a `writer` (an AI model) the agent can
- * also take js-function tasks. Container isolation is optional per executor;
- * the process sandbox stays the default. External plugin executors (loaded
- * from configured plugin directories) can be passed via `plugins`.
+ * The executors an agent runs, one per registered task type that names one.
+ * With a `writer` (an AI model) the agent can also take js-function tasks.
+ * Container isolation is optional per executor; the process sandbox stays the
+ * default. External plugin executors (loaded from configured plugin
+ * directories) can be passed via `plugins`.
  */
-export function createExecutors(opts: CreateExecutorsOptions = {}): Record<string, TaskExecutor> {
-  const csvSandbox = normalizeSandbox(opts.sandbox?.["csv-aggregate"]);
-  const executors: Record<string, TaskExecutor> = {
-    [regexExtractExecutor.taskType]: regexExtractExecutor,
-    [csvAggregateExecutor.taskType]:
-      Object.keys(csvSandbox).length > 0
-        ? csvAggregateExecutorFor(csvSandbox)
-        : csvAggregateExecutor,
-  };
-  if (opts.writer) {
-    const js = jsFunctionExecutor({
-      writer: opts.writer,
-      sandbox: normalizeSandbox(opts.sandbox?.["js-function"]),
-    });
-    executors[js.taskType] = js;
+export function createExecutors(
+  opts: CreateExecutorsOptions = {},
+  registry: Pick<typeof taskTypes, "names" | "latest"> = taskTypes,
+): Record<string, TaskExecutor> {
+  const executors: Record<string, TaskExecutor> = {};
+  for (const name of registry.names()) {
+    const definition = registry.latest(name);
+    if (!definition?.executorKey) continue;
+    const create = EXECUTORS[definition.executorKey];
+    if (!create) {
+      throw new Error(`task type ${name} names an unknown executor "${definition.executorKey}"`);
+    }
+    const executor = create(opts, definition);
+    if (executor) executors[name] = executor;
   }
   for (const plugin of opts.plugins ?? []) {
     if (Object.hasOwn(executors, plugin.taskType)) {
