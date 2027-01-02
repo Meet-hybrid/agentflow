@@ -128,6 +128,8 @@ import {
   prepareOp,
   submitSigned,
   syncTask,
+  syncTasks,
+  syncTasksRequest,
 } from "./services/chain.ts";
 import {
   getPreferences,
@@ -139,6 +141,7 @@ import {
   verifyEmailAddress,
 } from "./services/email.ts";
 import {
+  canViewTask,
   createInvites,
   listInvites,
   requireTaskView,
@@ -980,6 +983,34 @@ export function buildApp({ config, db, chain, sep10Accounts, logStream }: AppDep
     );
     reply.status(201);
     return taskView(config, task, { includeSpec: true, viewer: client });
+  });
+
+  app.post("/tasks/sync", async (req) => {
+    const who = anyone(req);
+    const { ids } = parse(syncTasksRequest, req.body);
+    const results = await syncTasks(db, chain, ids);
+    return {
+      results: await Promise.all(
+        results.map(async (result, index) => {
+          const id = ids[index];
+          if (result.status === "rejected") {
+            const error = result.reason;
+            return {
+              id,
+              task: null,
+              error: error instanceof ApiError ? error.code : "SYNC_FAILED",
+            };
+          }
+          const task = result.value;
+          // Same visibility as GET /tasks/:id: drafts and private tasks
+          // read as not found to anyone who may not see them.
+          if (!(await canViewTask(db, config, task, who))) {
+            return { id, task: null, error: "NOT_FOUND" };
+          }
+          return { id, task: taskView(config, task, { includeSpec: true, viewer: who }) };
+        }),
+      ),
+    };
   });
 
   app.post("/tasks/import", async (req) => {

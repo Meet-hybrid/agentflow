@@ -14,7 +14,7 @@ import {
   type ChainOpRow,
   notifyOperation,
   pollOp,
-  syncTask,
+  syncTasks,
 } from "./services/chain.ts";
 import { deliverEmails, type EmailConfig } from "./services/email.ts";
 import { metrics, withSpan } from "./services/metrics.ts";
@@ -142,11 +142,15 @@ export async function reconcileTasks({ db, chain, log }: WorkerDeps, staleSecond
       [staleSeconds],
     );
     metrics.workerQueueDepth.set(Number(rows[0]?.depth ?? 0), { queue: "stale_tasks" });
-    for (const { id } of rows) {
-      await withSpan(log, "task.reconcile", () => syncTask(db, chain, id), id).catch((e: unknown) =>
-        log.warn({ traceId: ctx.traceId, taskId: id, err: String(e) }, "sync failed"),
-      );
-    }
+    const ids = rows.map((row) => row.id);
+    const results = await withSpan(log, "task.reconcile", () => syncTasks(db, chain, ids));
+    results.forEach((result, index) => {
+      if (result.status === "rejected")
+        log.warn(
+          { traceId: ctx.traceId, taskId: rows[index]?.id, err: String(result.reason) },
+          "sync failed",
+        );
+    });
     metrics.reconcileDuration.observe((Date.now() - startedAt) / 1000);
     return rows.length;
   });
@@ -193,12 +197,16 @@ export async function indexEvents({ db, chain, events, log, arbiterAddress }: Wo
       [page.cursor, page.latestLedger],
     );
   });
-  for (const onchainId of touched) {
+  if (touched.size) {
     const { rows: tasks } = await db.query<{ id: string }>(
-      "select id from tasks where onchain_id = $1",
-      [onchainId],
+      "select id from tasks where onchain_id = any($1)",
+      [[...touched]],
     );
-    for (const t of tasks) await syncTask(db, chain, t.id).catch(() => {});
+    await syncTasks(
+      db,
+      chain,
+      tasks.map((task) => task.id),
+    );
   }
   return page.events.length;
 }

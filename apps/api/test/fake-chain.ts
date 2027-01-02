@@ -158,6 +158,10 @@ export class FakeChain implements ChainGateway {
     return { ...rest };
   }
 
+  async readTasks(ids: readonly string[]) {
+    return Promise.all(ids.map((id) => this.readTask(id)));
+  }
+
   async send(signedXdr: string) {
     const tx = TransactionBuilder.fromXDR(signedXdr, this.passphrase);
     const isFeeBump = "innerTransaction" in tx;

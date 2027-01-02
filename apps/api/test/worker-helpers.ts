@@ -65,6 +65,16 @@ export class FlakyChain implements ChainGateway {
     return this.inner.readTask(onchainId);
   }
 
+  // A batch read is one RPC call: it fails as a whole when any task in it
+  // has a scripted failure left. It does not use that failure up; only a
+  // per-task readTask does, so the task still fails its own read once.
+  async readTasks(onchainIds: readonly string[]) {
+    if (onchainIds.some((id) => (this.readTaskFailures.get(id) ?? 0) > 0)) {
+      throw new Error("rpc readTasks unavailable");
+    }
+    return this.inner.readTasks(onchainIds);
+  }
+
   async send(signedXdr: string) {
     this.sendCount++;
     if (this.sendFailures > 0) {
